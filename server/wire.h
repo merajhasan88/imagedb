@@ -79,7 +79,8 @@ enum {
     IMDBW_PONG = 72,
     IMDBW_SESSIONS_LIST = 73,
     IMDBW_KILL_DONE = 74,
-    IMDBW_SERVER_LAST = 74,
+    IMDBW_SESSION = 75,  /* the session's own id, once, the first frame after a login's verdict (never after a refused one's) */
+    IMDBW_SERVER_LAST = 75,
 };
 
 /* READY's states: a failed statement is undone alone (statement-level rollback), so a transaction goes on after an
@@ -268,7 +269,7 @@ typedef struct imdbw_msg {
     uint32_t code, index;               /* ERROR: the engine's code (1 to 16 in this imagedb: IMDB_ERR_* negated), its index */
     uint8_t state;                      /* READY */
     uint8_t kill;                       /* KILL: its kind (IMDBW_KILL_*); KILL_DONE: its code is code (u8 on the wire) */
-    uint64_t sid;                       /* KILL: the session's id; KILL_DONE: the one it answers */
+    uint64_t sid;                       /* KILL: the session's id; KILL_DONE: the one it answers; SESSION: its own */
     struct imdbw_sess *sess;            /* SESSIONS_LIST: its sessions (pointing into the frame's body) */
     uint32_t nsess;
 } imdbw_msg;

@@ -53,13 +53,13 @@ VERDICT_OK, VERDICT_REFUSED, VERDICT_BINDING = 0, 1, 2
 
 QUERY, PREPARE, EXECUTE, DEALLOCATE, COPY_DATA, COPY_DONE, COPY_FAIL, CANCEL, PING, TERMINATE, SESSIONS, KILL = range(1, 13)
 CLIENT_LAST = 12
-COLUMNS, ROWS, DONE, ERROR, WARNING, COPY_IN, COPY_OUT, READY, PONG, SESSIONS_LIST, KILL_DONE = range(64, 75)
-SERVER_LAST = 74
+COLUMNS, ROWS, DONE, ERROR, WARNING, COPY_IN, COPY_OUT, READY, PONG, SESSIONS_LIST, KILL_DONE, SESSION = range(64, 76)
+SERVER_LAST = 75
 FRAME_NAMES = {
     1: "QUERY", 2: "PREPARE", 3: "EXECUTE", 4: "DEALLOCATE", 5: "COPY_DATA", 6: "COPY_DONE", 7: "COPY_FAIL",
     8: "CANCEL", 9: "PING", 10: "TERMINATE", 11: "SESSIONS", 12: "KILL", 64: "COLUMNS", 65: "ROWS", 66: "DONE",
     67: "ERROR", 68: "WARNING", 69: "COPY_IN", 70: "COPY_OUT", 71: "READY", 72: "PONG", 73: "SESSIONS_LIST",
-    74: "KILL_DONE",
+    74: "KILL_DONE", 75: "SESSION",
 }
 
 IDLE, IN_TXN, DOOMED = 0, 1, 2               # READY's states
@@ -588,7 +588,7 @@ class Msg:
     DEALLOCATE: name; COPY_DATA, COPY_OUT: data; COPY_FAIL, WARNING: message (str); KILL: kind, sid;
     COLUMNS: columns (a ColumnsMsg); ROWS: rows ([[Value]]); DONE: status (str), count, read (ReadPoint or None),
     write (WriteCommit or None); ERROR: code, index, message; READY: state; SESSIONS_LIST: sessions;
-    KILL_DONE: code, sid"""
+    KILL_DONE: code, sid; SESSION: sid (the session's own id, the first frame after a login's verdict)"""
 
     def __init__(self, t, **kw):
         self.type = t
@@ -705,6 +705,11 @@ def _body_get(t, r, cols):
         if code > KILL_NONE or not sid:
             raise _bad("a KILL_DONE's code or a session id of 0")
         return Msg(t, code=code, sid=sid)
+    if t == SESSION:
+        sid = r.u64()
+        if not sid:
+            raise _bad("a SESSION of a session id of 0")
+        return Msg(t, sid=sid)
     if t == SESSIONS_LIST:
         n = r.u32()
         if n > SESSIONS_MAX or n > r.left() // SESS_MIN:
@@ -925,6 +930,10 @@ def msg_put(m, cols=None):
         if m.code not in (KILLED, KILL_NONE) or not 1 <= m.sid <= U64_MAX:
             raise WireError(INVALID, "a KILL_DONE's code or a session id of 0")
         out.append(m.code)
+        out += _U8B.pack(m.sid)
+    elif t == SESSION:
+        if not 1 <= m.sid <= U64_MAX:
+            raise WireError(INVALID, "a SESSION of a session id of 0")
         out += _U8B.pack(m.sid)
     elif t == SESSIONS_LIST:
         if len(m.sessions) > SESSIONS_MAX:

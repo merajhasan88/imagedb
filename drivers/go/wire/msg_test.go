@@ -67,6 +67,7 @@ func samples(t testing.TB) ([]Msg, *Columns) {
 			{ID: 4, Role: ^uint32(0), Endpoint: 2, State: SessIdle}}},
 		SessionsList{},
 		KillDone{Code: Killed, Session: 9}, KillDone{Code: KillNone, Session: ^uint64(0)},
+		SessionID{ID: 1}, SessionID{ID: ^uint64(0)},
 	}
 	return ms, cols
 }
@@ -230,6 +231,8 @@ func boundsTable() []boundsCase {
 		{TKill, "02 0000000000000000", -1}, {TKill, "02 01000000000000", -1}, {TKill, "02 0100000000000000 00", -1},
 		{TKillDone, "01 0100000000000000", 0}, {TKillDone, "02 0100000000000000", -1}, {TKillDone, "03 0100000000000000", -1},
 		{TKillDone, "00 0000000000000000", -1}, {TSessions, "00", -1},
+		{TSession, "0100000000000000", 0}, {TSession, "ffffffffffffffff", 0}, {TSession, "0000000000000000", -1},
+		{TSession, "01000000", -1}, {TSession, "0100000000000000 00", -1},
 		{TSessionsList, "00000000", 0},
 		{TSessionsList, "01000000 0100000000000000 01000000 01 00 0000000000000000 00", 0},
 		{TSessionsList, "01000000 0000000000000000 01000000 01 00 0000000000000000 00", -1},
@@ -266,7 +269,7 @@ func TestBounds(t *testing.T) {
 	if _, _, err := DecodeHead(h, true); err == nil {
 		t.Fatal("a client's type from the server")
 	}
-	badClient, badServer := []byte{0, 13, 63, 64, 74, 255}, []byte{0, 1, 12, 63, 75, 255}
+	badClient, badServer := []byte{0, 13, 63, 64, 75, 255}, []byte{0, 1, 12, 63, 76, 255} // 75: SESSION
 	for i := range badClient {
 		h[4] = badClient[i]
 		if _, _, err := DecodeHead(h, false); err == nil {

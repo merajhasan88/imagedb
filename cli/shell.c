@@ -246,7 +246,8 @@ static int shell_meta(cli_runner *rn, const char *line)
         if (list && m.type == IMDBW_SESSIONS_LIST) {
             static const char *const via[] = {"?", "tcp", "socket"};
             static const char *const st[] = {"idle", "running", "in transaction", "copy data"};
-            if (rn->csv) puts("id,role,name,via,state,age_ms");
+            uint64_t self = imdbc_session_id(sh->c); /* the asker's own row marked (its SESSION, §4) */
+            if (rn->csv) puts("id,role,name,via,state,age_ms,self");
             else printf("%10s  %8s  %-24s  %-6s  %-14s  %s\n", "id", "role", "name", "via", "state", "age");
             for (uint32_t i = 0; i < m.nsess; i++) {
                 const imdbw_sess *x = &m.sess[i];
@@ -256,11 +257,12 @@ static int shell_meta(cli_runner *rn, const char *line)
                         if (x->name.p[j] == '"') putchar('"');
                         putchar(x->name.p[j]);
                     }
-                    printf("\",%s,%s,%llu\n", via[x->endpoint], st[x->state], (unsigned long long)x->age_ms);
+                    printf("\",%s,%s,%llu,%d\n", via[x->endpoint], st[x->state], (unsigned long long)x->age_ms, x->id == self);
                 } else
-                    printf("%10llu  %8u  %-24.*s  %-6s  %-14s  %llu.%03llu s\n", (unsigned long long)x->id, x->role,
+                    printf("%10llu  %8u  %-24.*s  %-6s  %-14s  %llu.%03llu s%s\n", (unsigned long long)x->id, x->role,
                            (int)x->name.len, (const char *)x->name.p, via[x->endpoint], st[x->state],
-                           (unsigned long long)(x->age_ms / 1000), (unsigned long long)(x->age_ms % 1000));
+                           (unsigned long long)(x->age_ms / 1000), (unsigned long long)(x->age_ms % 1000),
+                           x->id == self ? "  (this session)" : "");
             }
             printf("(%u session%s)\n", m.nsess, m.nsess == 1 ? "" : "s");
             return 1;

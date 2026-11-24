@@ -5,7 +5,8 @@
 //! The transport seam: everything above the bytes goes through `ReadHalf` and `WriteHalf`, and the login through
 //! `authenticate(endpoint, binding type, binding)`. Stage 1 has the Unix socket alone (endpoint 2, binding type 0,
 //! zeros). Stage 2 (TCP with TLS 1.3: not built here) adds a transport implementing the two halves and calls
-//! `authenticate` with endpoint 1 and the exporter's or the certificate's 32 bytes, then `Connection::new`; nothing
+//! `authenticate` with endpoint 1 and the exporter's or the certificate's 32 bytes, then `Connection::new` and its
+//! `take_session` (the session's own id, the first frame after the verdict, §4); nothing
 //! else changes.
 
 use std::io::{self, Read, Write};
@@ -155,6 +156,8 @@ pub struct Connection {
     broken: Option<String>,
     timeout: Option<Duration>,
     state: TxnState,
+    /// the session's own id (its SESSION, §4): set by the login
+    sid: u64,
 }
 
 fn is_request(m: &Msg) -> bool {
@@ -177,8 +180,10 @@ impl Connection {
         let mut wr: Box<dyn WriteHalf> = Box::new(w);
         rd.set_read_timeout(Some(timeout.unwrap_or(Duration::from_secs(30))))?;
         let nonce = authenticate(&mut *rd, &mut *wr, wire::EP_UNIX, wire::CB_NONE, &[0; 32], &Login { user, password })?;
-        rd.set_read_timeout(timeout)?;
-        Ok(Connection::new(rd, wr, timeout, nonce))
+        let mut c = Connection::new(rd, wr, timeout, nonce);
+        c.take_session()?; // (under the login's read timeout still)
+        c.rd.set_read_timeout(timeout)?;
+        Ok(c)
     }
 
     /// A connection over an authenticated transport (the seam a TCP-with-TLS transport joins at).
@@ -199,7 +204,28 @@ impl Connection {
             timeout,
             state: TxnState::Idle,
             info: LoginInfo { scram_nonce },
+            sid: 0,
         }
+    }
+
+    /// The session's own id, the first frame after the verdict (§4: SESSION, once); an ERROR there is a login the server
+    /// answered and then refused (a role's caps), its code and words the login's error; any other frame a protocol error.
+    fn take_session(&mut self) -> Result<()> {
+        match self.read_frame()? {
+            Msg::Session(_) => Ok(()), // recorded by read_frame
+            Msg::Error(se) => Err(Error::Server(ServerError {
+                code: se.code,
+                index: se.index,
+                message: format!("the server refused the login: {}", se.message),
+            })),
+            m => Err(Error::corrupt(format!("the first frame after the verdict is a {}, not a SESSION", wire::frame_name(m.frame_type())))),
+        }
+    }
+
+    /// This connection's own session id (the server's SESSION, §4): the id SESSIONS lists it by and KILL takes; unique
+    /// within one server's life.
+    pub fn session_id(&self) -> u64 {
+        self.sid
     }
 
     /// The login's random value (the SCRAM client nonce).
@@ -319,6 +345,13 @@ impl Connection {
             e => e,
         })?;
         match &m {
+            Msg::Session(id) => {
+                // once, the first frame after the verdict (§4)
+                if self.sid != 0 {
+                    return Err(Error::corrupt("a second SESSION from the server"));
+                }
+                self.sid = *id;
+            }
             Msg::Columns(c) => self.cols = Some(c.clone()),
             Msg::Done(_) | Msg::Error(_) => self.cols = None,
             Msg::Ready(s) => {

@@ -125,6 +125,11 @@ public final class ScriptedTests {
 
     /** a peer that plays §4's pinned exchange: it checks the hello and the proof, then sends verdict code with sig */
     static Fake pinnedPeer(int ep, int flags, int bind, String proof, int code, byte[] sig) {
+        return pinnedPeer(ep, flags, bind, proof, code, sig, frame(Wire.SESSION, "0700000000000000"));
+    }
+
+    /** the same, the first frame after an accepting verdict chosen (§4: the session's own id, or what a strict driver refuses) */
+    static Fake pinnedPeer(int ep, int flags, int bind, String proof, int code, byte[] sig, byte[] first) {
         Fake f = new Fake(ep, flags, fill(bind));
         f.server = new Server() {
             int n;
@@ -140,7 +145,7 @@ public final class ScriptedTests {
                 byte[] v = new byte[36];
                 Buf.le32(v, 0, code);
                 System.arraycopy(sig, 0, v, 4, 32);
-                return v;
+                return code == 0 ? cat(v, first) : v;
             }
         };
         return f;
@@ -174,6 +179,25 @@ public final class ScriptedTests {
             }
         });
 
+
+        run("scripted_login_session (§4: the session's own id, the first frame after the verdict; an id of 0, another frame first, a second SESSION refused; an ERROR first a login refused)", () -> {
+            String[] p = PINNED[2];
+            WireConnection c = loggedIn(pinnedPeer(2, 0, 0, p[3], 0, Der.unhex(p[4])));
+            eq(7L, c.sessionId(), "the SESSION's id");
+            byte[][] bad = {cat(new byte[] {9, 0, 0, 0, (byte) Wire.SESSION}, new byte[8]), frame(Wire.PONG, "")};
+            for (byte[] first : bad) {
+                WireException x = throwsIt(WireException.class, () -> loggedIn(pinnedPeer(2, 0, 0, p[3], 0, Der.unhex(p[4]), first)), "refused");
+                check(x != null && x.code() == Wire.E_CORRUPT, "a protocol error: " + x);
+            }
+            WireException r = throwsIt(WireException.class, () -> loggedIn(pinnedPeer(2, 0, 0, p[3], 0, Der.unhex(p[4]),
+                    frame(Wire.ERROR, "03000000 00000000 2200 " + Der.hex("too many connections for this role".getBytes())))), "refused");
+            check(r != null && r.code() == 3 && r.getMessage().contains("the server refused the login: too many connections"), "the refusal: " + r);
+            Fake two = pinnedPeer(2, 0, 0, p[3], 0, Der.unhex(p[4]), cat(frame(Wire.SESSION, "0700000000000000"), frame(Wire.SESSION, "0800000000000000")));
+            WireConnection c2 = loggedIn(two);
+            eq(7L, c2.sessionId(), "the first SESSION's id");
+            WireException s2 = throwsIt(WireException.class, c2::next, "a second SESSION");
+            check(s2 != null && s2.getMessage().contains("a second SESSION"), "refused: " + s2);
+        });
         run("scripted_login_server_signature (a server that does not prove it holds the verifier)", () -> {
             for (int bit = 0; bit < 256; bit += 37) {
                 byte[] sig = Der.unhex(PINNED[0][4]);

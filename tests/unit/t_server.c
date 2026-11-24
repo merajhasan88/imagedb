@@ -25,6 +25,7 @@
 #include "../../client/imagedb_client.h"
 #include "../../server/conv.h"
 #include "../../server/spool.h"
+#include "../../src/scram.h"
 #include "../../server/srv.h"
 #include "../../server/tls.h"
 #include "../../src/db.h"
@@ -150,6 +151,16 @@ static imdbc *login(const char *user, const char *pw)
         return NULL;
     }
     imdbc_set_timeout(c, 20000); /* a server that stops answering fails the test, never hangs it */
+    return c;
+}
+
+/* a login answered and then refused, held open as a raw client would hold it: connect returns at the verdict, the
+ * refusal's ERROR left unread (imdbc_test_no_session, this thread's connects alone) */
+static imdbc *held_login(const char *user, const char *pw)
+{
+    imdbc_test_no_session(true);
+    imdbc *c = login(user, pw);
+    imdbc_test_no_session(false);
     return c;
 }
 
@@ -2111,6 +2122,195 @@ static uint64_t ends_of(imdbs *s, int cause)
     return n.ends[cause];
 }
 
+
+/* The C client's side of the SESSION frame (§4) against a server of the test's own (the codec's pieces: the hello, the
+ * challenge, SCRAM over the AuthMessage, the verdict), whose first frame after its verdict is chosen: a SESSION is the
+ * session's id (imdbc_session_id); an id of 0 and another frame first refuse the login (connect fails, a protocol
+ * error); a second SESSION is refused at the next read; an ERROR first is a login refused, its words connect's error */
+typedef struct fakesrv {
+    int lfd;
+    int mode; /* 0 SESSION 7; 1 an id of 0; 2 a PONG first; 3 two SESSIONs; 4 an ERROR first */
+} fakesrv;
+
+static bool fk_read(int fd, uint8_t *p, size_t n)
+{
+    while (n) {
+        ssize_t k = read(fd, p, n);
+        if (k <= 0) return false;
+        p += k, n -= (size_t)k;
+    }
+    return true;
+}
+
+static void fk_frame(int fd, const imdbw_msg *m)
+{
+    imdbw_buf b;
+    imdbw_buf_init(&b);
+    imdbw_msg_put(&b, m, NULL);
+    if (!b.err && write(fd, b.p, b.len) != (ssize_t)b.len) abort();
+    imdbw_buf_free(&b);
+}
+
+static void *fake_main(void *arg)
+{
+    fakesrv *f = arg;
+    int fd = accept(f->lfd, NULL, NULL);
+    if (fd < 0) return NULL;
+    uint8_t hello[IMDBW_HELLO_LEN], chb[IMDBW_CHALLENGE_LEN], proof[IMDBW_KEY], sig[IMDBW_KEY], vb[IMDBW_VERDICT_LEN];
+    uint8_t am[IMDBW_AUTHMSG_LEN], zero[IMDBW_KEY] = {0};
+    imdbw_challenge ch;
+    memset(&ch, 0, sizeof ch);
+    ch.version = 1;
+    ch.salt_len = 16;
+    memset(ch.salt, 0x5a, 16);
+    ch.iter = 1000;
+    memset(ch.nonce, 0x33, sizeof ch.nonce);
+    imdb_scram v;
+    imdb_err e = {0};
+    if (fk_read(fd, hello, sizeof hello) && !imdbw_challenge_put(&ch, chb) && write(fd, chb, sizeof chb) == (ssize_t)sizeof chb &&
+        fk_read(fd, proof, sizeof proof) && !imdb_scram_make("pw-fake", 7, 1000, ch.salt, 16, &v, &e)) {
+        imdbw_auth_message(IMDBW_EP_UNIX, hello, chb, zero, am);
+        bool ok = imdbw_scram_server(v.stored, v.server, am, proof, sig);
+        imdbw_verdict vd;
+        memset(&vd, 0, sizeof vd);
+        vd.code = ok ? IMDBW_VERDICT_OK : IMDBW_VERDICT_REFUSED;
+        if (ok) memcpy(vd.sig, sig, IMDBW_KEY);
+        if (!imdbw_verdict_put(&vd, vb) && write(fd, vb, sizeof vb) == (ssize_t)sizeof vb && ok) {
+            imdbw_msg m = {.type = IMDBW_SESSION, .sid = 7};
+            if (f->mode == 1) { /* an id of 0: written by hand (the encoder refuses it) */
+                uint8_t raw[13] = {9, 0, 0, 0, IMDBW_SESSION};
+                if (write(fd, raw, sizeof raw) != (ssize_t)sizeof raw) abort();
+            } else if (f->mode == 2) {
+                imdbw_msg p = {.type = IMDBW_PONG};
+                fk_frame(fd, &p);
+            } else if (f->mode == 4) {
+                imdbw_text t = {(const uint8_t *)"too many connections for this role", 34};
+                imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_LIMIT, .texts = &t, .ntexts = 1};
+                fk_frame(fd, &er);
+            } else {
+                fk_frame(fd, &m);
+                if (f->mode == 3) {
+                    m.sid = 8;
+                    fk_frame(fd, &m);
+                }
+            }
+        }
+    }
+    uint8_t x;
+    while (read(fd, &x, 1) > 0) { /* to the client's close */
+    }
+    close(fd);
+    return NULL;
+}
+
+static void t_client_session(void)
+{
+    char path[256];
+    snprintf(path, sizeof path, "%s/fake.s", test_tmpdir());
+    for (int mode = 0; mode < 5; mode++) {
+        unlink(path);
+        int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_un sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sun_family = AF_UNIX;
+        snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+        CHECK(lfd >= 0 && bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(lfd, 1) == 0);
+        fakesrv f = {lfd, mode};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, fake_main, &f) == 0);
+        imdbc *c = NULL;
+        imdb_err e = {0};
+        int rc = imdbc_connect(path, "alice", "pw-fake", 7, &c, &e);
+        if (mode == 0 || mode == 3) {
+            CHECK(rc == IMDB_OK && c && imdbc_session_id(c) == 7);
+            if (mode == 3 && c) {
+                imdbw_msg m;
+                imdb_err e2 = {0};
+                CHECK(imdbc_next(c, &m, &e2) == IMDB_ERR_CORRUPT && strstr(e2.msg, "a second SESSION"));
+            }
+        } else if (mode == 4) {
+            CHECK(rc == IMDB_ERR_LIMIT && !c && strstr(e.msg, "the server refused the login: too many connections"));
+        } else {
+            CHECK(rc != IMDB_OK && !c);
+            if (mode == 2) CHECK(strstr(e.msg, "not a SESSION") != NULL);
+        }
+        imdbc_close(c);
+        pthread_join(th, NULL);
+        close(lfd);
+    }
+    unlink(path);
+}
+static bool refused_after_login(const char *user, const char *pw, const char *want);
+static bool list_of(imdbc *c, reply *r);
+static int sess_at(const reply *r, uint64_t id);
+
+/* The SESSION frame (§4): every login's first frame is the session's own id. Three logins: ids distinct and in their
+ * order, each the id SESSIONS lists it by (a superuser's list all three, a role's its own role's alone); a login refused
+ * after its verdict gets no SESSION, its ERROR first (connect reports it: refused_after_login); a login while a group
+ * commit's sync is held gets its SESSION at once (it needs no engine turn, as the verdict does not) */
+static void t_server_session_frame(void)
+{
+    for (int round = 0; round < 2; round++) { /* 1: group commit on, a group pending and its sync held */
+        imdbs_opts o;
+        memset(&o, 0, sizeof o);
+        o.role_conns = 1;
+        if (round) {
+            o.group_commit = true;
+            g_sync = 1;
+        }
+        imdbs *s = NULL;
+        imdb_db *db = serve(&s, &o);
+        CHECK(db);
+        if (!db) return;
+        imdbc *a = login("admin", "pw-admin"), *b = NULL, *p = NULL;
+        CHECK(a);
+        reply r = {0};
+        imdbs_counts c0, c1;
+        memset(&c0, 0, sizeof c0);
+        memset(&c1, 0, sizeof c1);
+        if (round && a) {
+            SOFT(q1(a, "CREATE TABLE gs (id INT64 PRIMARY KEY)", &r) == 0 && !r.nerr);
+            imdbs_counts_get(s, &c0);
+            imdb_test_group_hold(3000); /* the next group's sync waits 3 s on the engine thread */
+            imdb_err e = {0};
+            imdbc_stmt ins = {"INSERT INTO gs VALUES (1)", 25, NULL, 0};
+            SOFT(imdbc_query(a, &ins, 1, &e) == 0); /* its DONE held behind the group */
+            for (int w = 0; w < 2000; w++) { /* the reply held: a group pending, its sync not yet made (a fact, not a sleep) */
+                imdbs_counts_get(s, &c1);
+                if (c1.group_held > c0.group_held) break;
+                usleep(1000);
+            }
+            SOFT(c1.group_held > c0.group_held);
+            c0 = c1;
+        }
+        uint64_t t0 = imdb_mono_ns();
+        b = login("admin", "pw-admin");
+        uint64_t in_ms = (imdb_mono_ns() - t0) / 1000000u;
+        if (round) { /* the login's SESSION came with that group still not durable */
+            imdbs_counts_get(s, &c1);
+            SOFT(c1.group_syncs == c0.group_syncs);
+        }
+        p = login("plain", "pw");
+        CHECK(b && p);
+        SOFT(!round || in_ms < 1500); /* the SESSION came while the group's sync was still held */
+        if (round) fprintf(stderr, "    a login while a group was held: %llu ms\n", (unsigned long long)in_ms);
+        if (round && a) { /* the INSERT's reply, once its group is durable */
+            memset(&r, 0, sizeof r);
+            SOFT(read_reply(a, &r) == 0 && r.ndone == 1 && !r.nerr);
+        }
+        uint64_t ia = a ? imdbc_session_id(a) : 0, ib = b ? imdbc_session_id(b) : 0, ip = p ? imdbc_session_id(p) : 0;
+        SOFT(ia >= 1 && ib > ia && ip > ib);
+        reply la = {0}, lp = {0};
+        if (b) SOFT(list_of(b, &la) && sess_at(&la, ia) >= 0 && sess_at(&la, ib) >= 0 && sess_at(&la, ip) >= 0);
+        if (p) SOFT(list_of(p, &lp) && sess_at(&lp, ip) >= 0 && sess_at(&lp, ia) < 0 && lp.nsess == 1);
+        SOFT(refused_after_login("plain", "pw", "too many connections for this role")); /* no SESSION: its ERROR first */
+        imdbc_close(a);
+        imdbc_close(b);
+        imdbc_close(p);
+        unserve(db, s);
+    }
+}
+
 /* N1e stage two (the advisor's 02:21 and 14:01 reviews): what a client reports when the server closed the connection. A
  * login refused after its verdict: a statement sent at once reads the refusal as its reply; one sent after the server's
  * whole close (its lingering close ended) fails to send and reports the refusal as the reason (closed_reason: the
@@ -2130,9 +2330,10 @@ static void t_server_closed_reason(void)
     CHECK(p1);
     imdb_err e = {0};
     imdbc_stmt one = {"SELECT 1", 8, NULL, 0};
+    SOFT(refused_after_login("plain", "pw", "too many connections for this role")); /* at connect (SESSION, §4) */
     for (int order = 0; order < 2; order++) { /* 0: sent before the close is seen; 1: after it */
         uint64_t before = ends_of(s, IMDBS_END_REFUSED);
-        imdbc *c = login("plain", "pw");
+        imdbc *c = held_login("plain", "pw"); /* the frame left unread: what a raw client meets */
         SOFT(c != NULL);
         if (!c) continue;
         if (order) {
@@ -2509,16 +2710,16 @@ static void t_server_role_caps(void)
  * the stack held it (an earlier reply's "1 done"), taken for an admission */
 static bool refused_after_login(const char *user, const char *pw, const char *want)
 {
+    /* the SESSION frame (§4): a login refused after its verdict gets the ERROR as its first frame, and connect reports it */
     imdbc *c = login(user, pw);
-    if (!c) {
-        fprintf(stderr, "    %s's login failed: %d %s\n", user, g_login_err.code, g_login_err.msg);
+    if (c) {
+        fprintf(stderr, "    %s's login was taken\n", user);
+        imdbc_close(c);
         return false;
     }
-    reply r = {0};
-    q1(c, "SELECT 1", &r);
-    bool ok = ((r.nerr && r.err_code == (uint32_t)-IMDB_ERR_LIMIT) || r.rc == IMDB_ERR_LIMIT) && strstr(r.err, want) && r.ndone == 0;
-    if (!ok) fprintf(stderr, "    %s's login: code %u, %u done: %s\n", user, r.err_code, r.ndone, r.err);
-    imdbc_close(c);
+    bool ok = g_login_err.code == IMDB_ERR_LIMIT && strstr(g_login_err.msg, "the server refused the login: ") &&
+              strstr(g_login_err.msg, want);
+    if (!ok) fprintf(stderr, "    %s's login: %d %s\n", user, g_login_err.code, g_login_err.msg);
     return ok;
 }
 
@@ -2586,7 +2787,7 @@ static void t_server_role_conns(void)
         if (ce.live == 4) break;
         usleep(10000);
     }
-    imdbc *c6 = login("plain", "pw");
+    imdbc *c6 = held_login("plain", "pw"); /* (connect would read the refusal itself: a raw client's view) */
     SOFT(c6 != NULL);
     bool hup = false;
     for (int w = 0; c6 && w < 1000 && !hup; w++) { /* (the refusal is readable at once: poll returns, so the wait sleeps) */
@@ -3050,7 +3251,7 @@ static void t_server_refused_slots(void)
     SOFT(imdbc_query(a, &st, 1, &e) == 0);
     wait_started(s, before); /* the engine thread busy */
     imdbc *rf[4] = {0};
-    for (int i = 0; i < 4; i++) SOFT((rf[i] = login("plain", "pw")) != NULL); /* answered, then refused: held open */
+    for (int i = 0; i < 4; i++) SOFT((rf[i] = held_login("plain", "pw")) != NULL); /* answered, then refused: held open */
     uint64_t t0 = imdb_mono_ns();
     imdbc *k = NULL;
     for (int w = 0; w < 200 && !k; w++) /* every slot taken until a refused one's linger ends (no statement: the engine is busy) */
@@ -4520,7 +4721,7 @@ static void *churn_main(void *arg)
             usleep(1000);
             continue;
         }
-        imdbc *c = login("plain", "pw");
+        imdbc *c = held_login("plain", "pw");
         if (c) held[slot] = c, at[slot] = now, atomic_fetch_add(&ch->opened, 1);
         else usleep(1000);
     }
@@ -5089,6 +5290,8 @@ const test_case server_tests[] = {
     {"server_kill", t_server_kill},
     {"server_oot", t_server_oot},
     {"server_closed_reason", t_server_closed_reason},
+    {"server_session_frame", t_server_session_frame},
+    {"server_client_session", t_client_session},
     {"server_tcp_closed_reason", t_server_closed_reason_tcp},
     {"server_refused_slots", t_server_refused_slots},
     {"server_res_spill", t_server_res_spill},

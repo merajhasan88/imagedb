@@ -18,6 +18,10 @@ public sealed class ImdbFrameStream : IAsyncDisposable
     /// <summary>The stream underneath (an authenticated connection's socket or TLS session).</summary>
     public Stream Stream => _s;
 
+    /// <summary>The session's own id (its SESSION, read by the login, §4): the id SESSIONS lists it by and KILL takes; 0 for
+    /// a stream this driver did not log in (a test's mock).</summary>
+    public ulong SessionId { get; init; }
+
     /// <summary>The next frame, or null when the peer closed at a frame's boundary. A frame cut short is an
     /// <see cref="ImdbConnectionClosedException"/>; a head or body the decoders refuse is an
     /// <see cref="ImdbProtocolException"/> (the body is not decoded here: <see cref="Codec.DecodeServerBody"/>).</summary>

@@ -746,6 +746,8 @@ public static class LiveTests
         T.Check(list.All(s => s.RoleName == User && s.RoleId >= 1), "every session the superuser's here");
         await using var x = await Open(via);
         ulong xid = await NewestId(op);
+        T.Eq(xid, x.SessionId, "its own SESSION (§4) the id it is listed by");
+        T.Check(list.Any(s => s.Id == op.SessionId) && op.SessionId >= 1, "the operator's own id listed");
         var xs = (await op.SessionsAsync()).Single(s => s.Id == xid);
         T.Eq(via == "sock" ? ImdbEndpoint.Socket : ImdbEndpoint.Tcp, xs.Endpoint, "its endpoint");
         T.Eq(ImdbSessionState.Idle, xs.State, "idle");
@@ -823,6 +825,7 @@ public static class LiveTests
     {
         var o = via == "sock" ? Sock(B) : Tcp(B, ImdbTls.FromPin(B.Pin));
         await using var f = await ImdbConnection.ConnectRawAsync(o);
+        T.Check(f.SessionId >= 1, "the raw level's own session id (§4)");
         var both = Codec.EncodeQuery(new[] { ImdbStatement.Of("SELECT $1", 41L) })
             .Concat(Codec.EncodeEmpty(FrameType.Ping))
             .Concat(Codec.EncodeQuery(new[] { ImdbStatement.Of("SELECT $1 + 1", 41L), new ImdbStatement("SELECT 'x'") })).ToArray();

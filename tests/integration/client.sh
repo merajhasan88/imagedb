@@ -119,7 +119,10 @@ for _ in $(seq 200); do
   sleep 0.05
 done
 [ "$(grep -c ',"admin",socket,idle,' "$WORK/ss")" = 2 ] || fail "\\sessions: not the held session and its own: $(cat "$WORK/ss")"
-head -n 1 "$WORK/ss" | grep -qx 'id,role,name,via,state,age_ms' || fail "\\sessions --csv's header: $(cat "$WORK/ss")"
+head -n 1 "$WORK/ss" | grep -qx 'id,role,name,via,state,age_ms,self' || fail "\\sessions --csv's header: $(cat "$WORK/ss")"
+# the SESSION frame (§4): exactly one row is the lister's own, and it is not the held session
+[ "$(awk -F, 'NR > 1 && $NF == 1' "$WORK/ss" | wc -l)" = 1 ] && [ "$(awk -F, 'NR == 2 { print $NF }' "$WORK/ss")" = 0 ] ||
+  fail "\\sessions: not exactly one row its own, or the held one marked: $(cat "$WORK/ss")"
 held=$(awk -F, 'NR == 2 { print $1 }' "$WORK/ss") # ids increase: the held client's came first
 net -c "\\terminate $held" > "$WORK/k" 2>&1 || fail "\\terminate $held: $(cat "$WORK/k")"
 grep -qx "terminated session $held" "$WORK/k" || fail "\\terminate's line: $(cat "$WORK/k")"

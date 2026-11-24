@@ -256,5 +256,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     seed_frames(dir, "sessions_list", 4, m, 1);
     m[0] = (imdbw_msg){.type = IMDBW_KILL_DONE, .code = IMDBW_KILL_NONE, .sid = 7};
     seed_frames(dir, "kill_done", 4, m, 1);
+    m[0] = (imdbw_msg){.type = IMDBW_SESSION, .sid = 3}; /* the session's own id, a server frame (§4) */
+    seed_frames(dir, "session", 4, m, 1);
     exit(0);
 }

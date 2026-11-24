@@ -93,6 +93,14 @@ public sealed class SessionsListMessage : WireMessage
     public IReadOnlyList<ImdbSession> Sessions { get; }
 }
 
+/// <summary>SESSION: the session's own id (§4), the first frame after a login's verdict, once.</summary>
+public sealed class SessionMessage : WireMessage
+{
+    public SessionMessage(ulong sessionId) : base(FrameType.Session) => SessionId = sessionId;
+
+    public ulong SessionId { get; }
+}
+
 /// <summary>KILL_DONE: 0 done, 1 no such session (as SESSIONS shows it), and the KILL's session id.</summary>
 public sealed class KillDoneMessage : WireMessage
 {

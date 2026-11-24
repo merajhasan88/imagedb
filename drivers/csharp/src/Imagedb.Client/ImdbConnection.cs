@@ -64,6 +64,10 @@ public sealed class ImdbConnection : IAsyncDisposable
         public volatile bool TokenCancelled;
     }
 
+    /// <summary>This connection's own session id (the server's SESSION, §4): the id SessionsAsync lists it by and KillAsync
+    /// takes; unique within one server's life.</summary>
+    public ulong SessionId { get; private init; }
+
     private ImdbConnection(Stream stream, ImdbEndpoint endpoint, ChannelBindingType binding, byte[]? certHash, TimeSpan? replyTimeout)
     {
         _frames = new ImdbFrameStream(stream);
@@ -93,8 +97,8 @@ public sealed class ImdbConnection : IAsyncDisposable
     /// <summary>Connects, verifies TLS (on TCP) and logs in by SCRAM-SHA-256, the server's signature checked.</summary>
     public static async Task<ImdbConnection> ConnectAsync(ImdbConnectOptions options, CancellationToken ct = default)
     {
-        var (stream, ep, cb, hash) = await OpenAsync(options, ct).ConfigureAwait(false);
-        var c = new ImdbConnection(stream, ep, cb, hash, options.ReplyTimeout);
+        var (stream, ep, cb, hash, sid) = await OpenAsync(options, ct).ConfigureAwait(false);
+        var c = new ImdbConnection(stream, ep, cb, hash, options.ReplyTimeout) { SessionId = sid };
         c._reader = Task.Run(c.ReadLoopAsync, CancellationToken.None);
         return c;
     }
@@ -103,11 +107,11 @@ public sealed class ImdbConnection : IAsyncDisposable
     /// replies itself (pipelining included; its CANCEL and COPY rules are the caller's to keep, §4).</summary>
     public static async Task<ImdbFrameStream> ConnectRawAsync(ImdbConnectOptions options, CancellationToken ct = default)
     {
-        var (stream, _, _, _) = await OpenAsync(options, ct).ConfigureAwait(false);
-        return new ImdbFrameStream(stream);
+        var (stream, _, _, _, sid) = await OpenAsync(options, ct).ConfigureAwait(false);
+        return new ImdbFrameStream(stream) { SessionId = sid };
     }
 
-    private static async Task<(Stream, ImdbEndpoint, ChannelBindingType, byte[]?)> OpenAsync(ImdbConnectOptions o, CancellationToken ct)
+    private static async Task<(Stream, ImdbEndpoint, ChannelBindingType, byte[]?, ulong)> OpenAsync(ImdbConnectOptions o, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(o);
         o.Validate();
@@ -147,8 +151,8 @@ public sealed class ImdbConnection : IAsyncDisposable
                 binding = h;
                 hash = (byte[])h.Clone();
             }
-            await LoginAsync(stream, ep, cb, binding, o.User, o.Password, cts.Token).ConfigureAwait(false);
-            return (stream, ep, cb, hash);
+            ulong sid = await LoginAsync(stream, ep, cb, binding, o.User, o.Password, cts.Token).ConfigureAwait(false);
+            return (stream, ep, cb, hash, sid);
         }
         catch (Exception e)
         {
@@ -279,7 +283,7 @@ public sealed class ImdbConnection : IAsyncDisposable
 
     /// <summary>The pre-auth exchange (§4): the hello, the challenge, the proof over the AuthMessage, the verdict and the
     /// server's signature.</summary>
-    private static async Task LoginAsync(Stream s, ImdbEndpoint ep, ChannelBindingType cb, byte[] binding, string user, string password,
+    private static async Task<ulong> LoginAsync(Stream s, ImdbEndpoint ep, ChannelBindingType cb, byte[] binding, string user, string password,
                                          CancellationToken ct)
     {
         var nonce = RandomNumberGenerator.GetBytes(Protocol.NonceLength);
@@ -310,6 +314,19 @@ public sealed class ImdbConnection : IAsyncDisposable
             if (v.Code != 0) throw new ImdbAuthenticationException(ImdbAuthFailure.Refused, "authentication refused");
             if (!CryptographicOperations.FixedTimeEquals(v.Signature, want))
                 throw new ImdbAuthenticationException(ImdbAuthFailure.ServerSignatureInvalid, "the server did not prove it holds the verifier");
+            // the session's own id, the first frame after the verdict (§4: SESSION, once); an ERROR there is a login the
+            // server answered and then refused (a role's caps), its code and words the login's error; any other frame a
+            // protocol error
+            var head = new byte[Protocol.HeadLength];
+            await ReadPreauthAsync(s, head, ct).ConfigureAwait(false);
+            var t = Codec.DecodeHead(head, fromServer: true, out int len);
+            var body = new byte[len - 1];
+            await ReadPreauthAsync(s, body, ct).ConfigureAwait(false);
+            var m = Codec.DecodeServerBody(t, body, null);
+            if (m is SessionMessage sm) return sm.SessionId;
+            if (m is ErrorMessage em)
+                throw new ImdbServerException(em.Code, em.Index, "the server refused the login: " + em.Message);
+            throw Codec.Corrupt("the first frame after the verdict is not a SESSION");
         }
         finally
         {
@@ -356,6 +373,11 @@ public sealed class ImdbConnection : IAsyncDisposable
                 catch (ImdbProtocolException e)
                 {
                     end = new ImdbProtocolException((ImdbErrorCode)e.Code, $"a {f.Value.Type} frame refused, the connection closed: {e.Message}", e);
+                    break;
+                }
+                if (m.Type == FrameType.Session) // once, read by the login itself (§4)
+                {
+                    end = Codec.Corrupt("a second SESSION from the server");
                     break;
                 }
                 lastError = m as ErrorMessage;

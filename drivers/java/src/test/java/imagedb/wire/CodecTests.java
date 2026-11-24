@@ -336,7 +336,7 @@ public final class CodecTests {
             check(headVerdict(0, Wire.ROWS) == Wire.E_LIMIT, "length 0");
             check(headVerdict(Wire.FRAME_MAX + 1, Wire.ROWS) == Wire.E_LIMIT, "16 MiB + 1");
             check(headVerdict(Wire.FRAME_MAX, Wire.ROWS) == 0, "16 MiB");
-            for (int t : new int[] {0, 1, 12, 63, 75, 255}) check(headVerdict(5, t) != 0, "a server type " + t + " refused");
+            for (int t : new int[] {0, 1, 12, 63, 76, 255}) check(headVerdict(5, t) != 0, "a server type " + t + " refused");
             Object[][] cases = {
                 {Wire.COLUMNS, "0100 01ff 03 0000 0000", -1}, {Wire.COLUMNS, "0100 0161 0d 0000 0000 0100 01 80", -1},
                 {Wire.DONE, "0100 ff 0000000000000000 00 00", -1}, {Wire.ERROR, "05000000 00000000 0100 00", -1},
@@ -356,6 +356,8 @@ public final class CodecTests {
                 {Wire.ERROR, "05000000 ff0f0000 0000", 0}, {Wire.READY, "03", -1}, {Wire.READY, "", -1},
                 {Wire.KILL_DONE, "01 0100000000000000", 0}, {Wire.KILL_DONE, "02 0100000000000000", -1},
                 {Wire.KILL_DONE, "03 0100000000000000", -1}, {Wire.KILL_DONE, "00 0000000000000000", -1},
+                {Wire.SESSION, "0100000000000000", 0}, {Wire.SESSION, "ffffffffffffffff", 0}, {Wire.SESSION, "0000000000000000", -1},
+                {Wire.SESSION, "01000000", -1}, {Wire.SESSION, "0100000000000000 00", -1},
                 {Wire.SESSIONS_LIST, "00000000", 0},
                 {Wire.SESSIONS_LIST, "01000000 0100000000000000 01000000 01 00 0000000000000000 00", 0},
                 {Wire.SESSIONS_LIST, "01000000 0000000000000000 01000000 01 00 0000000000000000 00", -1},

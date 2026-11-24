@@ -276,6 +276,11 @@ A driver that binds by tls-server-end-point logs in over TCP only to a server ru
 Unix-domain socket every driver logs in to any server. Each `run_tests.sh` takes the repository's `build/` (after `make`
 and `make server`; `IMDB_DRV_BIN` overrides), starts its own servers on databases under its `tmp/`, and stops them.
 
+Each driver reads its session's own id at the login (the server's SESSION frame) and offers it (`session_id` in
+Python and Rust, `sessionId` in JavaScript and Java, `SessionID()` in Go, `SessionId` in C#): the id `SESSIONS`
+lists the session by and `KILL` takes. A driver of this commit and an older server do not meet: the driver waits for
+the SESSION the older server never sends.
+
 IMDBWIR1 is not yet frozen: until the first release of a driver, a change to the protocol lands in one commit with
 the server, the C client and all six drivers (the head's version stays 1), so a driver from an older commit may refuse
 a newer server; after that release, any change is a version step.

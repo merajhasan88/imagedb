@@ -513,6 +513,13 @@ func TestLiveTransaction(t *testing.T) {
 	mustExec(t, x, "BEGIN")
 	mustExec(t, x, "INSERT INTO tt (k) VALUES (9)")
 	before, _ := o.Sessions(context.Background())
+	listed := false // its own SESSION (§4) is the id it is listed by
+	for _, s := range before {
+		listed = listed || s.ID == x.SessionID()
+	}
+	if x.SessionID() == 0 || !listed {
+		t.Fatalf("its own id %d not in the sessions listed", x.SessionID())
+	}
 	x.Close()
 	for i := 0; ; i++ {
 		after, _ := o.Sessions(context.Background())

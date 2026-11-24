@@ -93,7 +93,7 @@ internal sealed class MockConn : IAsyncDisposable
     }
 
     /// <summary>The hello, a challenge, the proof checked; the verdict as given (null: the honest one).</summary>
-    public async Task Login(Func<byte[], byte[]>? verdict = null, byte[]? challenge = null)
+    public async Task Login(Func<byte[], byte[]>? verdict = null, byte[]? challenge = null, byte[]? first = null)
     {
         var hello = await Read(Protocol.HelloLength);
         var h = Codec.DecodeHello(hello);
@@ -111,6 +111,8 @@ internal sealed class MockConn : IAsyncDisposable
         T.Check(ok, "the client's proof is the password's");
         var honest = Codec.EncodeVerdict(0, sig);
         await Send(verdict == null ? honest : verdict(honest));
+        // after the honest verdict, the first frame: the session's own id (§4: SESSION 7), or what the test chose
+        if (verdict == null) await Send(first ?? Codec.EncodeServer(new SessionMessage(7), null));
     }
 
     public async Task<WireMessage?> Next()
@@ -155,8 +157,41 @@ public static class MockTests
         yield return new("mock", "out_of_turn_answers", OutOfTurn);
         yield return new("mock", "replies_out_of_order_refused", OutOfOrder);
         yield return new("mock", "reply_timeout_ends_the_connection", ReplyTimeout);
+        yield return new("mock", "session_frame_at_the_login", SessionFrame);
     }
 
+
+    /// <summary>The SESSION frame (§4): the session's own id at the login; an id of 0 and another frame first refuse it
+    /// (a protocol error); an ERROR first is a login refused (its words); a second SESSION ends the connection.</summary>
+    private static async Task SessionFrame()
+    {
+        await using var m = new Mock("sess");
+        await m.Run(c => c.Login(), async () =>
+        {
+            await using var conn = await ImdbConnection.ConnectAsync(m.Options());
+            T.Eq(7UL, conn.SessionId, "the SESSION's id");
+        });
+        var id0 = new byte[] { 9, 0, 0, 0, (byte)FrameType.Session, 0, 0, 0, 0, 0, 0, 0, 0 };
+        foreach (var first in new[] { id0, Codec.EncodeServer(new EmptyMessage(FrameType.Pong), null) })
+            await m.Run(c => c.Login(first: first), async () =>
+            {
+                var e = await T.ThrowsAsync<ImdbProtocolException>(() => ImdbConnection.ConnectAsync(m.Options()), "refused at the login");
+                T.Eq(ImdbErrorCode.Corrupt, e.Kind, "a protocol error");
+            });
+        await m.Run(c => c.Login(first: Codec.EncodeServer(new ErrorMessage(3, 0, "too many connections for this role"), null)), async () =>
+        {
+            var e = await T.ThrowsAsync<ImdbServerException>(() => ImdbConnection.ConnectAsync(m.Options()), "an ERROR first");
+            T.Check(e.ServerCode == 3 && e.Message.Contains("the server refused the login: too many connections"), "the refusal: " + e.Message);
+        });
+        var two = Codec.EncodeServer(new SessionMessage(7), null).Concat(Codec.EncodeServer(new SessionMessage(8), null)).ToArray();
+        await m.Run(c => c.Login(first: two), async () =>
+        {
+            await using var conn = await ImdbConnection.ConnectAsync(m.Options());
+            T.Eq(7UL, conn.SessionId, "the first SESSION's id");
+            var e = await T.ThrowsAsync<ImdbException>(() => conn.PingAsync(), "a second SESSION");
+            T.Check(e.Message.Contains("a second SESSION"), "named: " + e.Message);
+        });
+    }
     private static async Task ServerSignature()
     {
         await using var m = new Mock("sig");

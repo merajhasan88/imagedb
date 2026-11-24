@@ -6,6 +6,7 @@ mod common;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use imagedb::crypto::hmac::{hmac_sha256, pbkdf2_sha256};
 use imagedb::crypto::sha256::sha256;
@@ -25,6 +26,11 @@ const PW: &[u8] = b"pencil";
 
 /// The server's side of §4's exchange; `sig_ok` false sends a signature that is not the verifier's.
 fn serve_login(s: &mut UnixStream, sig_ok: bool) {
+    serve_login_first(s, sig_ok, &Msg::Session(7).encode().unwrap());
+}
+
+/// The same, the first frame after an accepting verdict chosen (§4: the session's own id, or what a strict driver refuses).
+fn serve_login_first(s: &mut UnixStream, sig_ok: bool, first: &[u8]) {
     let mut hb = [0u8; wire::HELLO_LEN];
     s.read_exact(&mut hb).unwrap();
     let h = Hello::decode(&hb).unwrap();
@@ -47,6 +53,9 @@ fn serve_login(s: &mut UnixStream, sig_ok: bool) {
     }
     let v = if ok { Verdict { code: 0, sig } } else { Verdict { code: 1, sig: [0; 32] } };
     s.write_all(&v.encode().unwrap()).unwrap();
+    if ok && sig_ok {
+        s.write_all(first).unwrap();
+    }
 }
 
 fn read_frame(s: &mut UnixStream) -> Option<(u8, Vec<u8>)> {
@@ -249,5 +258,53 @@ fn a_cancel_with_nothing_outstanding_is_never_sent() {
     let e = c.query("SELECT pg_sleep_forever()", &[]).unwrap_err();
     assert_eq!(e.code(), 15);
     th.join().unwrap();
+    t.join().unwrap();
+}
+
+/// A server that logs the client in with `first` as the frame after its verdict, then holds the connection to the
+/// client's close.
+fn fake_first(name: &str, first: Vec<u8>) -> (PathBuf, std::thread::JoinHandle<()>) {
+    let p = sock_path(name);
+    let l = UnixListener::bind(&p).unwrap();
+    let gone = p.clone();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let _ = std::fs::remove_file(&gone);
+        serve_login_first(&mut s, true, &first);
+        let mut x = [0u8; 1];
+        while s.read(&mut x).map(|n| n > 0).unwrap_or(false) {}
+    });
+    (p, t)
+}
+
+/// The SESSION frame (§4): the session's own id at the login; an id of 0 and another frame first refuse it (a protocol
+/// error); an ERROR first is a login refused (its words); a second SESSION ends the connection at its read.
+#[test]
+fn session_frame_at_the_login() {
+    let (p, t) = fake_first("sess0", Msg::Session(7).encode().unwrap());
+    let mut c = Connection::connect_unix(&p, "alice", PW, Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(c.session_id(), 7);
+    c.close();
+    t.join().unwrap();
+    let id0 = vec![9, 0, 0, 0, wire::SESSION, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (k, first) in [id0, Msg::Pong.encode().unwrap()].into_iter().enumerate() {
+        let (p, t) = fake_first(&format!("sess{}", k + 1), first);
+        let e = Connection::connect_unix(&p, "alice", PW, Some(Duration::from_secs(10))).err().expect("refused");
+        assert!(matches!(e, imagedb::Error::Protocol { .. }), "a protocol error: {e}");
+        t.join().unwrap();
+    }
+    let er = Msg::Error(imagedb::ServerError { code: 3, index: 0, message: "too many connections for this role".into() });
+    let (p, t) = fake_first("sess3", er.encode().unwrap());
+    let e = Connection::connect_unix(&p, "alice", PW, Some(Duration::from_secs(10))).err().expect("refused");
+    assert!(e.to_string().contains("the server refused the login: too many connections"), "the refusal: {e}");
+    t.join().unwrap();
+    let mut two = Msg::Session(7).encode().unwrap();
+    two.extend(Msg::Session(8).encode().unwrap());
+    let (p, t) = fake_first("sess4", two);
+    let mut c = Connection::connect_unix(&p, "alice", PW, Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(c.session_id(), 7);
+    let e = c.next().err().expect("a second SESSION");
+    assert!(e.to_string().contains("a second SESSION"), "named: {e}");
+    c.close();
     t.join().unwrap();
 }

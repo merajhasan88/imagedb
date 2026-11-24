@@ -851,7 +851,8 @@ public final class LiveTests {
 
     static void sessionsKill() throws Exception {
         try (Connection op = sock()) {
-            long me = newest(op.sessions()); // the operator's own: the newest accept
+            long me = op.sessionId(); // the operator's own: its SESSION (§4), the id SESSIONS lists it by
+            eq(me, newest(op.sessions()), "its own id the newest accept (the test connects one at a time)");
             // a victim on the socket, terminated; its next request right away (inside the server's lingering close)
             Connection v1 = sock();
             v1.query("BEGIN");

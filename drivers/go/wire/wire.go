@@ -92,7 +92,8 @@ const (
 	TPong         FrameType = 72
 	TSessionsList FrameType = 73
 	TKillDone     FrameType = 74
-	serverLast    FrameType = 74
+	TSession      FrameType = 75 // the session's own id, once, the first frame after a login's verdict (§4)
+	serverLast    FrameType = 75
 )
 
 var frameNames = map[FrameType]string{
@@ -100,7 +101,7 @@ var frameNames = map[FrameType]string{
 	TCopyDone: "COPY_DONE", TCopyFail: "COPY_FAIL", TCancel: "CANCEL", TPing: "PING", TTerminate: "TERMINATE",
 	TSessions: "SESSIONS", TKill: "KILL", TColumns: "COLUMNS", TRows: "ROWS", TDone: "DONE", TError: "ERROR",
 	TWarning: "WARNING", TCopyIn: "COPY_IN", TCopyOut: "COPY_OUT", TReady: "READY", TPong: "PONG",
-	TSessionsList: "SESSIONS_LIST", TKillDone: "KILL_DONE",
+	TSessionsList: "SESSIONS_LIST", TKillDone: "KILL_DONE", TSession: "SESSION",
 }
 
 func (t FrameType) String() string {

@@ -241,5 +241,15 @@ public abstract class Msg {
         }
     }
 
+    /** SESSION: the session's own id (§4), the first frame after a login's verdict, once */
+    public static final class SessionId extends Msg {
+        public final long id; // at least 1 (unsigned)
+
+        SessionId(long id) {
+            super(Wire.SESSION);
+            this.id = id;
+        }
+    }
+
     static Set<ByteKey> newSet() { return new HashSet<>(); }
 }

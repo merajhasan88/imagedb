@@ -429,7 +429,7 @@ public static class CodecTests
         T.Eq(FrameType.Query, Codec.DecodeHead(h, false, out int len), "16 MiB taken");
         T.Eq(Protocol.FrameMax, len, "its length");
         T.Throws<ImdbProtocolException>(() => Codec.DecodeHead(h, true, out _), "a client's type from the server");
-        byte[] badClient = { 0, 13, 63, 64, 74, 255 }, badServer = { 0, 1, 12, 63, 75, 255 };
+        byte[] badClient = { 0, 13, 63, 64, 75, 255 }, badServer = { 0, 1, 12, 63, 76, 255 }; // 75: SESSION
         for (int i = 0; i < badClient.Length; i++)
         {
             h[4] = badClient[i];
@@ -529,6 +529,9 @@ public static class CodecTests
         (FrameType.KillDone, "01 0100000000000000", V.Ok),
         (FrameType.KillDone, "02 0100000000000000", V.Refused),
         (FrameType.KillDone, "03 0100000000000000", V.Refused),
+        (FrameType.Session, "0100000000000000", V.Ok), (FrameType.Session, "ffffffffffffffff", V.Ok),
+        (FrameType.Session, "0000000000000000", V.Refused), (FrameType.Session, "01000000", V.Refused),
+        (FrameType.Session, "0100000000000000 00", V.Refused),
         (FrameType.KillDone, "00 0000000000000000", V.Refused),
         (FrameType.Sessions, "00", V.Refused),
         (FrameType.SessionsList, "00000000", V.Ok),

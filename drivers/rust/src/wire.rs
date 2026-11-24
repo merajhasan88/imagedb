@@ -75,6 +75,8 @@ pub const READY: u8 = 71;
 pub const PONG: u8 = 72;
 pub const SESSIONS_LIST: u8 = 73;
 pub const KILL_DONE: u8 = 74;
+/// The session's own id, once, the first frame after a login's verdict (§4).
+pub const SESSION: u8 = 75;
 
 pub const KILL_CANCEL: u8 = 1;
 pub const KILL_TERMINATE: u8 = 2;
@@ -851,6 +853,8 @@ pub enum Msg {
     SessionsList(Vec<SessionInfo>),
     /// code 0 done, 1 no such session; the KILL's session id.
     KillDone { code: u8, session: u64 },
+    /// SESSION: the session's own id (at least 1), the first frame after a login's verdict, once.
+    Session(u64),
 }
 
 /// A frame type's name (§4's table), for the messages that refuse one.
@@ -879,6 +883,7 @@ pub fn frame_name(ty: u8) -> &'static str {
         PONG => "PONG",
         SESSIONS_LIST => "SESSIONS_LIST",
         KILL_DONE => "KILL_DONE",
+        SESSION => "SESSION",
         _ => "unknown",
     }
 }
@@ -891,7 +896,7 @@ pub fn head_get(b: &[u8; HEAD], from_server: bool) -> Result<(u32, u8)> {
     if len < 1 || len > FRAME_MAX {
         return Err(Error::limit(format!("a frame of {len} bytes (1 to {FRAME_MAX})")));
     }
-    let known = if from_server { (COLUMNS..=KILL_DONE).contains(&ty) } else { (QUERY..=KILL).contains(&ty) };
+    let known = if from_server { (COLUMNS..=SESSION).contains(&ty) } else { (QUERY..=KILL).contains(&ty) };
     if !known {
         return Err(Error::corrupt("a frame of a type this side does not send"));
     }
@@ -1060,6 +1065,7 @@ impl Msg {
             Msg::Pong => PONG,
             Msg::SessionsList(_) => SESSIONS_LIST,
             Msg::KillDone { .. } => KILL_DONE,
+            Msg::Session(_) => SESSION,
         }
     }
 
@@ -1125,6 +1131,13 @@ impl Msg {
                     return Err(Error::corrupt("a KILL_DONE's code or a session id of 0"));
                 }
                 Msg::KillDone { code, session }
+            }
+            SESSION => {
+                let id = r.u64();
+                if r.err || id == 0 {
+                    return Err(Error::corrupt("a SESSION of a session id of 0"));
+                }
+                Msg::Session(id)
             }
             SESSIONS_LIST => {
                 let n = r.u32();
@@ -1287,6 +1300,12 @@ impl Msg {
                 }
                 out.push(*code);
                 out.extend_from_slice(&session.to_le_bytes());
+            }
+            Msg::Session(id) => {
+                if *id == 0 {
+                    return inv("a SESSION of a session id of 0");
+                }
+                out.extend_from_slice(&id.to_le_bytes());
             }
             Msg::SessionsList(v) => {
                 if v.len() > SESSIONS_MAX as usize {

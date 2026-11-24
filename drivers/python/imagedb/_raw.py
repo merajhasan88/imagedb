@@ -195,6 +195,7 @@ class RawConnection:
         self.kills = 0
         self.cancels_sent = 0
         self.state = w.IDLE            # READY's last state
+        self.session_id = 0            # the session's own id (its SESSION, section 4): set by the login
         self._cols = None              # the COLUMNS a ROWS is read against: set by COLUMNS, ended by DONE or ERROR
         self._last_error = None        # the last frame read, when it was an ERROR (a close's reason)
         self.wr_closed = False         # a write found the connection closed (closed_reason ran)
@@ -409,6 +410,15 @@ class RawConnection:
         if not hmac.compare_digest(v.signature, want):
             raise self._fail(AuthenticationError("the server did not prove it holds the verifier", code=8))
         self.binding_type = cb_type
+        # the session's own id, the first frame after the verdict (section 4: SESSION, once); an ERROR there is a login
+        # the server answered and then refused (a role's caps): its code and words are the login's error
+        m = self._next(True)
+        if m.type == w.SESSION:
+            self.session_id = m.sid
+        elif m.type == w.ERROR:
+            raise self._fail(server_error(m.code, m.index, m.message, prefix="the server refused the login: "))
+        else:
+            raise self._protocol("not a SESSION", "the first frame after the verdict")
 
     # ---- requests ----
 
@@ -601,6 +611,8 @@ class RawConnection:
         elif t == w.KILL_DONE:
             ok = self.kills > 0
             self.kills -= ok
+        elif t == w.SESSION:  # once, read by the login itself
+            ok = False
         elif t == w.COLUMNS:
             ok = self.outstanding > 0 and self._cols is None
         elif t == w.READY:

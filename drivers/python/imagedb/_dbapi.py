@@ -146,6 +146,12 @@ class Connection:
         self._raw.send_ping()
         self._await(w.PONG)
 
+    @property
+    def session_id(self):
+        """this connection's own session id (the server's SESSION, section 4): the id sessions() lists it by and kill()
+        takes; unique within one server's life"""
+        return self._raw.session_id
+
     def sessions(self):
         """SESSIONS: a superuser's every session, a role's its own role's: [imagedb.Session(id, role, endpoint (1 TCP, 2
         the socket), state (0 idle, 1 running, 2 in a transaction, 3 receiving a COPY's data), age_ms, name)]"""

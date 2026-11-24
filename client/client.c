@@ -28,6 +28,7 @@ struct imdbc {
     uint8_t *cbody;    /* the last COLUMNS' body, kept while ROWS are read against it */
     imdbw_msg cols;
     bool has_cols;
+    uint64_t sid;      /* the session's own id, its SESSION (§4): 0 until connect reads it */
     uint32_t outstanding; /* requests sent whose READY has not been read: a cancel reaches only one of them (one asked
                            * between requests would otherwise cancel the next statement: N1d's review) */
 };
@@ -233,6 +234,28 @@ static int authenticate(imdbc *c, uint8_t endpoint, uint8_t cb, const uint8_t bi
     return rc;
 }
 
+/* §4: the session's own id, the first frame after a login's verdict (SESSION, once); an ERROR there is a login the
+ * server answered and then refused (a role's caps: --role-conns, the superusers' reserve): its code and words are the
+ * connect's error; any other frame a protocol error */
+static _Thread_local bool g_no_session; /* tests: connect returns at the verdict, the first frame left to the caller (a
+                                          * refused login held open); this thread's alone */
+void imdbc_test_no_session(bool on) { g_no_session = on; }
+
+static int take_session(imdbc *c, imdb_err *e)
+{
+    if (g_no_session) return IMDB_OK;
+    imdbw_msg m;
+    if (imdbc_next(c, &m, e)) return e->code;
+    if (m.type == IMDBW_SESSION) {
+        c->sid = m.sid;
+        return IMDB_OK;
+    }
+    if (m.type == IMDBW_ERROR && m.ntexts && m.code && m.code <= 64)
+        return imdb_fail(e, -(int)m.code, "the server refused the login: %.*s", (int)m.texts[0].len,
+                         (const char *)m.texts[0].p);
+    return imdb_fail(e, IMDB_ERR_CORRUPT, "the server's first frame after its verdict is not a SESSION");
+}
+
 static imdbc *conn_new(int domain, imdb_err *e)
 {
     imdbc *c = imdbw_alloc(1, sizeof *c);
@@ -278,6 +301,7 @@ int imdbc_connect(const char *path, const char *user, const char *pw, size_t pwl
     uint8_t zero[IMDBW_KEY] = {0};
     int rc = nonblocking(c->fd, e);
     if (!rc) rc = authenticate(c, IMDBW_EP_UNIX, IMDBW_CB_NONE, zero, user, ulen, pw, pwlen, e);
+    if (!rc) rc = take_session(c, e);
     if (rc) {
         imdbc_close(c);
         return rc;
@@ -333,6 +357,7 @@ int imdbc_connect_tcp(const char *host, const char *port, const imdbc_tls *tls, 
     uint8_t binding[IMDBW_KEY];
     if (!rc && imdbt_binding(c->tls, binding)) rc = imdb_fail(e, IMDB_ERR_STATE, "TLS: the exporter");
     if (!rc) rc = authenticate(c, IMDBW_EP_TCP, IMDBW_CB_EXPORTER, binding, user, ulen, pw, pwlen, e);
+    if (!rc) rc = take_session(c, e);
     imdb_wipe(binding, sizeof binding);
     if (rc) {
         imdbc_close(c);
@@ -507,6 +532,14 @@ int imdbc_next(imdbc *c, imdbw_msg *m, imdb_err *e)
         imdbw_free(body);
         return e->code;
     }
+    if (type == IMDBW_SESSION) { /* once, the first frame after the verdict (§4) */
+        if (c->sid) {
+            imdbw_msg_free(&got);
+            imdbw_free(body);
+            return imdb_fail(e, IMDB_ERR_CORRUPT, "a second SESSION from the server");
+        }
+        c->sid = got.sid;
+    }
     if (type == IMDBW_COLUMNS) { /* kept: the ROWS after it are read against it */
         if (c->has_cols) imdbw_msg_free(&c->cols);
         imdbw_free(c->cbody);
@@ -523,6 +556,8 @@ int imdbc_next(imdbc *c, imdbw_msg *m, imdb_err *e)
 const imdbw_msg *imdbc_columns(const imdbc *c) { return c->has_cols ? &c->cols : NULL; }
 
 int imdbc_fd(const imdbc *c) { return c->fd; }
+
+uint64_t imdbc_session_id(const imdbc *c) { return c->sid; }
 
 void imdbc_set_timeout(imdbc *c, uint32_t ms) { c->timeout_ms = ms; }
 

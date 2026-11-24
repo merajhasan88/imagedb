@@ -280,6 +280,11 @@ public final class Frames {
             if (code > Wire.KILL_NONE || sid == 0) throw WireException.corrupt("a KILL_DONE's code or a session id of 0");
             return new Msg.KillDone(code, sid);
         }
+        case Wire.SESSION: {
+            long sid = r.u64("a SESSION");
+            if (sid == 0) throw WireException.corrupt("a SESSION of a session id of 0");
+            return new Msg.SessionId(sid);
+        }
         default: throw WireException.corrupt("a frame of a type the protocol does not define");
         }
     }

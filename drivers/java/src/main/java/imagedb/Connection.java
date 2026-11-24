@@ -293,6 +293,10 @@ public final class Connection implements AutoCloseable {
         }
     }
 
+    /** this connection's own session id (the server's SESSION, §4): the id {@link #sessions} lists it by and KILL takes;
+     * unique within one server's life */
+    public long sessionId() { return w.sessionId(); }
+
     /** SESSIONS: a superuser's every session, a role's its own role's; ids strictly increasing */
     public List<Msg.Session> sessions() throws ImagedbException {
         lock();

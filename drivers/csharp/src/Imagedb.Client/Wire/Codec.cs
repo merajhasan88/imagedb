@@ -264,7 +264,7 @@ public static class Codec
         uint len = BinaryPrimitives.ReadUInt32LittleEndian(head);
         byte t = head[4];
         if (len < 1 || len > Protocol.FrameMax) throw Limit($"a frame of {len} bytes (1 to {Protocol.FrameMax})");
-        bool known = fromServer ? t >= (byte)FrameType.Columns && t <= (byte)FrameType.KillDone
+        bool known = fromServer ? t >= (byte)FrameType.Columns && t <= (byte)FrameType.Session
                                 : t >= (byte)FrameType.Query && t <= (byte)FrameType.Kill;
         if (!known) throw Corrupt($"a frame of type {t}, which this side does not send");
         length = (int)len;
@@ -405,6 +405,7 @@ public static class Codec
             FrameType.Pong => new EmptyMessage(FrameType.Pong),
             FrameType.SessionsList => ReadSessions(ref r),
             FrameType.KillDone => ReadKillDone(ref r),
+            FrameType.Session => ReadSession(ref r),
             _ => throw Corrupt($"a frame of type {(byte)type}, which the server does not send"),
         };
         if (r.Left != 0) throw Corrupt("a body with bytes past its end");
@@ -546,6 +547,13 @@ public static class Codec
         ulong sid = r.U64();
         if (code > 1 || sid == 0) throw Corrupt("a KILL_DONE's code or a session id of 0");
         return new KillDoneMessage(code, sid);
+    }
+
+    private static SessionMessage ReadSession(ref ByteReader r)
+    {
+        ulong sid = r.U64();
+        if (sid == 0) throw Corrupt("a SESSION of a session id of 0");
+        return new SessionMessage(sid);
     }
 
     // ---- the client's requests: strict decoders (a server's side: the tests' mock, and the encoders' round trip) ----
@@ -738,6 +746,10 @@ public static class Codec
                 if (kd.Code > 1 || kd.SessionId == 0) throw new ArgumentException("KILL_DONE: its code or session 0");
                 w.U8(kd.Code);
                 w.U64(kd.SessionId);
+                break;
+            case SessionMessage sm:
+                if (sm.SessionId == 0) throw new ArgumentException("SESSION: session 0");
+                w.U64(sm.SessionId);
                 break;
             default:
                 throw new ArgumentException($"no server frame {m.Type}");

@@ -488,7 +488,7 @@ test('server frames: t_wire_bounds bodies taken and refused (t_wire.c 959-1042)'
     assert.strictEqual(code(() => w.checkHead(0, F.READY, true)), ERR.LIMIT);
     assert.strictEqual(code(() => w.checkHead(w.FRAME_MAX + 1, F.READY, true)), ERR.LIMIT);
     assert.strictEqual(code(() => w.checkHead(w.FRAME_MAX, F.READY, true)), 0);
-    for (const t of [0, 1, 12, 63, 75, 255]) assert.strictEqual(code(() => w.checkHead(5, t, true)), ERR.CORRUPT);
+    for (const t of [0, 1, 12, 63, 76, 255]) assert.strictEqual(code(() => w.checkHead(5, t, true)), ERR.CORRUPT); // 75: SESSION
     const fr = new w.FrameReader(true);
     fr.push(hex('ffffffff 47'));
     assert.strictEqual(code(() => fr.next()), ERR.LIMIT); /* refused at its head: nothing sized by it */

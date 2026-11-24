@@ -92,6 +92,7 @@ public enum FrameType : byte
     Pong = 72,
     SessionsList = 73,
     KillDone = 74,
+    Session = 75, // the session's own id, once, the first frame after a login's verdict (§4)
 }
 
 /// <summary>The hello's flags: its channel binding's type (§8f).</summary>

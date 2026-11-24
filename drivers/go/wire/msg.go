@@ -49,6 +49,8 @@ type (
 		Code    uint8 // Killed or KillNone
 		Session uint64
 	}
+	// SessionID is the SESSION frame: the session's own id (§4), the first frame after a login's verdict, once.
+	SessionID struct{ ID uint64 }
 	// Error ends a statement (or a batch: Index names the statement or parameter set that failed).
 	ErrorMsg struct {
 		Code    uint32
@@ -135,6 +137,7 @@ func (Ready) Type() FrameType        { return TReady }
 func (Pong) Type() FrameType         { return TPong }
 func (SessionsList) Type() FrameType { return TSessionsList }
 func (KillDone) Type() FrameType     { return TKillDone }
+func (SessionID) Type() FrameType    { return TSession }
 
 // ---- column rules ----
 
@@ -514,6 +517,12 @@ func bodyGet(t FrameType, r *rd, cols *Columns) (Msg, error) {
 			return nil, corrupt("a KILL_DONE's code or a session id of 0")
 		}
 		return k, nil
+	case TSession:
+		s := SessionID{ID: r.u64()}
+		if r.err || s.ID == 0 {
+			return nil, corrupt("a SESSION of a session id of 0")
+		}
+		return s, nil
 	case TSessionsList:
 		n := r.u32()
 		if r.err || n > SessionsMax || uint64(n) > uint64(r.left()/sessMin) {
@@ -886,6 +895,11 @@ func bodyPut(b []byte, m Msg, cols *Columns) ([]byte, error) {
 		}
 		b = append(b, m.Code)
 		return le.AppendUint64(b, m.Session), nil
+	case SessionID:
+		if m.ID == 0 {
+			return b, refused("a SESSION of a session id of 0")
+		}
+		return le.AppendUint64(b, m.ID), nil
 	case SessionsList:
 		if len(m.Sessions) > SessionsMax {
 			return b, refused("a SESSIONS_LIST past 65,536 sessions")

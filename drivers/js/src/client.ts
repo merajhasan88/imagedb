@@ -241,6 +241,10 @@ export class Client extends EventEmitter {
     private killQ: { sid: bigint; d: Deferred<boolean> }[] = [];
     private holds = 0;
     private lastError: ServerError | null = null; /* the last frame read, when it was an ERROR (closed_reason's rule) */
+    /** this connection's own session id (the server's SESSION, §4): the id sessions() lists it by and kill() takes; unique
+     * within one server's life */
+    sessionId: bigint = 0n;
+    private sessionWait: { resolve: () => void; reject: (e: unknown) => void } | null = null; /* the login, for its SESSION */
     private cause: Error | null = null;
     private closing = false;
     private closedBy: 'client' | null = null;
@@ -310,7 +314,11 @@ export class Client extends EventEmitter {
             serverSig.fill(0);
         }
         this.mode = 'frames';
-        this.pump(); /* frames the server sent at once (an ERROR for a bound, then its close) */
+        /* the session's own id, the first frame after the verdict (§4: SESSION, once); an ERROR there is a login the server
+         * answered and then refused (a role's caps), its code and words the login's error; anything else a protocol error */
+        const first = new Promise<void>((resolve, reject) => { this.sessionWait = { resolve, reject }; });
+        this.pump();
+        await first;
     }
 
     /* ---- requests ---- */
@@ -518,6 +526,20 @@ export class Client extends EventEmitter {
         const cols = type === F.ROWS && head && head.cur ? head.cur.wcols : null;
         const m: ServerMsg = decodeServer(type, body, cols);
         this.lastError = null;
+        if (this.sessionWait) {
+            const w = this.sessionWait;
+            this.sessionWait = null;
+            if (m.type === 75) {
+                this.sessionId = m.sid;
+                w.resolve();
+                return;
+            }
+            const e = m.type === 67 ? new ServerError(m.code, m.index, 'the server refused the login: ' + m.message)
+                : new ProtocolError(ERR.CORRUPT, 'the first frame after the verdict is not a SESSION');
+            w.reject(e);
+            throw e;
+        }
+        if (m.type === 75) this.bad('a second SESSION');
         switch (m.type) {
             case 72: {
                 const d = this.pongs.shift();
@@ -785,6 +807,10 @@ export class Client extends EventEmitter {
         if (this.waiter) {
             this.waiter.reject(perr ?? ce);
             this.waiter = null;
+        }
+        if (this.sessionWait) {
+            this.sessionWait.reject(perr ?? ce);
+            this.sessionWait = null;
         }
         for (const req of this.inflight) {
             if (req.sinkUnhook) req.sinkUnhook();

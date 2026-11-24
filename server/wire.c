@@ -962,6 +962,10 @@ static int body_get(uint8_t type, imdb_rd *r, const imdbw_msg *cols, imdbw_msg *
         m->sid = imdb_rd_u64(r);
         if (r->err || m->code > IMDBW_KILL_NONE || !m->sid) return bad(e, "a KILL_DONE's code or a session id of 0");
         return IMDB_OK;
+    case IMDBW_SESSION:
+        m->sid = imdb_rd_u64(r);
+        if (r->err || !m->sid) return bad(e, "a SESSION of a session id of 0");
+        return IMDB_OK;
     case IMDBW_SESSIONS_LIST: {
         uint32_t n = imdb_rd_u32(r);
         if (r->err || n > IMDBW_SESSIONS_MAX || n > imdb_rd_left(r) / IMDBW_SESS_MIN)
@@ -1153,6 +1157,10 @@ void imdbw_msg_put(imdbw_buf *b, const imdbw_msg *m, const imdbw_msg *cols)
     case IMDBW_KILL_DONE:
         if (m->code > IMDBW_KILL_NONE || !m->sid) b->err = true;
         imdbw_put_u8(b, (uint8_t)m->code);
+        imdbw_put_u64(b, m->sid);
+        break;
+    case IMDBW_SESSION:
+        if (!m->sid) b->err = true;
         imdbw_put_u64(b, m->sid);
         break;
     case IMDBW_SESSIONS_LIST:

@@ -34,6 +34,7 @@ public final class WireConnection implements Closeable {
     private volatile WireException broken;
     private volatile int timeoutMs;
     private Msg.Error lastError; // the last frame read, when it was an ERROR
+    private long sessionId; // the session's own id (its SESSION, §4): set at the login
 
     private static final byte[] CANCEL = Frames.empty(Wire.CANCEL);
 
@@ -44,8 +45,18 @@ public final class WireConnection implements Closeable {
         boolean ok = false;
         try {
             Login.authenticate(t, user, pw, nonce, timeoutMs);
+            WireConnection w = new WireConnection(t);
+            // the session's own id, the first frame after the verdict (§4: SESSION, once); an ERROR there is a login the
+            // server answered and then refused (a role's caps), its code and words the login's error; any other frame a
+            // protocol error
+            Msg m = w.readFrame(timeoutMs);
+            if (m instanceof Msg.Error) {
+                Msg.Error e = (Msg.Error) m;
+                throw new WireException(e.codeInt(), "the server refused the login: " + e.message);
+            }
+            if (!(m instanceof Msg.SessionId)) throw WireException.corrupt("the first frame after the verdict is not a SESSION");
             ok = true;
-            return new WireConnection(t);
+            return w;
         } finally {
             if (!ok) t.close();
         }
@@ -223,11 +234,18 @@ public final class WireConnection implements Closeable {
         byte[] body = new byte[h[0] - 1];
         readFully(body, timeout);
         Msg m = Frames.decode(h[1], body, cols);
+        if (m instanceof Msg.SessionId) { // once, the first frame after the verdict (§4)
+            if (sessionId != 0) throw WireException.corrupt("a second SESSION from the server");
+            sessionId = ((Msg.SessionId) m).id;
+        }
         if (m instanceof Msg.Columns) cols = (Msg.Columns) m;
         if (m instanceof Msg.Ready) outstanding.updateAndGet(n -> n > 0 ? n - 1 : 0);
         lastError = m instanceof Msg.Error ? (Msg.Error) m : null;
         return m;
     }
+
+    /** this session's own id (the server's SESSION, §4): the id SESSIONS lists it by and KILL takes */
+    public long sessionId() { return sessionId; }
 
     /** the next server frame, decoded (a ROWS against the last COLUMNS) */
     public Msg next() throws IOException {

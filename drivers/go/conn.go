@@ -146,6 +146,7 @@ type Conn struct {
 	boundAt   atomic.Int64  // a hard bound on reads (unix ns; 0 none): closedReason's 1 s, an answer's context ended
 
 	cols   *wire.Columns // the last COLUMNS: the ROWS after it are read against it
+	sid    uint64        // the session's own id (its SESSION, §4): set by the login
 	state  atomic.Uint32 // the last READY's state
 	broken atomic.Pointer[error]
 }
@@ -196,6 +197,24 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 		return nil, err
 	}
 	c.br = bufio.NewReaderSize(c.nc, 64<<10)
+	// the session's own id, the first frame after the verdict (§4: SESSION, once); an ERROR there is a login the
+	// server answered and then refused (a role's caps), its code and words the login's error; any other frame a
+	// protocol error
+	m, err := c.nextLocked()
+	if err == nil {
+		switch m := m.(type) {
+		case wire.SessionID: // recorded by nextLocked
+		case wire.ErrorMsg:
+			err = &Error{Code: int(m.Code), Index: int(m.Index), Message: "the server refused the login: " + m.Message, Closed: true}
+		default:
+			err = &Error{Code: CodeCorrupt, Message: fmt.Sprintf("the first frame after the verdict is a %s, not a SESSION", m.Type()),
+				Closed: true}
+		}
+	}
+	if err != nil {
+		nc.Close()
+		return nil, err
+	}
 	return c, nil
 }
 
@@ -610,6 +629,11 @@ func (c *Conn) nextLocked() (wire.Msg, error) {
 	case wire.Ready:
 		c.state.Store(uint32(m.State))
 		c.readied.Add(1)
+	case wire.SessionID: // once, the first frame after the verdict (§4)
+		if c.sid != 0 {
+			return nil, c.fail(&Error{Code: CodeCorrupt, Message: "a second SESSION from the server", Closed: true})
+		}
+		c.sid = m.ID
 	}
 	return m, nil
 }
@@ -624,6 +648,10 @@ func ioError(err error) *Error {
 	}
 	return &Error{Code: CodeIO, Message: "the connection: a read failed", Closed: true, Err: err}
 }
+
+// SessionID is this connection's own session id (the server's SESSION, §4): the id Sessions lists it by and Kill takes;
+// unique within one server's life.
+func (c *Conn) SessionID() uint64 { return c.sid }
 
 // Columns is the last COLUMNS read (the one a ROWS is read against), or nil.
 func (c *Conn) Columns() *wire.Columns { return c.cols }

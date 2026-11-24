@@ -487,6 +487,8 @@ test('SESSIONS and KILL: list, cancel another session\'s statement, terminate it
     assert.strictEqual(mine.length, 1);
     const xs = mine[0];
     assert.deepStrictEqual([xs.endpoint, xs.name, xs.state], ['tcp', 'admin', 'idle']);
+    assert.strictEqual(xs.id, x.sessionId); /* its own SESSION (§4) is the id it is listed by */
+    assert.ok(list.some((s) => s.id === y.sessionId) && y.sessionId >= 1n);
     const long = x.query('SELECT COUNT(*) FROM big AS a, big AS b WHERE a.x < b.x');
     long.catch(() => undefined);
     await sleep(200);
@@ -529,7 +531,8 @@ test('a protocol error the server answers: its ERROR, its close, then the reason
 /* a server that answers what the real one never does: the driver refuses the frame, ends the connection, and every
  * pending call rejects with the error naming it */
 const fakes: net.Server[] = [];
-function fakeServer(path: string, reply: (s: net.Socket) => void, onFrame?: (s: net.Socket, type: number) => void): Promise<net.Server> {
+function fakeServer(path: string, reply: (s: net.Socket) => void, onFrame?: (s: net.Socket, type: number) => void,
+    first: (s: net.Socket) => void = (s) => s.write(w.encodeServer({ type: 75, sid: 7n }))): Promise<net.Server> {
     const salt = Buffer.alloc(16, 9);
     const v = scramVerifier('pw-fake', salt, 4096);
     const srv = net.createServer((s) => {
@@ -553,6 +556,7 @@ function fakeServer(path: string, reply: (s: net.Socket) => void, onFrame?: (s: 
                 const am = w.authMessage(w.EP.UNIX, hello, ch, Buffer.alloc(32));
                 const r = scramServer(v.stored, v.serverKey, am, p);
                 s.write(w.encodeVerdict({ code: r.ok ? 0 : 1, sig: r.ok ? r.sig : Buffer.alloc(32) }));
+                if (r.ok) first(s); /* the first frame after the verdict: the session's own id (§4), or what the test chose */
                 stage = 2;
             }
             for (let f = stage === 2 ? fr.next() : null; f; f = fr.next()) {
@@ -609,6 +613,35 @@ test('a frame the decoder refuses ends the connection with an error naming it', 
     srv.close();
 });
 
+
+/* the SESSION frame (§4): the session's own id at the login (sessionId); an id of 0 and another frame first refuse the
+ * login (ProtocolError); an ERROR first is a login refused (its words); a second SESSION ends the connection */
+test('the SESSION frame: the id at the login, and what a strict driver refuses there', { timeout: 90000 }, async () => {
+    let k = 0;
+    const mk = async (first: (s: net.Socket) => void): Promise<string> => {
+        const path = TMP + '/fake-sess' + k++ + '.sock';
+        await fakeServer(path, () => undefined, undefined, first);
+        return path;
+    };
+    const fc = { user: 'u', password: 'pw-fake' };
+    let path = await mk((s) => s.write(w.encodeServer({ type: 75, sid: 7n })));
+    const c = await open({ socket: path }, fc);
+    assert.strictEqual(c.sessionId, 7n);
+    c.destroy(); /* (a fake: it never closes on TERMINATE, so close() would wait) */
+    path = await mk((s) => s.write(Buffer.from('090000004b0000000000000000', 'hex'))); /* an id of 0, by hand */
+    await rejectsWith(connect({ socket: path }, fc), ProtocolError, (e) => /SESSION/.test(e.message));
+    path = await mk((s) => s.write(w.encodeEmpty(w.F.PONG)));
+    await rejectsWith(connect({ socket: path }, fc), ProtocolError, (e) => /not a SESSION/.test(e.message));
+    path = await mk((s) => s.write(w.encodeServer({ type: 67, code: 3, index: 0, message: 'too many connections for this role' })));
+    await rejectsWith(connect({ socket: path }, fc), ServerError, (e) => /the server refused the login: too many/.test(e.message));
+    path = await mk((s) => {
+        s.write(w.encodeServer({ type: 75, sid: 7n }));
+        s.write(w.encodeServer({ type: 75, sid: 8n }));
+    });
+    const c2 = await open({ socket: path }, fc);
+    await rejectsWith(c2.query('SELECT 1'), ImdbError, (e) => /second SESSION/.test(e.message));
+    assert.ok(c2.closed);
+});
 /* what srv.c sends that the real server rarely shows on demand: an out-of-turn PONG between a statement's COLUMNS and
  * its ROWS, a WARNING before DONE and before an ERROR, an ERROR after rows (they are not the answer), a READY after
  * fewer DONEs than statements (a stopping server's) */

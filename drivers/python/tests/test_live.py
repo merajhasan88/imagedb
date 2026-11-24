@@ -61,8 +61,8 @@ def both():
 
 
 def own_id(conn):
-    """this session's id: the newest in SESSIONS right after its login (the tests connect one at a time)"""
-    return max(s.id for s in conn.sessions())
+    """this session's id: its SESSION (section 4), the id SESSIONS lists it by"""
+    return conn.session_id
 
 
 def ensure_big(c):
@@ -868,6 +868,7 @@ class SessionsKill(unittest.TestCase):
     def test_sessions(self):
         with sock() as c:
             me = own_id(c)
+            self.assertGreaterEqual(me, 1)  # its own SESSION, listed by SESSIONS below (ss[me])
             ss = {s.id: s for s in c.sessions()}
             s = ss[me]
             self.assertEqual((s.endpoint, s.state, s.name), (imagedb.ENDPOINT_SOCKET, imagedb.SESSION_IDLE, "admin"))

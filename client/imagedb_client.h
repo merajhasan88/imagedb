@@ -64,6 +64,12 @@ int imdbc_next(imdbc *c, imdbw_msg *m, imdb_err *e);
 /* the last COLUMNS (the one a ROWS is read against), or NULL */
 const imdbw_msg *imdbc_columns(const imdbc *c);
 int imdbc_fd(const imdbc *c);
+/* the session's own id (§4: the server's SESSION, read by connect): the id SESSIONS lists it by and KILL takes; unique
+ * within one server's life (a restarted server counts again) */
+uint64_t imdbc_session_id(const imdbc *c);
+/* tests: connect returns at the verdict, leaving the first frame (SESSION, or a refused login's ERROR) to imdbc_next;
+ * the calling thread's connects alone */
+void imdbc_test_no_session(bool on);
 /* a bound on each wait for a reply's bytes (0: none, the default): past it imdbc_next fails with IMDB_ERR_IO, the
  * connection then unusable (a frame may be part read) */
 void imdbc_set_timeout(imdbc *c, uint32_t ms);

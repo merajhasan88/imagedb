@@ -78,6 +78,9 @@ final class ServerEncoder {
             b.u8(((Msg.KillDone) m).code);
             b.u64(((Msg.KillDone) m).session);
             break;
+        case Wire.SESSION:
+            b.u64(((Msg.SessionId) m).id);
+            break;
         default: break; // COPY_IN, PONG: no body
         }
         return b.bytes();

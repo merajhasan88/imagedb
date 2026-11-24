@@ -1839,7 +1839,8 @@ static void conn_put(conn *c, const imdbw_msg *m)
         return;
     }
     o->p = b.p, o->len = b.len, o->oot = true;
-    o->pass = m->type == IMDBW_PONG || m->type == IMDBW_SESSIONS_LIST || m->type == IMDBW_KILL_DONE; /* (an ERROR never) */
+    o->pass = m->type == IMDBW_PONG || m->type == IMDBW_SESSIONS_LIST || m->type == IMDBW_KILL_DONE ||
+              m->type == IMDBW_SESSION; /* (an ERROR never) */
     pthread_mutex_lock(&s->mu);
     c->oot += o->len; /* N1e stage two */
     if (c->oot > s->n.oot_peak) s->n.oot_peak = c->oot;
@@ -2506,6 +2507,11 @@ static void *conn_main(void *arg)
     do { \
         if (why == IMDBS_END_N) why = (w); \
     } while (0)
+    if (authed && !c->refuse) { /* the session's own id, its first frame (§4): queued before any request is read, so nothing
+                                * of the session's precedes it; a KILL's ERROR is put by this thread, later */
+        imdbw_msg ss = {.type = IMDBW_SESSION, .sid = c->id};
+        conn_put(c, &ss);
+    }
     if (authed && c->refuse) { /* N1e stage two: answered, then refused: its ERROR goes out, no request is read */
         imdbw_text t = {(const uint8_t *)c->refuse, (uint32_t)strlen(c->refuse)};
         imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_LIMIT, .texts = &t, .ntexts = 1};

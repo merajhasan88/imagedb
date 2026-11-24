@@ -176,6 +176,11 @@ impl Client {
     }
 
     /// The protocol's level underneath (pipelining, raw replies).
+    /// This session's own id (the server's SESSION at the login, §4): the id `sessions` lists it by and `kill` takes.
+    pub fn session_id(&self) -> u64 {
+        self.conn.session_id()
+    }
+
     pub fn connection(&mut self) -> &mut Connection {
         &mut self.conn
     }

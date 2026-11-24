@@ -568,7 +568,7 @@ static const imdbw_text kLabels[] = {{(const uint8_t *)"", 0}, {(const uint8_t *
 
 /* the samples: one message of every type, the value-carrying ones' bytes in their own buffers */
 typedef struct smp {
-    imdbw_msg m[32];
+    imdbw_msg m[40]; /* (33 since the SESSION frame) */
     size_t n;
     size_t kcols, krows; /* the COLUMNS sample and the ROWS sample (its columns) */
     imdbw_text texts[3], labels[3];
@@ -680,6 +680,8 @@ static void samples(smp *s)
     s->m[s->n++] = (imdbw_msg){.type = IMDBW_SESSIONS_LIST};
     s->m[s->n++] = (imdbw_msg){.type = IMDBW_KILL_DONE, .code = IMDBW_KILLED, .sid = 9};
     s->m[s->n++] = (imdbw_msg){.type = IMDBW_KILL_DONE, .code = IMDBW_KILL_NONE, .sid = UINT64_MAX};
+    s->m[s->n++] = (imdbw_msg){.type = IMDBW_SESSION, .sid = 1};
+    s->m[s->n++] = (imdbw_msg){.type = IMDBW_SESSION, .sid = UINT64_MAX};
     if (imdbw_cols_index(&s->m[s->kcols])) abort();
 }
 
@@ -932,7 +934,7 @@ static void t_wire_bounds(void)
     imdb_le32(h, IMDBW_FRAME_MAX);
     CHECK(imdbw_head_get(h, false, &len, &type, &we) == 0 && len == IMDBW_FRAME_MAX);
     CHECK(imdbw_head_get(h, true, &len, &type, &we) != 0); /* a client's type from the server */
-    static const uint8_t bad_client[] = {0, 13, 63, 64, 74, 255}, bad_server[] = {0, 1, 12, 63, 75, 255};
+    static const uint8_t bad_client[] = {0, 13, 63, 64, 75, 255}, bad_server[] = {0, 1, 12, 63, 76, 255};
     for (size_t i = 0; i < sizeof bad_client; i++) {
         h[4] = bad_client[i];
         CHECK(imdbw_head_get(h, false, &len, &type, &we) != 0);
@@ -1023,6 +1025,11 @@ static void t_wire_bounds(void)
     CHECK(body(IMDBW_KILL_DONE, "02 0100000000000000", NULL) != 0);               /* code 2 */
     CHECK(body(IMDBW_KILL_DONE, "03 0100000000000000", NULL) != 0);               /* code 3 */
     CHECK(body(IMDBW_KILL_DONE, "00 0000000000000000", NULL) != 0);               /* session 0 */
+    CHECK(body(IMDBW_SESSION, "0100000000000000", NULL) == 0);                    /* the session's own id (§4) */
+    CHECK(body(IMDBW_SESSION, "ffffffffffffffff", NULL) == 0);
+    CHECK(body(IMDBW_SESSION, "0000000000000000", NULL) != 0);                    /* session 0 */
+    CHECK(body(IMDBW_SESSION, "01000000", NULL) != 0);                            /* short */
+    CHECK(body(IMDBW_SESSION, "0100000000000000 00", NULL) != 0);                 /* long */
     CHECK(body(IMDBW_SESSIONS, "00", NULL) != 0);                                 /* a body where none is */
     CHECK(body(IMDBW_SESSIONS_LIST, "00000000", NULL) == 0);
     CHECK(body(IMDBW_SESSIONS_LIST, "01000000 0100000000000000 01000000 01 00 0000000000000000 00", NULL) == 0);
@@ -1245,6 +1252,7 @@ static void t_wire_encoder_refuses(void)
     no[n++] = (imdbw_msg){.type = IMDBW_KILL, .kill = IMDBW_KILL_CANCEL, .sid = 0};
     no[n++] = (imdbw_msg){.type = IMDBW_KILL_DONE, .code = 2, .sid = 1};
     no[n++] = (imdbw_msg){.type = IMDBW_KILL_DONE, .code = 0, .sid = 0};
+    no[n++] = (imdbw_msg){.type = IMDBW_SESSION, .sid = 0};
     imdbw_sess twice[2] = {{.id = 5, .role = 1, .endpoint = 1}, {.id = 5, .role = 1, .endpoint = 1}};
     imdbw_sess badname = {.id = 1, .role = 1, .endpoint = 2, .name = bad_utf8};
     imdbw_sess noend = {.id = 1, .role = 1, .endpoint = 0};

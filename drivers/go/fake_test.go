@@ -26,6 +26,7 @@ type fakeOpts struct {
 	head    []byte // the challenge's first 12 bytes replaced (another version or magic)
 	verdict uint32
 	badSig  bool
+	first   int // after an accepting verdict: 0 SESSION 7 (§4), 1 an id of 0, 2 a PONG first, 3 two SESSIONs, 4 an ERROR
 }
 
 type fakeServer struct {
@@ -110,6 +111,21 @@ func (f *fakeServer) login(c net.Conn) {
 		c.Close()
 		return
 	}
+	var first []byte // the first frame after the verdict: the session's own id, or what the test chose
+	switch f.opts.first {
+	case 1:
+		first = []byte{9, 0, 0, 0, byte(wire.TSession), 0, 0, 0, 0, 0, 0, 0, 0} // an id of 0, by hand
+	case 2:
+		first, _ = wire.AppendFrame(nil, wire.Pong{}, nil)
+	case 3:
+		first, _ = wire.AppendFrame(nil, wire.SessionID{ID: 7}, nil)
+		first, _ = wire.AppendFrame(first, wire.SessionID{ID: 8}, nil)
+	case 4:
+		first, _ = wire.AppendFrame(nil, wire.ErrorMsg{Code: 3, Message: "too many connections for this role"}, nil)
+	default:
+		first, _ = wire.AppendFrame(nil, wire.SessionID{ID: 7}, nil)
+	}
+	c.Write(first)
 	f.sess <- &fakeSess{t: f.t, c: c}
 }
 
@@ -616,5 +632,41 @@ func TestFakePendingCancel(t *testing.T) {
 		if m := s.read(); m == nil || m.Type() != w {
 			t.Fatalf("%v, want %s: a cancel asked with nothing outstanding was sent", m, w)
 		}
+	}
+}
+
+// TestSessionFrame: the session's own id at the login (§4: SESSION, once); an id of 0 and another frame first refuse
+// the login, a second SESSION ends the connection at its read, an ERROR first is a login refused (its words).
+func TestSessionFrame(t *testing.T) {
+	f := newFake(t, fakeOpts{})
+	c, _ := f.connect(t)
+	if c.SessionID() != 7 {
+		t.Fatalf("SessionID %d, not 7", c.SessionID())
+	}
+	c.Close()
+	for _, x := range []struct {
+		first int
+		code  int
+		msg   string
+	}{
+		{1, CodeCorrupt, "SESSION"},
+		{2, CodeCorrupt, "not a SESSION"},
+		{4, 3, "the server refused the login: too many connections"},
+	} {
+		f := newFake(t, fakeOpts{first: x.first})
+		_, err := Connect(context.Background(), Config{Socket: f.path, User: "u", Password: fakePW})
+		e := asErr(t, err)
+		if e.Code != x.code || !strings.Contains(e.Error(), x.msg) {
+			t.Fatalf("first %d: %v", x.first, err)
+		}
+	}
+	f = newFake(t, fakeOpts{first: 3})
+	c2, _ := f.connect(t)
+	if c2.SessionID() != 7 {
+		t.Fatalf("SessionID %d, not 7", c2.SessionID())
+	}
+	err := c2.Ping(context.Background())
+	if e := asErr(t, err); e.Code != CodeCorrupt || !strings.Contains(e.Error(), "a second SESSION") {
+		t.Fatalf("a second SESSION: %v", err)
 	}
 }

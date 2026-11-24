@@ -620,6 +620,8 @@ fn sessions_kill_and_closed_reason() {
         let mut b = connect(&cfg);
         let list = a.sessions().unwrap();
         let bid = *list.iter().map(|s| &s.id).filter(|id| !before.contains(id)).max().expect("b's session");
+        assert_eq!(bid, b.session_id(), "b's own SESSION (§4) the id it is listed by");
+        assert!(a.session_id() >= 1 && list.iter().any(|s| s.id == a.session_id()), "a's own id listed");
         let me = list.iter().find(|s| s.id == bid).unwrap();
         assert_eq!(me.name, user());
         assert_eq!(me.endpoint, if ep == "sock" { 2 } else { 1 }, "{ep}");

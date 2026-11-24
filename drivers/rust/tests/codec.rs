@@ -369,7 +369,7 @@ fn head_bounds() {
     assert!(is_limit(&wire::head_get(&h(wire::FRAME_MAX + 1, 1), false).unwrap_err()));
     assert_eq!(wire::head_get(&h(wire::FRAME_MAX, 1), false).unwrap(), (wire::FRAME_MAX, 1));
     assert!(wire::head_get(&h(wire::FRAME_MAX, 1), true).is_err());
-    for (c, s) in [(0u8, 0u8), (13, 1), (63, 12), (64, 63), (74, 75), (255, 255)] {
+    for (c, s) in [(0u8, 0u8), (13, 1), (63, 12), (64, 63), (75, 76), (255, 255)] { // 75: SESSION
         assert!(wire::head_get(&h(1, c), false).is_err(), "client {c}");
         assert!(wire::head_get(&h(1, s), true).is_err(), "server {s}");
     }
@@ -458,6 +458,11 @@ fn body_bounds() {
     no(KILL_DONE, "02 0100000000000000");
     no(KILL_DONE, "03 0100000000000000");
     no(KILL_DONE, "00 0000000000000000");
+    ok(SESSION, "0100000000000000"); // the session's own id (§4)
+    ok(SESSION, "ffffffffffffffff");
+    no(SESSION, "0000000000000000");
+    no(SESSION, "01000000");
+    no(SESSION, "0100000000000000 00");
     no(SESSIONS, "00");
     ok(SESSIONS_LIST, "00000000");
     ok(SESSIONS_LIST, "01000000 0100000000000000 01000000 01 00 0000000000000000 00");
@@ -642,6 +647,8 @@ fn samples() -> Vec<Msg> {
         Msg::SessionsList(vec![]),
         Msg::KillDone { code: 0, session: 9 },
         Msg::KillDone { code: 1, session: u64::MAX },
+        Msg::Session(1),
+        Msg::Session(u64::MAX),
     ]
 }
 
@@ -714,7 +721,7 @@ fn drawn_bodies_one_encoding() {
         x ^= x >> 27;
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     };
-    let types: Vec<u8> = (1..=12).chain(64..=74).collect();
+    let types: Vec<u8> = (1..=12).chain(64..=75).collect();
     let (mut tried, mut taken) = (0u32, 0u32);
     let check = |frame: &[u8], tried: &mut u32, taken: &mut u32| {
         *tried += 1;
@@ -781,6 +788,7 @@ fn encoder_refuses() {
     assert!(Msg::CopyFail("x".repeat(4097)).encode().is_err());
     assert!(Msg::Kill { kind: 3, session: 1 }.encode().is_err());
     assert!(Msg::Kill { kind: 1, session: 0 }.encode().is_err());
+    assert!(Msg::Session(0).encode().is_err()); // §4: a session id of 0 is never sent
     assert!(Msg::Error(ServerError { code: 0, index: 0, message: "".into() }).encode().is_err());
     assert!(Msg::Error(ServerError { code: 1, index: 4096, message: "".into() }).encode().is_err());
     assert!(Msg::Ready(3).encode().is_err());

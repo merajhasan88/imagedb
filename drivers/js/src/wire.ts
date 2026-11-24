@@ -64,10 +64,11 @@ export const F = {
     PONG: 72,
     SESSIONS_LIST: 73,
     KILL_DONE: 74,
+    SESSION: 75, // the session's own id, once, the first frame after a login's verdict (§4)
 } as const;
 export const CLIENT_LAST = 12;
 export const SERVER_FIRST = 64;
-export const SERVER_LAST = 74;
+export const SERVER_LAST = 75;
 export const FRAME_NAMES: { [t: number]: string } = {};
 for (const k of Object.keys(F) as (keyof typeof F)[]) FRAME_NAMES[F[k]] = k;
 
@@ -813,7 +814,8 @@ export type ServerMsg =
     | { type: 71; state: number }
     | { type: 72 }
     | { type: 73; sessions: SessionMsg[] }
-    | { type: 74; code: number; sid: bigint };
+    | { type: 74; code: number; sid: bigint }
+    | { type: 75; sid: bigint };
 
 const intWidthOk = (p: number) => p === 0 || p === 16 || p === 32;
 
@@ -985,6 +987,12 @@ export function decodeServer(type: number, body: Buffer, cols: WireColumn[] | nu
             m = { type: 74, code, sid };
             break;
         }
+        case F.SESSION: {
+            const sid = r.u64();
+            if (!sid) bad("a SESSION of a session id of 0");
+            m = { type: 75, sid };
+            break;
+        }
         default:
             bad('a frame of a type the protocol does not define (' + type + ')');
     }
@@ -1092,6 +1100,10 @@ export function encodeServer(m: ServerMsg, cols: WireColumn[] | null = null): Bu
         case F.KILL_DONE:
             if (m.code > KILL_CODE.NONE || !m.sid) refuse('a KILL_DONE');
             w.u8(m.code);
+            w.u64(m.sid);
+            break;
+        case F.SESSION:
+            if (!m.sid) refuse('a SESSION');
             w.u64(m.sid);
             break;
         case F.COPY_IN:

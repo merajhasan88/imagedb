@@ -637,7 +637,7 @@ class Frames(unittest.TestCase):
         self.assertRaises(w.WireError, w.head_get, struct.pack("<I", w.FRAME_MAX + 1) + bytes([1]), False)
         self.assertEqual(w.head_get(struct.pack("<I", w.FRAME_MAX) + bytes([1]), False), (w.FRAME_MAX, 1))
         self.assertRaises(w.WireError, w.head_get, struct.pack("<I", w.FRAME_MAX) + bytes([1]), True)
-        for bc, bs in zip((0, 13, 63, 64, 74, 255), (0, 1, 12, 63, 75, 255)):
+        for bc, bs in zip((0, 13, 63, 64, 75, 255), (0, 1, 12, 63, 76, 255)):  # (75: SESSION, a server frame)
             self.assertRaises(w.WireError, w.head_get, struct.pack("<I", 1) + bytes([bc]), False)
             self.assertRaises(w.WireError, w.head_get, struct.pack("<I", 1) + bytes([bs]), True)
 

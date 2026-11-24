@@ -128,6 +128,7 @@ fn frame_type(name: &str) -> u8 {
         "PONG" => wire::PONG,
         "SESSIONS_LIST" => wire::SESSIONS_LIST,
         "KILL_DONE" => wire::KILL_DONE,
+        "SESSION" => wire::SESSION,
         _ => panic!("t_wire.c: frame {name}"),
     }
 }
@@ -175,5 +176,5 @@ fn body_bounds_from_the_file() {
         }
     }
     eprintln!("t_wire.c's body() bounds: {ok} taken, {no} refused, {lim} refused as LIMIT");
-    assert_eq!((ok, no, lim), (18, 62, 3), "t_wire.c on 2026-11-19: 18 literal bodies taken, 62 refused, 3 as LIMIT");
+    assert_eq!((ok, no, lim), (20, 65, 3), "t_wire.c on 2026-11-24 (SESSION's five): 20 literal bodies taken, 65 refused, 3 as LIMIT");
 }

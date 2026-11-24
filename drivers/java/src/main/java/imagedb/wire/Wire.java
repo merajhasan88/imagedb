@@ -45,11 +45,11 @@ public final class Wire {
     /** a verdict's code */
     public static final int VERDICT_OK = 0, VERDICT_REFUSED = 1, VERDICT_BINDING = 2;
 
-    // frame types: the client's 1 to 12, the server's 64 to 74
+    // frame types: the client's 1 to 12, the server's 64 to 75
     public static final int QUERY = 1, PREPARE = 2, EXECUTE = 3, DEALLOCATE = 4, COPY_DATA = 5, COPY_DONE = 6,
             COPY_FAIL = 7, CANCEL = 8, PING = 9, TERMINATE = 10, SESSIONS = 11, KILL = 12, CLIENT_LAST = 12;
     public static final int COLUMNS = 64, ROWS = 65, DONE = 66, ERROR = 67, WARNING = 68, COPY_IN = 69, COPY_OUT = 70,
-            READY = 71, PONG = 72, SESSIONS_LIST = 73, KILL_DONE = 74, SERVER_LAST = 74;
+            READY = 71, PONG = 72, SESSIONS_LIST = 73, KILL_DONE = 74, SESSION = 75, SERVER_LAST = 75;
 
     /** READY's states */
     public static final int IDLE = 0, IN_TXN = 1, DOOMED = 2;
@@ -122,6 +122,7 @@ public final class Wire {
         case PONG: return "PONG";
         case SESSIONS_LIST: return "SESSIONS_LIST";
         case KILL_DONE: return "KILL_DONE";
+        case SESSION: return "SESSION";
         default: return "frame type " + t;
         }
     }

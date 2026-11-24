@@ -48,7 +48,7 @@ def serve_auth(s, verdict="ok", **kw):
         pass
 
 
-def _serve_auth(s, verdict="ok", head=None, pad=False, close_after_hello=False):
+def _serve_auth(s, verdict="ok", head=None, pad=False, close_after_hello=False, first="session"):
     hello = recv_exact(s, w.HELLO_LEN)
     if close_after_hello:
         s.close()
@@ -79,6 +79,20 @@ def _serve_auth(s, verdict="ok", head=None, pad=False, close_after_hello=False):
     else:
         v = w.Verdict(2, bytes(32))
     s.sendall(w.verdict_put(v))
+    if v.code != 0:
+        return
+    # the first frame after the verdict (section 4): the session's own id, once; or what a strict client refuses
+    if first == "session":
+        send_msg(s, w.Msg(w.SESSION, sid=7))
+    elif first == "second":
+        send_msg(s, w.Msg(w.SESSION, sid=7))
+        send_msg(s, w.Msg(w.SESSION, sid=8))
+    elif first == "sid0":
+        s.sendall(struct.pack("<I", 9) + bytes([w.SESSION]) + bytes(8))
+    elif first == "other":
+        send_msg(s, w.Msg(w.PONG))
+    elif first == "error":
+        send_msg(s, w.Msg(w.ERROR, code=3, index=0, message="too many connections for this role (--role-conns)"))
 
 
 def pair(timeout=5.0):
@@ -117,6 +131,31 @@ class Login(unittest.TestCase):
                 login(verdict)
             self.assertIn(words, str(cm.exception))
             self.assertEqual(cm.exception.code, 8)
+
+    def test_session(self):
+        """the first frame after the verdict is the session's own id (section 4: SESSION, once)"""
+        raw, s = login()
+        self.assertEqual(raw.session_id, 7)
+        raw.close()
+        s.close()
+
+    def test_session_refusals(self):
+        """an id of 0, another frame first: protocol errors at the login; a second SESSION: one at the next read; an
+        ERROR first: a login the server answered and then refused, its words the error"""
+        for first in ("sid0", "other"):
+            with self.assertRaises(imagedb.ProtocolError) as cm:
+                login(first=first)
+            self.assertIn("IMDBWIR1", str(cm.exception))
+        with self.assertRaises(imagedb.OperationalError) as cm:
+            login(first="error")
+        self.assertIn("the server refused the login: too many connections", str(cm.exception))
+        self.assertEqual(cm.exception.code, 3)
+        raw, s = login(first="second")
+        self.assertEqual(raw.session_id, 7)
+        with self.assertRaises(imagedb.ProtocolError):
+            raw.next()
+        raw.close()
+        s.close()
 
     def test_wrong_password_proof(self):
         """the proof the driver computes is RFC 5802's: the scripted server's own check refuses another password"""
