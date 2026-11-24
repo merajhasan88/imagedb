@@ -109,6 +109,8 @@
 #define IMDB_GROUP_MAX          256u         /* group commit: deferred commits a group holds at most  */
 #define IMDB_GROUP_BYTES        (4u << 20)   /* group commit: and their frames' bytes                */
 #define IMDB_GROUP_AGE_US       2000u        /* group commit: a group older synced at a statement's start and checks */
+#define IMDB_TAIL_REREADS       3u           /* D37: a reader beside a live writer reads a bad last tail again, at most */
+#define IMDB_TAIL_REREAD_NS     10000000L    /* D37: so long between (a write in progress ends within microseconds) */
 #define IMDB_MAX_SYNC_TIMEOUT_MS 3600000u    /* SET sync_timeout_ms (an hour)         */
 #define IMDB_MAX_STATEMENT_TIMEOUT_MS 86400000u /* SET statement_timeout (a day; 0: none) */
 #define IMDB_MAX_UNACKED        (1u << 20)   /* commits ship --acks sends past the last acknowledgement */

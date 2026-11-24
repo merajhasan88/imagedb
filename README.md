@@ -313,6 +313,11 @@ a newer server; after that release, any change is a version step.
   so it pays once more than two commits share a sync (measured here: 3.8 at
   four clients, 15.7 at sixteen) and costs a lone writer one flush more than a
   plain synced commit. Off by default; refused with `--nosync`.
+- A read-only open beside a live writer (`dump`, `sql --read-only`) reads the log while it is
+  written. A buffered read takes no lock against a write, so the last sector can read part way
+  through an append: a damaged tail in the last segment is read again, up to three times 10 ms
+  apart, until two reads agree, and only a tail that stays the same is refused. A writable open
+  holds the directory's lock, so nothing writes beside it, and reads once.
 - `imagedb recover <dir>` shows such damage. Restore the segment from a
   replica to keep the commits, or run
   `imagedb recover <dir> --discard-tail --save FILE` to drop them explicitly

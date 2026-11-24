@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -206,6 +207,45 @@ int imdb_logseg_load(int logfd, uint64_t first, imdb_logseg *s, imdb_err *e)
     if (s->tail != IMDB_SCAN_END) snprintf(s->tail_msg, sizeof s->tail_msg, "%s", et.msg);
     imdb_wipe(s->buf + s->len, s->size - s->len); /* what is left of the sectors: callers wipe only the frames */
     return IMDB_OK;
+}
+
+/* D37: a reader beside a live writer (a read-only open, VERIFY on one) may catch the last segment's tail part way
+ * through the writer's copy into the page cache: a buffered read takes no lock against a write (tornread.c: mixed reads
+ * on ext4, the SSD and tmpfs alike), so a frame being written may read as DAMAGED, or two appends straddling the page
+ * the read has reached as a tag no write could have there, CORRUPT. Such a tail is read again after a short wait, the
+ * newer read taken each time: a write in progress has ended by then, so a tail that changed was being written and the
+ * newer verdict stands; one reading the same twice (the verdict, where the frames end, its message) is what the scan
+ * said. ship's live reader is the model (a frame not whole past the watermark waits for the next poll). Never a lock:
+ * a reader's flock on LOCK, however brief, would refuse a writer's open. */
+static void (*g_reread_hook)(void *); /* tests: called before each read again (the writer finishing its copy) */
+static void *g_reread_ctx;
+static _Atomic unsigned long g_rereads;
+void imdb_test_logseg_reread_hook(void (*fn)(void *), void *ctx)
+{
+    g_reread_hook = fn;
+    g_reread_ctx = ctx;
+}
+unsigned long imdb_test_logseg_rereads(void) { return g_rereads; }
+
+int imdb_logseg_load_settled(int logfd, uint64_t first, imdb_logseg *s, imdb_err *e)
+{
+    int rc = imdb_logseg_load(logfd, first, s, e);
+    for (unsigned k = 0; !rc && k < IMDB_TAIL_REREADS && s->tagged &&
+                         (s->tail == IMDB_SCAN_DAMAGED || s->tail == IMDB_SCAN_CORRUPT); k++) {
+        struct timespec ts = {0, IMDB_TAIL_REREAD_NS};
+        (void)nanosleep(&ts, NULL);
+        g_rereads++;
+        if (g_reread_hook) g_reread_hook(g_reread_ctx);
+        imdb_logseg t;
+        imdb_err e2 = {0};
+        if (imdb_logseg_load(logfd, first, &t, &e2)) break; /* the read before stands */
+        bool same = t.tail == s->tail && t.len == s->len && t.end.frames == s->end.frames &&
+                    t.end.last == s->end.last && t.end.dirty == s->end.dirty && !strcmp(t.tail_msg, s->tail_msg);
+        imdb_logseg_free(s);
+        *s = t;
+        if (same) break;
+    }
+    return rc;
 }
 
 bool imdb_logseg_blank(const imdb_logseg *s)

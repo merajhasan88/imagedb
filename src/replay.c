@@ -857,7 +857,8 @@ static int replay_segment(imdb_db *db, size_t si, bool ro, imdb_err *e)
     uint64_t first = db->segs[si];
     bool last = si + 1 == db->nsegs;
     imdb_logseg seg;
-    if (imdb_logseg_load(db->logdirfd, first, &seg, e)) return e->code;
+    /* D37: a read-only open's last segment may be one a live writer is writing: its tail settled by a second read */
+    if ((ro && last ? imdb_logseg_load_settled : imdb_logseg_load)(db->logdirfd, first, &seg, e)) return e->code;
     if (!seg.tagged && db->log_tagged && !(last && imdb_logseg_blank(&seg))) { /* the format only moves forward */
         imdb_logseg_free(&seg);
         return imdb_fail(e, IMDB_ERR_CORRUPT, "segment %llu is untagged, after a tagged one", (unsigned long long)first);

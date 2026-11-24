@@ -801,6 +801,127 @@ static void t_tseg_blank_not_last(void)
     CHECK(audit_verdict(dir) != 0);
 }
 
+/* D37: a reader beside a live writer may catch the last segment's tail part way through the writer's copy (a buffered
+ * read takes no lock against a write). Two shapes, made in a synchronous database's last segment: the straddle (a
+ * commit's group read as zeros while the group after it reads whole: "a tag no write there could have", CORRUPT) and a
+ * last frame half copied (its body's end still zeros: DAMAGED). A read-only open reads such a tail again: when the
+ * bytes stay (real damage) it refuses as before; when the writer's copy has ended by the second read (the hook puts
+ * the bytes back) it takes the newer read and opens at the last commit, and VERIFY on it agrees. A writable open
+ * never reads again (no live writer beside it: it holds LOCK). */
+typedef struct {
+    const char *path;
+    const uint8_t *orig;
+    size_t n;
+} reread_ctx;
+
+static void put_back(void *p)
+{
+    reread_ctx *c = p;
+    int fd = open(c->path, O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (pwrite(fd, c->orig, c->n, 0) != (ssize_t)c->n) abort();
+        close(fd);
+    }
+}
+
+static int open_ro(const char *dir, imdb_db **db)
+{
+    imdb_open_opts o = {.sync = 1, .read_only = true};
+    imdb_err e = {0};
+    *db = NULL;
+    int rc = imdb_open(dir, &o, db, &e);
+    snprintf(g_errmsg, sizeof g_errmsg, "%s", e.msg);
+    return rc;
+}
+
+static void t_tseg_reader_settles(void)
+{
+    char *dir = path_join(test_tmpdir(), "live");
+    OK(imdb_init(dir, false, NULL, E));
+    imdb_open_opts o = {.sync = 1};
+    imdb_db *db = NULL;
+    OK(imdb_open(dir, &o, &db, E));
+    if (!db) return;
+    OK(make_table(db, E));
+    for (int64_t i = 1; i <= 4; i++) OK(ins1(db, i, 7, 100, "row"));
+    uint64_t last = db->seq;
+    imdb_close(db);
+    char *path = seg_path(dir, -1);
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    off_t size = lseek(fd, 0, SEEK_END);
+    uint8_t *orig = malloc((size_t)size), *b = malloc((size_t)size);
+    CHECK(pread(fd, orig, (size_t)size, 0) == size);
+    reread_ctx rc = {path, orig, (size_t)size};
+    uint64_t nsec = (uint64_t)size / SEC, lastsec = 0;
+    for (int shape = 0; shape < 2; shape++) {
+        memcpy(b, orig, (size_t)size);
+        if (shape == 0) { /* the straddle: commit last-1's group read as zeros, last's group whole */
+            unsigned zeroed = 0;
+            for (uint64_t k = 1; k < nsec; k++)
+                if ((tag_of(b, k) & ~IMDB_TSEG_TOP) == last - 1) memset(b + k * SEC, 0, SEC), zeroed++;
+            CHECK(zeroed > 0);
+        } else { /* the last frame half copied: the last 16 bytes of its sector's payload still zeros */
+            for (uint64_t k = 1; k < nsec; k++)
+                if ((tag_of(b, k) & ~IMDB_TSEG_TOP) == last) lastsec = k;
+            CHECK(lastsec > 0);
+            size_t end = 0;
+            for (size_t i = 8; i < SEC; i++)
+                if (b[lastsec * SEC + i]) end = i;
+            CHECK(end > 8 + 16);
+            memset(b + lastsec * SEC + end - 15, 0, 16);
+        }
+        CHECK(pwrite(fd, b, (size_t)size, 0) == size);
+        /* real damage: read again, the same, refused as before */
+        unsigned long r0 = imdb_test_logseg_rereads();
+        CHECK(open_ro(dir, &db) != IMDB_OK && db == NULL);
+        CHECK(imdb_test_logseg_rereads() > r0);
+        /* a write in progress: by the second read the writer's copy has ended */
+        imdb_test_logseg_reread_hook(put_back, &rc);
+        r0 = imdb_test_logseg_rereads();
+        CHECK(open_ro(dir, &db) == IMDB_OK && db && db->seq == last);
+        CHECK(imdb_test_logseg_rereads() == r0 + 1);
+        imdb_test_logseg_reread_hook(NULL, NULL);
+        if (db) {
+            CHECK(pk_lookup(db, 4, db->seq) != IMDB_NONE);
+            imdb_verify_report vr;
+            memset(&vr, 0, sizeof vr);
+            OK(imdb_verify(db, &vr, E));
+            imdb_close(db);
+        }
+        /* a writable open: no reader's second look (it holds LOCK: nobody writes beside it) */
+        CHECK(pwrite(fd, b, (size_t)size, 0) == size);
+        r0 = imdb_test_logseg_rereads();
+        imdb_err e2 = {0};
+        db = NULL;
+        CHECK(imdb_open(dir, &o, &db, &e2) != IMDB_OK && db == NULL);
+        CHECK(imdb_test_logseg_rereads() == r0);
+        CHECK(pwrite(fd, orig, (size_t)size, 0) == size);
+        /* VERIFY on a read-only handle reads the log again: the same rule (opened whole, the tail then caught) */
+        CHECK(open_ro(dir, &db) == IMDB_OK && db);
+        if (db) {
+            CHECK(pwrite(fd, b, (size_t)size, 0) == size);
+            imdb_verify_report vr;
+            memset(&vr, 0, sizeof vr);
+            imdb_err ev = {0};
+            r0 = imdb_test_logseg_rereads();
+            CHECK(imdb_verify(db, &vr, &ev) != IMDB_OK); /* the bytes stay: refused */
+            CHECK(imdb_test_logseg_rereads() > r0);
+            imdb_test_logseg_reread_hook(put_back, &rc);
+            r0 = imdb_test_logseg_rereads();
+            memset(&vr, 0, sizeof vr);
+            OK(imdb_verify(db, &vr, E)); /* the writer's copy ended by the second read */
+            CHECK(imdb_test_logseg_rereads() == r0 + 1);
+            imdb_test_logseg_reread_hook(NULL, NULL);
+            imdb_close(db);
+        }
+    }
+    close(fd);
+    free(orig);
+    free(b);
+}
+
 const test_case tseg_tests[] = {
     {"tseg_groups", t_tseg_groups},
     {"tseg_layout", t_tseg_layout},
@@ -820,5 +941,6 @@ const test_case tseg_tests[] = {
     {"tseg_blank_last", t_tseg_blank_last},
     {"tseg_untagged_refused", t_tseg_untagged_refused},
     {"tseg_blank_not_last", t_tseg_blank_not_last},
+    {"tseg_reader_settles", t_tseg_reader_settles},
 };
 const size_t tseg_ntests = sizeof tseg_tests / sizeof *tseg_tests;

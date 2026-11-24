@@ -5386,7 +5386,7 @@ int imdb_set_group_commit(imdb_db *db, bool on, imdb_err *e)
     if (db->group_ok) return IMDB_OK;
     /* DURABLE strict from here on, the deferred commits' and every other's: a strict record followed by a plain one
      * (rewritten in place unsynced) could survive a crash alone, and a damaged frame of a commit acknowledged after it
-     * would then be dropped as never acknowledged. The strict record is published now, fsynced, before any commit
+     * would then be dropped as never acknowledged. The strict record is published now, synced, before any commit
      * defers (every commit to db->seq is durable: a synchronous handle with no group open), so the first group too
      * lies past a strict watermark (the advisor's 13:16 review: else a torn sector in it was DAMAGED past the open's
      * plain record, an operator's recover) */

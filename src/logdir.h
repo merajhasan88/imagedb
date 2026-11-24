@@ -64,6 +64,12 @@ typedef struct imdb_logseg {
  * untagged format of before the tagged log (2026-10-27), refused by name (UNSUPPORTED), else damage (CORRUPT). */
 int imdb_logseg_untagged_check(const uint8_t *b, size_t n, uint64_t first, imdb_err *e);
 int imdb_logseg_load(int logfd, uint64_t first, imdb_logseg *s, imdb_err *e);
+/* D37: as imdb_logseg_load, a DAMAGED or CORRUPT tail read again (IMDB_TAIL_REREADS times, IMDB_TAIL_REREAD_NS apart) until
+ * two reads agree: a reader beside a live writer (a read-only open's last segment, VERIFY on one), never a writer's own */
+int imdb_logseg_load_settled(int logfd, uint64_t first, imdb_logseg *s, imdb_err *e);
+/* tests: a function called before each such second read, and how many there have been */
+void imdb_test_logseg_reread_hook(void (*fn)(void *), void *ctx);
+unsigned long imdb_test_logseg_rereads(void);
 void imdb_logseg_free(imdb_logseg *s); /* wipes: an erased payload may be in it until redaction */
 /* The time of the segment's first commit, from its first frame alone (expiry: db.c): the frame read
  * and checked whole (either format), then decoded, which checks its header against the descriptor's

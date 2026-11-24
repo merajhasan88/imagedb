@@ -1528,7 +1528,10 @@ static int verify_log(imdb_db *db, vctx *x, double *t_read, double *t_par, doubl
         if (si + 1 < nseg && sfirst[si + 1] - 1 <= x->seq) continue; /* below the floor, not yet cut */
         double t0 = vnow();
         imdb_logseg seg;
-        if ((rc = imdb_logseg_load(db->logdirfd, sfirst[si], &seg, e))) break;
+        /* D37: a read-only handle's last segment may be a live writer's: its tail settled by a second read */
+        if ((rc = (db->read_only && si + 1 == nseg ? imdb_logseg_load_settled : imdb_logseg_load)(db->logdirfd, sfirst[si], &seg,
+                                                                                                e)))
+            break;
         uint8_t *buf = seg.buf;
         size_t len = seg.len;
         bool tail_left = seg.tagged && seg.tail != IMDB_SCAN_END; /* a tagged segment: its verdict after the frames */

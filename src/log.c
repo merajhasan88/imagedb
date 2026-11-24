@@ -2256,7 +2256,7 @@ int imdb_tail_check(const imdb_durable *w, bool have_w, uint64_t last, imdb_scan
                          "acknowledged commits with imagedb recover",
                          (unsigned long long)w->seq, (unsigned long long)last, what);
     /* A complete frame failing its checksum is a torn append or later damage to it. Only a strict
-     * watermark (fsynced before each commit returned) proves it was never acknowledged; any other may
+     * watermark (synced before each commit returned) proves it was never acknowledged; any other may
      * lag after an OS crash, so nothing is dropped on its word (the user's contract, 2026-10-22). */
     if (st == IMDB_SCAN_DAMAGED && !have_w)
         return imdb_fail(e, IMDB_ERR_CORRUPT,
