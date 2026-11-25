@@ -207,6 +207,22 @@ int imdb_exec_one(imdb_session *s, const char *sql, size_t len, const imdb_value
 int imdb_prepare(imdb_session *s, const char *name, const char *sql, size_t len, imdb_err *e);
 int imdb_execute(imdb_session *s, const char *name, const imdb_value *params, uint32_t nparams, imdb_result *res,
                  imdb_err *e);
+/* N2a: a prepared statement described without running it (the PostgreSQL front end's Describe): res its result's columns as
+ * a run's would be (names, types, scales, ENUM ids, a top-level SUM's width), no row, at the session's read point; nothing
+ * read, written, locked or committed. A statement with no result describes no column (res->has_rows false) */
+typedef struct imdb_param_desc {
+    uint8_t type;  /* 0: no use decides it (PostgreSQL's "could not determine data type": a client sends text) */
+    uint8_t scale; /* a DECIMAL's */
+    uint8_t width; /* an INT64 column's precision: 16, 32, 0 (64) */
+    uint16_t eid;  /* an ENUM's type */
+} imdb_param_desc;
+int imdb_describe(imdb_session *s, const char *name, imdb_result *res, imdb_param_desc params[IMDB_MAX_PARAMS],
+                  uint16_t *nparams, imdb_err *e);
+/* N2a: imdb_prepare with declared types (the extended protocol's Parse): types[i] declares $(i + 1) as a column's type (a
+ * DECIMAL's scale, an INT64's width, an ENUM's id now: kept by its name, resolved again at each run as PREPARE's types
+ * are); type 0 leaves it to its uses. Each checked: a column type, each field its type's alone; at most IMDB_MAX_PARAMS */
+int imdb_prepare_ex(imdb_session *s, const char *name, const char *sql, size_t len, const imdb_param_desc *types,
+                    uint16_t ntypes, imdb_err *e);
 int imdb_deallocate(imdb_session *s, const char *name, imdb_err *e);
 /* P2 S10: the stream COPY ... FROM STDIN reads and COPY ... TO STDOUT writes (rd or wr NULL: that one refused), arg
  * passed to each; until set, COPY is refused. No COPY names a file: the client opens the operator's and serves it here */

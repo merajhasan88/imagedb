@@ -230,6 +230,10 @@ typedef struct xctx {
      * first: a name not found then defers it); upv, the row of it this run computes for (NULL in the bind-only
      * pass: its columns are typed NULLs). A derived table or a CTE has no up (LATERAL is a later step). */
     const struct xctx *up;
+    imdb_param_desc *dpar; /* N2a: a describe's parameters (NULL: a run's): each $n's type, set by its first deciding use */
+    uint16_t ndpar;
+    const imdb_value *ddecl; /* N2a: a describe's declared $n (PREPARE p (types), imdb_prepare_ex): a value of its declared
+                              * type (type 0: none declared), bound as a run's value of that type would be, for the run's verdict */
     struct xctx *root; /* E4: the statement's outermost context (NULL in that one): where its catalog views are built, once
                         * a statement at a read point, whatever nested runs read them */
     const struct xscope *upscope;
@@ -886,6 +890,48 @@ static int param_as_literal(const imdb_value *pv, unsigned n, const imdb_column 
     return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u does not have the type of column %s (give it that type; an "
                                           "EXECUTE's: PREPARE name (type, ...) declares it)", n, c->name);
 }
+/* N2a: a describe's $n with no value (imdb_describe: the run's binder, never a second typer); its type the first use that
+ * decides one sets (a column it meets, an operand beside it), never refused by a later one: a run takes an INT64 value
+ * into a DECIMAL column, so no describe refuses what some run accepts */
+static bool dparam_of(const xctx *x, const sql_lit *l)
+{
+    return x->dpar && l->kind == LIT_PARAM && l->param > x->nparams && l->param <= x->ndpar &&
+           !(x->ddecl && x->ddecl[l->param - 1].type);
+}
+
+/* a $n's value: a run's, or (N2a) a describe's placeholder of its declared type; NULL: none (not supplied, or a describe's
+ * undeclared one: dparam_of) */
+static const imdb_value *param_at(const xctx *x, const sql_lit *l)
+{
+    if (l->kind != LIT_PARAM || !l->param) return NULL;
+    if (l->param <= x->nparams) return &x->params[l->param - 1];
+    if (x->dpar && x->ddecl && l->param <= x->ndpar && x->ddecl[l->param - 1].type) return &x->ddecl[l->param - 1];
+    return NULL;
+}
+
+static void dparam_note(xctx *x, uint16_t p, uint8_t type, uint8_t scale, uint8_t width, uint16_t eid)
+{
+    imdb_param_desc *d = &x->dpar[p - 1];
+    if (d->type || !type) return;
+    d->type = type;
+    d->scale = type == IMDB_T_DECIMAL ? scale : 0;
+    d->width = type == IMDB_T_INT64 ? width : 0;
+    d->eid = type == IMDB_T_ENUM ? eid : 0;
+}
+
+/* N2a: a describe's placeholder of column c's type: its zero, never NULL (a NULL is a value the binder judges: "a comparison
+ * with NULL is never true", a NOT NULL column refused), in the column's own form; the pass reads no row it could meet */
+static void dparam_zero(const imdb_column *c, imdb_value *out)
+{
+    static const uint8_t zeros[16];
+    memset(out, 0, sizeof *out);
+    out->type = c->type;
+    out->scale = c->scale;
+    out->eid = c->type == IMDB_T_ENUM ? c->eid : 0;
+    if (imdb_type_bytes(c->type)) out->s = zeros, out->len = c->type == IMDB_T_UUID ? 16 : 0;
+    if (c->type == IMDB_T_DECIMAL) out->wide = imdb_dec_wide(c->precision); /* F3e */
+}
+
 static int bind_lit(xctx *x, const sql_lit *l, const imdb_column *c, bool compare, imdb_value *out, imdb_err *e)
 {
     memset(out, 0, sizeof *out);
@@ -893,8 +939,13 @@ static int bind_lit(xctx *x, const sql_lit *l, const imdb_column *c, bool compar
     out->scale = c->scale;
     if (l->kind == LIT_EXPR) return bind_const_tree(x, x->st, l->ex, c, out, e); /* VALUES (1 + 2): computed, assigned */
     if (l->kind == LIT_PARAM) {
-        if (l->param > x->nparams) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u was not supplied", (unsigned)l->param);
-        const imdb_value *pv = &x->params[l->param - 1];
+        if (dparam_of(x, l)) { /* N2a: the column's type, and a placeholder of it (dparam_zero) */
+            dparam_note(x, l->param, c->type, c->scale, c->type == IMDB_T_INT64 ? c->precision : 0, c->eid);
+            dparam_zero(c, out);
+            return IMDB_OK;
+        }
+        const imdb_value *pv = param_at(x, l);
+        if (!pv) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u was not supplied", (unsigned)l->param);
         if (pv->type != c->type || (c->type == IMDB_T_DECIMAL && pv->scale != c->scale) ||
             (c->type == IMDB_T_ENUM && !pv->null && pv->eid != c->eid)) { /* F3g: an ENUM of the column's type */
             if (c->type == IMDB_T_ENUM && pv->type == IMDB_T_TEXT && !pv->null) {
@@ -902,8 +953,9 @@ static int bind_lit(xctx *x, const sql_lit *l, const imdb_column *c, bool compar
                     return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: not a value of a column type", (unsigned)l->param);
                 /* N1b: a label as TEXT, as its string literal: the wire's one non-NULL ENUM parameter (a driver knows
                  * the label, never the ordinal or the type's id); an unknown label refused as the literal's */
-                int32_t k;
-                if (enum_label_bytes(x, x->st, c->eid, pv->len ? (const char *)pv->s : "", pv->len, &k, e)) return e->code;
+                int32_t k = 0; /* N2a: a describe's declared TEXT: a label's place (which label is a run's value to name) */
+                if (l->param <= x->nparams && enum_label_bytes(x, x->st, c->eid, pv->len ? (const char *)pv->s : "", pv->len, &k, e))
+                    return e->code;
                 out->i = k;
                 out->eid = c->eid;
             } else if (param_as_literal(pv, (unsigned)l->param, c, compare, out, e)) {
@@ -1106,8 +1158,12 @@ static int bind_xlit(xctx *x, const sql_lit *l, imdb_xval *v, imdb_err *e)
 {
     memset(v, 0, sizeof *v);
     if (l->kind == LIT_PARAM) {
-        if (l->param > x->nparams) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u was not supplied", (unsigned)l->param);
-        const imdb_value *pv = &x->params[l->param - 1];
+        if (dparam_of(x, l)) { /* N2a: an untyped NULL until its use types it (x_type_null) */
+            v->null = true;
+            return IMDB_OK;
+        }
+        const imdb_value *pv = param_at(x, l);
+        if (!pv) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u was not supplied", (unsigned)l->param);
         if (pv->type < IMDB_T_INT64 || !param_value_ok(pv) || /* a NULL of no type has none here; the value its type's */
             (pv->type == IMDB_T_ENUM && !pv->null && (!x->db || enum_ord(x, x->st, pv->eid, pv->i, e)))) /* F3g: a label of a type */
             return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: not a value of a column type", (unsigned)l->param);
@@ -1299,9 +1355,47 @@ static void x_type_null(xctx *x, uint16_t k, imdb_xty t)
 {
     imdb_xnode *b = &x->xn[k];
     if (b->type) return;
+    if (b->dparam) dparam_note(x, b->dparam, t.type, t.scale, 0, t.eid); /* N2a: a describe's $n: its type from its use */
     b->type = b->k.type = t.type;
     b->scale = b->k.scale = t.scale;
     b->eid = b->k.eid = t.eid; /* F3g */
+}
+
+/* N2a: a describe's $n where a run takes its value as an integer constant that sets no type (NTILE's count, LAG's and LEAD's
+ * offset): typed INT64 and taken, whatever value a run sends; a declared one of another type refused as a run's is */
+static bool dparam_int(xctx *x, const sql_stmt *st, uint16_t k)
+{
+    const sql_expr *a = &st->ex[k];
+    if (!x->dpar || a->op != EX_LIT || a->lit.kind != LIT_PARAM || a->lit.param <= x->nparams) return false;
+    if (!x->xn[k].type) x_type_null(x, k, imdb_xty_of(IMDB_T_INT64, 0, 0));
+    return x->xn[k].type == IMDB_T_INT64;
+}
+
+/* N2a: x_type_null with an INT64 column's width beside (the first deciding use records it) */
+static void x_type_null_w(xctx *x, uint16_t k, imdb_xty t, uint8_t w)
+{
+    const imdb_xnode *b = &x->xn[k];
+    if (!b->type && b->dparam && x->dpar) dparam_note(x, b->dparam, t.type, t.scale, w, t.eid);
+    x_type_null(x, k, t);
+}
+
+/* N2a: of two operands, a describe's valueless $n (an untyped NULL) takes the other's type when that one has one */
+static void dparam_pair(xctx *x, uint16_t a, uint16_t b)
+{
+    if (!x->dpar) return;
+    const imdb_xnode *na = &x->xn[a], *nb = &x->xn[b];
+    if (!na->type && na->dparam && nb->type) x_type_null_w(x, a, imdb_xty_of(nb->type, nb->scale, nb->eid), nb->width);
+    else if (!nb->type && nb->dparam && na->type) x_type_null_w(x, b, imdb_xty_of(na->type, na->scale, na->eid), na->width);
+}
+
+/* N2a: an untyped NULL item's type by default (SELECT NULL: TEXT, as PostgreSQL types an unknown one), which is no use of a
+ * describe's $n: one standing alone stays undetermined (PostgreSQL's "could not determine data type") */
+static void x_type_default(xctx *x, uint16_t k, imdb_xty t)
+{
+    uint16_t p = x->xn[k].dparam;
+    x->xn[k].dparam = 0;
+    x_type_null(x, k, t);
+    x->xn[k].dparam = p;
 }
 
 /* P2 S1: values that must share one type (CASE's results, COALESCE's arguments): a string literal beside a TIMESTAMP is
@@ -1318,7 +1412,13 @@ static int x_unify_all(xctx *x, const sql_stmt *st, const uint16_t *v, unsigned 
     *rt = imdb_xty_of(0, 0, 0);
     for (unsigned i = 0; i < n; i++)
         if (imdb_x_unify(rt, imdb_xty_of(x->xn[v[i]].type, x->xn[v[i]].scale, x->xn[v[i]].eid), what, e)) return e->code;
-    if (!rt->type) return imdb_fail(e, IMDB_ERR_INVALID, "%s NULL alone has no type", what);
+    if (!rt->type) { /* N2a: a describe's undecided $n alone, TEXT (its unknown, as PostgreSQL resolves one: the describe answers
+                     * for an unknown $n bound as TEXT, the front end's rule where nothing decides) */
+        bool und = false;
+        for (unsigned i = 0; x->dpar && i < n; i++) und |= x->xn[v[i]].dparam != 0;
+        if (!und) return imdb_fail(e, IMDB_ERR_INVALID, "%s NULL alone has no type", what);
+        *rt = imdb_xty_of(IMDB_T_TEXT, 0, 0);
+    }
     for (unsigned i = 0; i < n; i++) x_type_null(x, v[i], *rt);
     return IMDB_OK;
 }
@@ -1364,6 +1464,7 @@ static int xbind_s1(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
             if (!n->l && x->xn[wx->l].type != IMDB_T_BOOL)
                 return imdb_fail(e, IMDB_ERR_INVALID, "CASE WHEN takes a condition");
             if (n->l) { /* a simple CASE compares its operand with each WHEN, as = does */
+                dparam_pair(x, n->l, wx->l); /* N2a: a describe's $n, the operand or a WHEN, the other's type */
                 if (is_ts(x->xn[n->l].type) && ts_lit(x, st, wx->l, x->xn[n->l].type, x->xn[n->l].eid, e)) return e->code;
                 if (!imdb_x_comparable(imdb_xty_of(x->xn[n->l].type, 0, x->xn[n->l].eid), imdb_xty_of(x->xn[wx->l].type, 0, x->xn[wx->l].eid)))
                     return imdb_fail(e, IMDB_ERR_INVALID, "a CASE of %s compared with %s: values are not converted",
@@ -1411,12 +1512,59 @@ static int xbind_s1(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
         ea[i] = x->xn[v[i]].eid;
         kv[i] = st->ex[v[i]].op == EX_LIT ? &x->xn[v[i]].k : NULL;
     }
+    if (x->dpar) { /* N2a: a describe's $n (declared or not) where the function reads a constant at bind */
+        static const imdb_xval day = {.type = IMDB_T_TEXT, .s = (const uint8_t *)"day", .len = 3};
+        for (unsigned i = 0; i < nv; i++) {
+            const sql_expr *a = &st->ex[v[i]];
+            if (a->op != EX_LIT || a->lit.kind != LIT_PARAM || a->lit.param <= x->nparams) continue;
+            if (n->fn == FN_ROUND && i == 1) /* its value fixes the result's scale at each run: no one answer */
+                return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "ROUND's places as a parameter ($%u) fix the result's scale at each run: "
+                                 "a describe has no one answer (write them as a constant)", (unsigned)a->lit.param);
+            if (n->fn == FN_DATE_TRUNC && i == 0) { /* any unit types it alike: the result is x's type */
+                if (!ta[0]) x_type_null(x, v[0], imdb_xty_of(IMDB_T_TEXT, 0, 0)), ta[0] = IMDB_T_TEXT;
+                if (ta[0] == IMDB_T_TEXT) kv[0] = &day;
+            }
+        }
+    }
+    if (x->dpar) { /* N2a: a describe's undecided $n as an argument: the first type the function takes there, TEXT failing all */
+        static const uint8_t cand[] = {IMDB_T_TEXT, IMDB_T_INT64, IMDB_T_FLOAT64, IMDB_T_DECIMAL, IMDB_T_BOOL,
+                                       IMDB_T_TIMESTAMPTZ, IMDB_T_TIMESTAMP, IMDB_T_DATE, IMDB_T_INTERVAL, IMDB_T_TIME,
+                                       IMDB_T_UUID, IMDB_T_BYTEA};
+        bool und[256] = {false};
+        for (unsigned i = 0; i < nv; i++)
+            if (!ta[i] && x->xn[v[i]].dparam) und[i] = true, ta[i] = IMDB_T_TEXT, kv[i] = NULL;
+        for (unsigned i = 0; i < nv; i++) {
+            if (!und[i]) continue;
+            uint8_t pick = IMDB_T_TEXT;
+            uint8_t psc = 0;
+            uint16_t pe = 0;
+            bool got = false;
+            for (unsigned j = 0; j < nv && !got; j++) { /* first the other arguments' types (NULLIF(t, $1), bb || $1) */
+                uint8_t bt, bs;
+                uint16_t be;
+                imdb_err te = {0};
+                if (und[j] || !ta[j]) continue;
+                ta[i] = ta[j], sa[i] = sa[j], ea[i] = ea[j];
+                if (!imdb_x_fn_type(n->fn, (uint8_t)nv, ta, sa, ea, kv, &bt, &bs, &be, &te)) pick = ta[j], psc = sa[j], pe = ea[j], got = true;
+            }
+            for (size_t c = 0; c < sizeof cand / sizeof *cand && !got; c++) {
+                uint8_t bt, bs;
+                uint16_t be;
+                imdb_err te = {0};
+                ta[i] = cand[c], sa[i] = 0, ea[i] = 0;
+                if (!imdb_x_fn_type(n->fn, (uint8_t)nv, ta, sa, ea, kv, &bt, &bs, &be, &te)) pick = cand[c], got = true;
+            }
+            ta[i] = pick;
+            sa[i] = psc, ea[i] = pe;
+            x_type_null(x, v[i], imdb_xty_of(pick, psc, pe));
+        }
+    }
     if (imdb_x_fn_type(n->fn, (uint8_t)nv, ta, sa, ea, kv, &b->type, &b->scale, &b->eid, e)) return e->code;
     if (n->fn == FN_DATE_TRUNC && imdb_x_trunc_unit(kv[0]->s, kv[0]->len, &b->unit, e)) return e->code; /* P2 */
     b->tz = NULL;
     if (n->fn == FN_DATE_TRUNC || n->fn == FN_TIMEZONE) { /* P2: a constant zone looked up once, in a run alone */
         unsigned zi = n->fn == FN_TIMEZONE ? 0 : 2;
-        if (zi < nv && kv[zi] && !kv[zi]->null && !x->probe &&
+        if (zi < nv && kv[zi] && !kv[zi]->null && !x->probe && !x->dpar && /* N2a: a describe loads no zone either */
             imdb_db_zone(x->db, (const char *)kv[zi]->s, kv[zi]->len, &b->tz, e))
             return e->code;
     }
@@ -1674,6 +1822,7 @@ static int bind_win(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
     case WF_DENSE_RANK: return IMDB_OK;
     case WF_NTILE: {
         if (xbind(x, sc, n->l, e)) return e->code;
+        if (dparam_int(x, st, n->l)) return IMDB_OK; /* N2a */
         const imdb_xval *c = &x->xn[n->l].k;
         if (st->ex[n->l].op != EX_LIT || c->type != IMDB_T_INT64 || c->null || c->i < 1 || c->i > INT64_MAX)
             return imdb_fail(e, IMDB_ERR_INVALID, "NTILE takes a positive integer");
@@ -1684,7 +1833,7 @@ static int bind_win(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
         if (n->r) {
             if (xbind(x, sc, n->r, e)) return e->code;
             const imdb_xval *c = &x->xn[n->r].k;
-            if (st->ex[n->r].op != EX_LIT || c->type != IMDB_T_INT64 || c->null || c->i < 0 || c->i > INT64_MAX)
+            if (!dparam_int(x, st, n->r) && (st->ex[n->r].op != EX_LIT || c->type != IMDB_T_INT64 || c->null || c->i < 0 || c->i > INT64_MAX))
                 return imdb_fail(e, IMDB_ERR_INVALID, "LAG's and LEAD's offset is an integer, 0 or more");
         }
         __attribute__((fallthrough)); /* then the value, as FIRST_VALUE's */
@@ -1735,6 +1884,7 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
     switch (n->op) {
     case EX_LIT:
         if (bind_xlit(x, &n->lit, &b->k, e)) return e->code;
+        b->dparam = dparam_of(x, &n->lit) ? n->lit.param : 0; /* N2a */
         b->type = b->k.type;
         b->scale = b->k.scale;
         b->eid = b->k.eid; /* F3g: a parameter's */
@@ -1761,6 +1911,7 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
         b->type = cd->type;
         b->scale = cd->scale;
         b->eid = cd->eid; /* F3g */
+        b->width = cd->type == IMDB_T_INT64 ? cd->precision : 0; /* N2a */
         return IMDB_OK;
     }
     case EX_AGG: {
@@ -1804,6 +1955,11 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
     }
     case EX_NEG:
         if (xbind(x, sc, n->l, e)) return e->code;
+        if (x->dpar && !x->xn[n->l].type && x->xn[n->l].dparam) { /* N2a: undecided still: the use around it decides */
+            b->type = 0;
+            b->dparam = x->xn[n->l].dparam;
+            return IMDB_OK;
+        }
         b->type = x->xn[n->l].type;
         b->scale = x->xn[n->l].scale;
         if (b->type != IMDB_T_INT64 && b->type != IMDB_T_DECIMAL && b->type != IMDB_T_FLOAT64 && b->type != IMDB_T_INTERVAL)
@@ -1829,12 +1985,16 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
                 if (tb && !imdb_x_comparable(imdb_xty_of(ta, 0, x->xn[n->l].eid), imdb_xty_of(tb, 0, x->xn[a].eid)))
                     return imdb_fail(e, IMDB_ERR_INVALID, "IN compares %s with %s: values are not converted",
                                      imdb_type_name(ta), imdb_type_name(tb));
-                x_type_null(x, a, imdb_xty_of(ta, x->xn[n->l].scale, x->xn[n->l].eid));
+                x_type_null_w(x, a, imdb_xty_of(ta, x->xn[n->l].scale, x->xn[n->l].eid), x->xn[n->l].width); /* N2a */
             }
             return IMDB_OK;
         }
         if (n->cmp == CMP_LIKE || n->cmp == CMP_NOTLIKE) { /* P2 S1 */
             if (xbind(x, sc, n->r, e) || (n->x3 && xbind(x, sc, n->x3, e))) return e->code;
+            for (int q = 0; q < 3; q++) { /* N2a: a describe's $n in a LIKE is TEXT */
+                uint16_t o = q == 0 ? n->l : q == 1 ? n->r : n->x3;
+                if (o && x->xn[o].dparam && !x->xn[o].type) x_type_null(x, o, imdb_xty_of(IMDB_T_TEXT, 0, 0));
+            }
             if (x->xn[n->l].type != IMDB_T_TEXT || x->xn[n->r].type != IMDB_T_TEXT ||
                 (n->x3 && x->xn[n->x3].type != IMDB_T_TEXT))
                 return imdb_fail(e, IMDB_ERR_INVALID, "LIKE takes TEXT values");
@@ -1847,6 +2007,7 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
              * (ts >= '2026-01-01' OR k): read as one, never compared as text */
             if (is_ts(x->xn[n->l].type) && ts_lit(x, sc->st, ops[i], x->xn[n->l].type, x->xn[n->l].eid, e)) return e->code;
             if (is_ts(x->xn[ops[i]].type) && ts_lit(x, sc->st, n->l, x->xn[ops[i]].type, x->xn[ops[i]].eid, e)) return e->code;
+            dparam_pair(x, n->l, ops[i]); /* N2a: a describe's $n takes the other operand's type */
             uint8_t ta = x->xn[n->l].type, tb = x->xn[ops[i]].type;
             if (!imdb_x_comparable(imdb_xty_of(ta, 0, x->xn[n->l].eid), imdb_xty_of(tb, 0, x->xn[ops[i]].eid)))
                 return imdb_fail(e, IMDB_ERR_INVALID, "a comparison of %s with %s: values are not converted",
@@ -1863,12 +2024,14 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
         for (int i = 0; i < (n->op == EX_NOT ? 1 : 2); i++) {
             uint16_t o = i ? n->r : n->l;
             if (xbind(x, sc, o, e)) return e->code;
+            if (x->dpar && !x->xn[o].type && x->xn[o].dparam) x_type_null(x, o, imdb_xty_of(IMDB_T_BOOL, 0, 0)); /* N2a */
             if (x->xn[o].type != IMDB_T_BOOL)
                 return imdb_fail(e, IMDB_ERR_INVALID, "AND, OR and NOT take conditions: comparisons, IS NULL or BOOL values");
         }
         return IMDB_OK;
     default:
         if (xbind(x, sc, n->l, e) || xbind(x, sc, n->r, e)) return e->code;
+        dparam_pair(x, n->l, n->r); /* N2a */
         return imdb_x_type(n->op, x->xn[n->l].type, x->xn[n->l].scale, x->xn[n->r].type, x->xn[n->r].scale, &b->type,
                            &b->scale, e);
     }
@@ -1927,6 +2090,12 @@ static int bind_const_tree(xctx *x, const sql_stmt *st, uint16_t k, const imdb_c
 {
     xscope sc = {.st = st, .group_col = -1};
     imdb_xval v;
+    if (x->dpar) { /* N2a: a describe types the tree (its $n by their uses, an undecided root by the column) and computes nothing */
+        if (xnodes(x, st, e) || xbind(x, &sc, k, e)) return e->code;
+        if (!x->xn[k].type && x->xn[k].dparam) x_type_null(x, k, imdb_xty_of(c->type, c->scale, c->eid));
+        dparam_zero(c, out);
+        return IMDB_OK;
+    }
     if (xnodes(x, st, e) || xbind(x, &sc, k, e) || imdb_x_eval(st, x->xn, k, NULL, NULL, &x->env, &v, e)) return e->code;
     return imdb_x_assign(c, &v, out, e);
 }
@@ -2062,7 +2231,8 @@ static int one_col(const sql_stmt *st, const imdb_table *t, const char *qual, co
  * check never answers for it (the same refusal, either way) */
 static bool lit_null(const xctx *x, const sql_lit *l)
 {
-    return l->kind == LIT_NULL || (l->kind == LIT_PARAM && l->param && l->param <= x->nparams && x->params[l->param - 1].null);
+    const imdb_value *pv = param_at(x, l); /* N2a: a describe's declared placeholder never NULL */
+    return l->kind == LIT_NULL || (pv && pv->null);
 }
 
 /* One predicate on column col of q's table. post: evaluated on a row a LEFT join may have
@@ -2596,8 +2766,8 @@ static uint16_t cmp_root(const sql_cmp *c) { return c->lx ? c->lx : c->nl; }
 static bool num_lit(const xctx *x, const sql_lit *l)
 {
     if (l->kind == LIT_INT || l->kind == LIT_DEC || l->kind == LIT_FLOAT) return true;
-    if (l->kind != LIT_PARAM || !l->param || l->param > x->nparams) return false;
-    const imdb_value *pv = &x->params[l->param - 1];
+    const imdb_value *pv = param_at(x, l); /* N2a: a describe's declared one as a run's value of its type */
+    if (!pv) return false;
     return !pv->null && (pv->type == IMDB_T_INT64 || pv->type == IMDB_T_DECIMAL || pv->type == IMDB_T_FLOAT64) &&
            param_value_ok(pv); /* a value outside its rules is refused where it binds, never sent to the tree */
 }
@@ -2642,6 +2812,7 @@ static int bind_resid(xctx *x, xscope *sc, uint16_t *out, uint16_t *n, imdb_err 
         if (x->asp[i]) continue; /* P2 S4b: made a plain predicate (corr_pred) */
         uint16_t k = cmp_root(c);
         if (xnodes(x, st, e) || xbind(x, sc, k, e)) return e->code;
+        if (x->dpar && !x->xn[k].type && x->xn[k].dparam) x_type_null(x, k, imdb_xty_of(IMDB_T_BOOL, 0, 0)); /* N2a */
         if (x->xn[k].type != IMDB_T_BOOL)
             return imdb_fail(e, IMDB_ERR_INVALID, "WHERE takes a condition: a comparison, IS NULL, AND, OR, NOT or a BOOL");
         out[(*n)++] = i;
@@ -3122,7 +3293,7 @@ static int run_nested(xctx *x, const sql_stmt *in, imdb_result *r, uint8_t mode,
               .row_limit = x->row_limit, .deadline_ns = x->deadline_ns, .deadline_ms = x->deadline_ms,
               .deadline_cap = x->deadline_cap, .row_cap = x->row_cap, .checks = x->checks, .ticks = x->ticks,
               .next_check = x->next_check, .tested = x->tested, .nested = true, .vdepth = x->vdepth, .deps = x->deps,
-              .root = x->root ? x->root : x};
+              .root = x->root ? x->root : x, .dpar = x->dpar, .ndpar = x->ndpar, .ddecl = x->ddecl};
     s.env.check = xenv_check;
     s.env.subq = xenv_subq;
     s.env.ctx = &s;
@@ -3191,6 +3362,7 @@ static int rset_recursive(xctx *x, const sql_stmt *c, const char *name, xrset *r
 
 static int rset_prepare(xctx *x, const sql_stmt *st, bool lazy, imdb_err *e)
 {
+    if (x->dpar) lazy = true; /* N2a: a describe runs no nested SELECT: an expression's typed when it binds, never needed */
     if (st->has_asof) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "AS OF with a nested SELECT: a later step");
     if (!(x->own = xalloc(x, st->nsub * sizeof *x->own, e))) return e->code;
     for (uint8_t i = 0; i < st->nsub; i++) {
@@ -3209,7 +3381,7 @@ static int rset_prepare(xctx *x, const sql_stmt *st, bool lazy, imdb_err *e)
                      ? rset_recursive(x, st->sub[i], st->sub_name[i], rs, e)
                      : run_nested(x, st->sub[i], &rs->r,
                                   !st->sub_name[i][0] ? (uint8_t)(NEST_FIRST | (sub_exists(st, i) ? NEST_PRES : 0)) /* P2 S11 */
-                                  : x->probe          ? NEST_TPROBE
+                                  : x->probe || x->dpar ? NEST_TPROBE /* N2a: a describe's derived table typed, not run */
                                                       : NEST_TABLE,
                                   NULL, NULL, NULL, &def, e);
         if (rc) {
@@ -5100,7 +5272,7 @@ static int bind_item(xctx *x, sink *k, xscope *si, uint16_t root, bool item, boo
 {
     k->trees = true;
     if (xnodes(x, si->st, e) || (item ? xbind_v(x, si, root, e) : xbind(x, si, root, e))) return e->code;
-    if (item) x_type_null(x, root, imdb_xty_of(IMDB_T_TEXT, 0, 0)); /* P2 S8: SELECT NULL with FROM: a TEXT NULL, as without it */
+    if (item) x_type_default(x, root, imdb_xty_of(IMDB_T_TEXT, 0, 0)); /* P2 S8: SELECT NULL with FROM: a TEXT NULL, as without it */
     if (imdb_sql_has_agg(si->st, root)) *any_agg = true;
     else if (ex_reads(si->st, root)) *any_plain = true;
     return IMDB_OK;
@@ -5647,11 +5819,21 @@ static bool results_equal(const imdb_result *a, const imdb_result *b)
     return true;
 }
 
+/* E3: a refusal that dooms the session's transaction; N2a: a describe's is the same refusal, the transaction unchanged
+ * (PostgreSQL's Describe aborts no transaction it does not run in: the EXECUTE that runs it meets the refusal and dooms) */
+static void x_doom(const xctx *x, imdb_txn *tx, const char *why)
+{
+    if (!x->dpar) imdb_txn_doom(tx, why);
+}
+
 /* The session's snapshot and its own pending versions (db.h, session
  * transactions); AS OF asks for a committed state, so it sees no pending ones. */
 static void read_view(const xctx *x, uint64_t *snap, uint64_t *pend)
 {
     imdb_txn_view(x->db, x->ss->txn.open ? &x->ss->txn : NULL, snap, pend);
+    const imdb_txn *tx = &x->ss->txn; /* N2a: a describe's in READ COMMITTED is its EXECUTE's, the newest commit (imdb_txn_enter's
+                                       * rule for a statement), the transaction unwritten */
+    if (x->dpar && tx->open && tx->started && tx->iso == IMDB_ISO_READ_COMMITTED) *snap = x->db->seq;
 }
 
 /* imdb_check_history for a statement's view. A transaction's own snapshot below the table's horizon
@@ -5660,8 +5842,9 @@ static void read_view(const xctx *x, uint64_t *snap, uint64_t *pend)
  * itself: HISTORY. */
 static int check_view(xctx *x, const imdb_table *t, uint64_t snap, bool asof, imdb_err *e)
 {
-    if (x->probe) return IMDB_OK; /* P2 S7: a bind-only pass reads no row: the history and readiness rules are its run's
-                                   * (a replica's apply re-binds a view while it waits for an ERASE record) */
+    if (x->probe && !x->dpar) return IMDB_OK; /* P2 S7: a bind-only pass reads no row: the history and readiness rules are
+                                   * its run's (a replica's apply re-binds a view while it waits for an ERASE record); N2a: a
+                                   * describe's are a run's, its verdict the run's and the transaction left as it was */
     imdb_txn *tx = &x->ss->txn;
     /* E3 (docs/e3-design.md): every read of a table passes here, the fast paths, joins, nested SELECTs and the reads
      * a write makes too; a SERIALIZABLE transaction notes the table (never shrunk; an AS OF read changes nothing).
@@ -5669,22 +5852,24 @@ static int check_view(xctx *x, const imdb_table *t, uint64_t snap, bool asof, im
      * view's expansion: rset_table, its id 0) is none, and noting it marked table 0 as read, refusing a writer whenever
      * the first table was written; the tables its rows came from were noted as they were read */
     if (!asof && tx->open && tx->iso == IMDB_ISO_SERIALIZABLE && t->s.id < x->db->nt && x->db->t[t->s.id] == t) {
-        tx->rd[t->s.id / 32] |= 1u << (t->s.id % 32);
-        tx->rd_any = true;
+        if (!x->dpar) { /* N2a: a describe reads nothing */
+            tx->rd[t->s.id / 32] |= 1u << (t->s.id % 32);
+            tx->rd_any = true;
+        }
         if (t->hist.nvers > 1 && t->hist.vers[t->hist.nvers - 1].since > tx->snap) {
             /* altered after its snapshot: a read takes the table's last shape (an ADD's value in older rows, a rename, a
              * column gone), never one its snapshot held */
-            imdb_txn_doom(tx, "a table this SERIALIZABLE transaction reads was altered after its snapshot");
+            x_doom(x, tx, "a table this SERIALIZABLE transaction reads was altered after its snapshot");
             return imdb_fail(e, IMDB_ERR_CONFLICT, "table %s was altered after this SERIALIZABLE transaction's snapshot; "
                              "retry the transaction", t->s.name);
         }
         if (t->created_at > tx->snap) { /* made after its snapshot (read_table's live one): its catalog has no such table */
-            imdb_txn_doom(tx, "a table this SERIALIZABLE transaction reads was created after its snapshot");
+            x_doom(x, tx, "a table this SERIALIZABLE transaction reads was created after its snapshot");
             return imdb_fail(e, IMDB_ERR_CONFLICT, "table %s was created after this SERIALIZABLE transaction's snapshot; "
                              "retry the transaction", t->s.name);
         }
         if (t->last_erase > tx->snap) { /* erased from after its snapshot: what it would read never was a state */
-            imdb_txn_doom(tx, "a table this SERIALIZABLE transaction reads was erased from after its snapshot");
+            x_doom(x, tx, "a table this SERIALIZABLE transaction reads was erased from after its snapshot");
             return imdb_fail(e, IMDB_ERR_CONFLICT, "table %s was erased from after this SERIALIZABLE transaction's "
                              "snapshot; retry the transaction", t->s.name);
         }
@@ -5696,7 +5881,7 @@ static int check_view(xctx *x, const imdb_table *t, uint64_t snap, bool asof, im
               "the history of %s that this transaction's snapshot (commit %llu) reads is no longer kept (expired by "
               "its retention, or purged); roll back and retry the transaction",
               t->s.name, (unsigned long long)snap);
-    imdb_txn_doom(tx, e->msg);
+    x_doom(x, tx, e->msg);
     return IMDB_ERR_CONFLICT;
 }
 
@@ -5925,7 +6110,7 @@ static int gate_write(xctx *x, const sql_stmt *st, imdb_err *e)
     /* 2b-3: the disk headroom, before the privileges (a role's every row write is refused alike, whatever it holds: the
      * statement kinds a role may run that write the log are these four, imdb_priv_kind_need's NEED_OBJECTS writes; every
      * other a superuser's). EXPLAIN writes nothing: it runs. Not a privilege refusal (no priv_note: a LIMIT) */
-    if (x->ss->disk_low && st->kind != ST_EXPLAIN) {
+    if (x->ss->disk_low && st->kind != ST_EXPLAIN && !x->dpar) { /* N2a: a describe writes nothing either */
         x->ss->disk_refused = true;
         return imdb_fail(e, IMDB_ERR_LIMIT, "the server's disk is below its headroom (--disk-headroom): a role's writes are "
                                             "refused until space is freed (reads run; a superuser's statements run)");
@@ -6133,8 +6318,8 @@ static int read_catalog(xctx *x, const sql_stmt *st, const char *name, imdb_tabl
     uint64_t snap, pend;
     if (snapshot_of(x, st, &snap, &pend, e)) return e->code;
     imdb_txn *tx = &x->ss->txn;
-    if (!x->probe && !st->has_asof && tx->open && tx->iso == IMDB_ISO_SERIALIZABLE && x->db->last_ddl > tx->snap) {
-        imdb_txn_doom(tx, "the catalog changed after this SERIALIZABLE transaction's snapshot");
+    if ((!x->probe || x->dpar) && !st->has_asof && tx->open && tx->iso == IMDB_ISO_SERIALIZABLE && x->db->last_ddl > tx->snap) {
+        x_doom(x, tx, "the catalog changed after this SERIALIZABLE transaction's snapshot");
         return imdb_fail(e, IMDB_ERR_CONFLICT, "the catalog changed after this SERIALIZABLE transaction's snapshot (%s); "
                          "retry the transaction", name);
     }
@@ -6179,9 +6364,9 @@ static int read_table(xctx *x, const sql_stmt *st, const char *name, imdb_table 
     imdb_view *v = t ? NULL : imdb_view_at(x->db, name, snap);
     if (!t && !v && !(t = imdb_table_by_name(x->db, name))) v = imdb_view_by_name(x->db, name);
     imdb_txn *tx = &x->ss->txn;
-    if (v && !x->probe && !st->has_asof && tx->open && tx->iso == IMDB_ISO_SERIALIZABLE && v->created_at > tx->snap) {
+    if (v && (!x->probe || x->dpar) && !st->has_asof && tx->open && tx->iso == IMDB_ISO_SERIALIZABLE && v->created_at > tx->snap) {
         /* E3: a SERIALIZABLE transaction reads its snapshot's catalog: a view made after it (the live one) is not there */
-        imdb_txn_doom(tx, "a view this SERIALIZABLE transaction reads was created after its snapshot");
+        x_doom(x, tx, "a view this SERIALIZABLE transaction reads was created after its snapshot");
         return imdb_fail(e, IMDB_ERR_CONFLICT, "view %s was created after this SERIALIZABLE transaction's snapshot; retry "
                          "the transaction", v->name);
     }
@@ -8716,7 +8901,7 @@ static int exec_select_const(xctx *x, const sql_stmt *st, imdb_result *r, xplain
             return imdb_fail(e, IMDB_ERR_INVALID, "an aggregate or a column needs FROM");
         if (ex_reads(st, it->expr)) return imdb_fail(e, IMDB_ERR_INVALID, "a column needs FROM");
         if (xbind_v(x, &sc, it->expr, e)) return e->code;
-        x_type_null(x, it->expr, imdb_xty_of(IMDB_T_TEXT, 0, 0)); /* SELECT NULL: a TEXT NULL, as PostgreSQL types an unknown one */
+        x_type_default(x, it->expr, imdb_xty_of(IMDB_T_TEXT, 0, 0)); /* SELECT NULL: a TEXT NULL, as PostgreSQL types an unknown one */
     }
     if (xp) {
         if (x->probe_r) probe_types(x, st, NULL, NULL, x->probe_r); /* P2 S4b: the bind-only pass */
@@ -9613,7 +9798,11 @@ static int exec_window(xctx *x, const sql_stmt *st, imdb_result *r, struct xplai
                nwi, nwi == 1 ? "" : "s");
         int wrc = exec_select(x, w, r, xp, e);
         x->ivban_st = iv_st0, x->ivban_ndist = iv_nd0, x->ivban_win = iv_w0;
-        if (!wrc && x->probe_r) x->probe_r->ncols = st->nitems; /* P2 S11: the copy's hidden items are no columns */
+        if (!wrc && x->probe_r) {
+            x->probe_r->ncols = st->nitems; /* P2 S11: the copy's hidden items are no columns */
+            for (uint8_t q = 0; q < nwi; q++) /* N1b, N2a: a window's SUM as a run marks it (below): a describe's COLUMNS the run's */
+                if (st->ex[wi[q].node].fn == WF_AGG && st->ex[wi[q].node].agg == AGG_SUM) x->probe_r->cwide[wi[q].item] = true;
+        }
         return wrc;
     }
     imdb_result R, W;
@@ -9960,7 +10149,7 @@ static int ret_prepare(xctx *x, const sql_stmt *st, imdb_table *t, imdb_table *u
     if (u) sc.jt = jt, sc.nc0 = t->s.ncols;
     for (uint16_t i = 0; !st->star && i < st->nitems; i++) {
         if (xnodes(x, st, e) || xbind_v(x, &sc, st->items[i].expr, e)) return e->code;
-        x_type_null(x, st->items[i].expr, imdb_xty_of(IMDB_T_TEXT, 0, 0));
+        x_type_default(x, st->items[i].expr, imdb_xty_of(IMDB_T_TEXT, 0, 0));
     }
     uint16_t nt = t->s.ncols, n = st->star ? (uint16_t)(nt + (u ? u->s.ncols : 0)) : st->nitems;
     if (res_cols(r, n)) return imdb_fail(e, IMDB_ERR_NOMEM, "a result's columns");
@@ -10316,6 +10505,13 @@ static int exec_insert(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e)
     if (st->returning && ret_prepare(x, st, t, NULL, r, e)) return e->code; /* P2 S8 */
     ups u; /* P2 S8 */
     if (ups_prepare(x, st, t, &u, e)) return e->code;
+    if (st->src && x->dpar) { /* N2a: a describe types the source by the probe, never runs it (its $n by their uses there) */
+        imdb_result pr;
+        imdb_result_init(&pr);
+        int rc = run_nested(x, st->src, &pr, NEST_TPROBE, NULL, NULL, NULL, NULL, e);
+        imdb_result_free(&pr);
+        return rc;
+    }
     if (st->src) return insert_query(x, st, t, map, width, vals, &f, &u, r, e); /* P2 S8 */
     wceil_lift(x); /* P2 S8: its subqueries ran; what follows writes */
     for (uint32_t row = 0; row < st->nrows; row++) {
@@ -10324,6 +10520,7 @@ static int exec_insert(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e)
             const imdb_column *c = &t->s.cols[map[i]];
             imdb_err e2 = {0};
             const sql_lit *lv = &st->vals[(size_t)row * width + i];
+            if (lv->kind == LIT_DEFAULT && x->dpar) continue; /* N2a: a describe computes no DEFAULT (nextval writes) */
             if (lv->kind == LIT_DEFAULT) { /* F2a-2: VALUES (DEFAULT): the column's, a sequence's next value too */
                 uint32_t sq;
                 bool always;
@@ -10343,6 +10540,7 @@ static int exec_insert(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e)
             if (bind_lit(x, lv, c, false, &vals[map[i]], &e2))
                 return imdb_fail(e, e2.code, "row %u: %s", row + 1, e2.msg);
         }
+        if (x->dpar) continue; /* N2a: a describe binds every row's values (their $n typed) and writes none */
         imdb_err e2 = {0};
         if (seq_fill(x, &f, vals, e)) return e->code; /* F2a-2 */
         if (write_row(x, st, t, vals, &u, r, &e2)) return imdb_fail(e, e2.code, "row %u: %s", row + 1, e2.msg); /* P2 S8 */
@@ -10844,6 +11042,7 @@ static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r
 {
     /* upd: an UPDATE's (st->kind is EXPLAIN's under EXPLAIN) */
     const char *what = upd ? "UPDATE ... FROM" : "DELETE ... USING";
+    if (xp && x->dpar) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a describe of %s: a later step (its join runs whole)", what); /* N2a */
     if (xp) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "EXPLAIN of %s: a later step", what);
     imdb_table *t = imdb_table_by_name(x->db, st->table), *u = imdb_table_by_name(x->db, st->table2);
     if (!t) return no_table(x, st->table, e); /* P2 S7: a view says so */
@@ -10979,7 +11178,7 @@ static int exec_update(xctx *x, const sql_stmt *st, imdb_result *r, xplain *xp, 
         }
     }
     uint64_t *vids, n;
-    if (st->returning && !xp && ret_prepare(x, st, t, NULL, r, e)) return e->code; /* P2 S8 */
+    if (st->returning && (!xp || x->dpar) && ret_prepare(x, st, t, NULL, r, e)) return e->code; /* P2 S8; N2a: a describe's */
     if (select_vids(x, st, t, false, &vids, &n, xp, e)) return e->code;
     wceil_lift(x); /* P2 S8: what follows writes */
     if (xp) return IMDB_OK; /* P1 Q1: the plan, not run */
@@ -11137,7 +11336,7 @@ static int exec_delete(xctx *x, const sql_stmt *st, imdb_result *r, xplain *xp, 
     imdb_table *t = imdb_table_by_name(x->db, st->table);
     if (!t) return no_table(x, st->table, e); /* P2 S7: a view says so */
     uint64_t *vids, n;
-    if (st->returning && !xp && ret_prepare(x, st, t, NULL, r, e)) return e->code; /* P2 S8 */
+    if (st->returning && (!xp || x->dpar) && ret_prepare(x, st, t, NULL, r, e)) return e->code; /* P2 S8; N2a: a describe's */
     if (select_vids(x, st, t, false, &vids, &n, xp, e)) return e->code;
     wceil_lift(x); /* P2 S8: what follows writes */
     if (xp) return IMDB_OK; /* P1 Q1: the plan, not run */
@@ -12031,7 +12230,9 @@ static int exec_show_prepared(const imdb_session *ss, imdb_result *r, imdb_err *
             k += (size_t)(pt->type == IMDB_T_DECIMAL
                               ? snprintf(ty + k, sizeof ty - k, "%sDECIMAL(%u,%u)", a ? ", " : "", pt->precision, pt->scale)
                               : snprintf(ty + k, sizeof ty - k, "%s%s", a ? ", " : "",
-                                         pt->type == IMDB_T_INT64 ? imdb_int_name(pt->precision) : imdb_type_name(pt->type)));
+                                         !pt->type ? "unknown" /* N2a: imdb_prepare_ex's type 0 */
+                                         : pt->type == IMDB_T_INT64 ? imdb_int_name(pt->precision)
+                                         : pt->type == IMDB_T_ENUM ? pt->tname : imdb_type_name(pt->type)));
         }
         size_t bad;
         res_put_str(r, &row[0], p->name);
@@ -12925,7 +13126,7 @@ static int exec_execute(imdb_session *ss, const sql_stmt *st, const char *sql, c
     for (uint16_t i = 0; !rc && i < st->rowlen; i++) {
         const sql_lit *l = &st->vals[i];
         imdb_err e2 = {0};
-        if (i < p->nptype) {
+        if (i < p->nptype && p->ptypes[i].type) { /* N2a: a hole (imdb_prepare_ex's type 0) as undeclared */
             imdb_column c;
             memset(&c, 0, sizeof c);
             c.type = p->ptypes[i].type;
@@ -12980,13 +13181,55 @@ static int exec_one_body(imdb_session *ss, const char *sql, size_t len, const im
 }
 
 /* P2 S9: the API's (sql.h); a name as SQL would fold it: an identifier, lowercase */
-int imdb_prepare(imdb_session *s, const char *name, const char *sql, size_t len, imdb_err *e)
+static int prep_name_ok(const char *name, imdb_err *e)
 {
     size_t n = strlen(name);
     if (!imdb_ident_valid(name, n)) return imdb_fail(e, IMDB_ERR_INVALID, "invalid prepared statement name");
     for (size_t i = 0; i < n; i++)
         if (name[i] >= 'A' && name[i] <= 'Z') return imdb_fail(e, IMDB_ERR_INVALID, "prepared statement name not folded to lowercase");
+    return IMDB_OK;
+}
+
+int imdb_prepare(imdb_session *s, const char *name, const char *sql, size_t len, imdb_err *e)
+{
+    if (prep_name_ok(name, e)) return e->code;
     return prep_add(s, name, sql, len, NULL, 0, e);
+}
+
+/* N2a: PREPARE's declared types from the API (the extended protocol's Parse): the same registry and rules, a type 0 a
+ * parameter left to its uses; strict, one form a type: a field another type's refused */
+int imdb_prepare_ex(imdb_session *s, const char *name, const char *sql, size_t len, const imdb_param_desc *types,
+                    uint16_t ntypes, imdb_err *e)
+{
+    if (prep_name_ok(name, e)) return e->code;
+    if (ntypes > IMDB_MAX_PARAMS) return imdb_fail(e, IMDB_ERR_LIMIT, "more than %u declared parameter types", IMDB_MAX_PARAMS);
+    if (ntypes && !types) return imdb_fail(e, IMDB_ERR_INVALID, "declared parameter types: none given");
+    sql_ptype pt[IMDB_MAX_PARAMS];
+    memset(pt, 0, (size_t)ntypes * sizeof *pt);
+    for (uint16_t i = 0; i < ntypes; i++) {
+        const imdb_param_desc *d = &types[i];
+        unsigned k = i + 1u;
+        if (!d->type) { /* undeclared: its uses decide */
+            if (d->scale || d->width || d->eid) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: no type, yet a type's field", k);
+            continue;
+        }
+        if (d->type < IMDB_T_INT64 || d->type > IMDB_T_LAST) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: not a column type", k);
+        if (d->scale && d->type != IMDB_T_DECIMAL) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: a scale on a %s", k, imdb_type_name(d->type));
+        if (d->scale > IMDB_DEC_MAX_DIGITS) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: a scale past %u", k, IMDB_DEC_MAX_DIGITS);
+        if (d->width && d->type != IMDB_T_INT64) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: a width on a %s", k, imdb_type_name(d->type));
+        if (d->type == IMDB_T_INT64 && !imdb_int_width_ok(d->width)) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: an INT64's width is 16, 32 or 0", k);
+        if (d->eid && d->type != IMDB_T_ENUM) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: an ENUM's id on a %s", k, imdb_type_name(d->type));
+        pt[i].type = d->type;
+        pt[i].scale = d->scale;
+        pt[i].precision = d->type == IMDB_T_INT64 ? d->width : d->type == IMDB_T_DECIMAL ? IMDB_DEC_MAX_DIGITS : 0; /* a Parse has no typmod */
+        if (d->type == IMDB_T_ENUM) { /* F3g: a live type now, kept by its name (resolved again at each run) */
+            const imdb_enumdef *ed = d->eid ? imdb_enum_def(s->db, d->eid) : NULL;
+            const imdb_enum *live = ed ? imdb_enum_by_name(s->db, ed->name) : NULL;
+            if (!live || live->dropped_at || live->def->id != d->eid) return imdb_fail(e, IMDB_ERR_NOTFOUND, "parameter $%u: no ENUM type of id %u", k, (unsigned)d->eid);
+            snprintf(pt[i].tname, sizeof pt[i].tname, "%s", ed->name);
+        }
+    }
+    return prep_add(s, name, sql, len, pt, ntypes, e);
 }
 
 static void cwide_check(const imdb_result *r); /* N1b: below, beside imdb_exec_one */
@@ -13006,6 +13249,93 @@ int imdb_execute(imdb_session *s, const char *name, const imdb_value *params, ui
     int rc = exec_stmt_body(s, p->st, false, p->sql, p->len, params, nparams, p->name, res, e);
     if (!rc) stmt_commit(s->db, before, res);
     if (!rc) p->uses++, cwide_check(res); /* runs that ran to their end */
+    imdb_op_leave(s->db);
+    return rc;
+}
+
+/* N2a: a prepared SELECT's columns by the bind-only pass (NEST_TPROBE, CREATE VIEW's: typed as its run types it, nested
+ * SELECTs typed and not run, no row read), at the session's read point; a statement of another kind describes no column
+ * yet (its RETURNING, and parameters: the slice's next steps) */
+int imdb_describe(imdb_session *s, const char *name, imdb_result *res, imdb_param_desc params[IMDB_MAX_PARAMS],
+                  uint16_t *nparams, imdb_err *e)
+{
+    imdb_result_init(res);
+    prep_entry *p = prep_find(s, name);
+    if (!p) return imdb_fail(e, IMDB_ERR_NOTFOUND, "no prepared statement %s", name);
+    /* exec_stmt_body's prelude, each decided for a describe: a failed handle and Gate A (the prepared kind) refuse as for
+     * any statement; a doomed transaction takes only ROLLBACK (PostgreSQL refuses Parse and Describe in an aborted one);
+     * an expired one is refused, not expired here (its next statement expires it); the group tick, the cancel, the deadline
+     * and the row caps have nothing to bound (no row is read) */
+    if (s->db->failed) return imdb_fail(e, IMDB_ERR_STATE, "database is in a failed state; reopen it to recover");
+    if (s->enforce && gate_kind(s, p->st, e)) return e->code;
+    if (s->txn.open && s->txn.doomed) return imdb_fail(e, IMDB_ERR_CONFLICT, "%s", s->txn.doom);
+    char why[200];
+    if (s->txn.open && imdb_txn_expired(s->db, &s->txn, mono_ns(), why, sizeof why))
+        return imdb_fail(e, IMDB_ERR_CANCELLED, "%s; roll back", why);
+    imdb_param_desc own[IMDB_MAX_PARAMS];
+    imdb_param_desc *pd = params ? params : own;
+    uint16_t np = p->st->nparam;
+    if (p->nptype > np) np = p->nptype; /* declared past the greatest $n: each listed (PostgreSQL's ParameterDescription) */
+    memset(pd, 0, (size_t)np * sizeof *pd);
+    for (uint16_t i = 0; i < p->nptype && i < np; i++) { /* declared (PREPARE p (types)): as given, a run converts to them */
+        pd[i].type = p->ptypes[i].type;
+        pd[i].scale = pd[i].type == IMDB_T_DECIMAL ? p->ptypes[i].scale : 0;
+        pd[i].width = pd[i].type == IMDB_T_INT64 ? p->ptypes[i].precision : 0;
+    }
+    if (nparams) *nparams = np;
+    uint8_t kind = p->st->kind;
+    if (kind != ST_SELECT && kind != ST_INSERT && kind != ST_UPDATE && kind != ST_DELETE) return IMDB_OK;
+    /* the session's read point, as its EXECUTE now would read (read_view: a READ COMMITTED transaction's the newest commit), a
+     * begun transaction not started; no swap: a describe sees no pending version, its own or another's, and reads no row */
+    imdb_op_enter(s->db);
+    xctx px = {.ss = s, .db = s->db, .sql = p->sql, .st = p->st, .dpar = pd, .ndpar = np};
+    px.env.check = xenv_check;
+    px.env.subq = xenv_subq;
+    px.env.ctx = &px;
+    px.env.arena = &px.arena;
+    px.env.zone = s->zone;
+    px.env.edb = s->db;
+    res->byte_cap = workspace_of(s);
+    wceil_set(&px); /* R2: its memory a statement's, a SELECT's as EXPLAIN's (a write's own wceil_set keeps it); lifted below */
+    int rc = IMDB_OK;
+    for (uint16_t i = 0; !rc && i < p->nptype && i < np; i++) /* F3g: a declared ENUM's type by its name, now (EXECUTE's rule) */
+        if (pd[i].type == IMDB_T_ENUM) rc = enum_named(&px, p->st, p->ptypes[i].tname, &pd[i].eid, e);
+    /* each declared $n a value of its declared type (its zero; an ENUM its first label), bound at each use as a run's value
+     * of that type would be: the describe refuses a declaration every run refuses at its use (TEXT for an INT64 column),
+     * and takes what a run takes (an INT64 into a DECIMAL; a FLOAT64 beside an INT64 column, compared exactly) */
+    imdb_value dv[IMDB_MAX_PARAMS];
+    static const uint8_t zeros[16];
+    memset(dv, 0, (size_t)np * sizeof *dv);
+    for (uint16_t i = 0; !rc && i < p->nptype && i < np; i++) {
+        imdb_value *v = &dv[i];
+        v->type = pd[i].type;
+        v->eid = pd[i].eid;
+        if (imdb_type_bytes(v->type)) v->s = zeros, v->len = v->type == IMDB_T_UUID ? 16 : 0;
+        if (v->type == IMDB_T_FLOAT64) v->i = imdb_f64_key(0.0);
+        if (v->type == IMDB_T_DECIMAL) v->scale = p->ptypes[i].scale, imdb_dec_set(v, 0, imdb_dec_wide(p->ptypes[i].precision));
+    }
+    px.ddecl = dv;
+    if (rc) {
+        /* the declared ENUM named no type now: refused, as its EXECUTE would be */
+    } else if (kind == ST_SELECT) {
+        rc = run_nested(&px, p->st, res, NEST_TPROBE, NULL, NULL, NULL, NULL, e);
+        if (!rc) res->has_rows = true; /* a result of rows, none of them (the probe marks none) */
+    } else if (kind == ST_INSERT) { /* its rows' values bound (their $n typed), RETURNING typed, nothing written */
+        rc = exec_insert(&px, p->st, res, e);
+    } else { /* the SET values and WHERE bound, planned as EXPLAIN plans (no row found), RETURNING typed */
+        xplain *xp = xp_scratch(e);
+        rc = !xp ? e->code : kind == ST_UPDATE ? exec_update(&px, p->st, res, xp, e) : exec_delete(&px, p->st, res, xp, e);
+        imdb_free(xp);
+    }
+    if (!rc && kind != ST_SELECT) { /* a write's result is RETURNING's columns alone */
+        res->status[0] = 0;
+        res->count = 0, res->has_count = false;
+    }
+    wceil_lift(&px); /* a write's ceiling (wceil_set), lifted whichever way the pass left, as exec_stmt_body lifts it */
+    s->rows_tested = px.tested; /* none: the tests hold it to 0 */
+    if (!rc) rc = res_labels(res, s->db, e); /* F3g: an ENUM column's labels at the read point, as a statement's finish */
+    if (rc) imdb_result_free(res), imdb_result_init(res); /* a refusal hands out no part of a result */
+    xfree(&px);
     imdb_op_leave(s->db);
     return rc;
 }

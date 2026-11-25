@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "../../server/conv.h"
 #include "../../src/db.h"
 #include "../../src/sql.h"
 #include "thelp.h"
@@ -100,6 +101,23 @@ static void load(void)
     CHECK(run("UPDATE t SET x = id * 3 WHERE x IS NOT NULL") == 0);
 }
 
+/* $n forms, the values of each EXECUTE, its literal twin */
+static const char *const g_par[][3] = {
+    {"SELECT id, s FROM t WHERE id = $1", "(17)", "SELECT id, s FROM t WHERE id = 17"},
+    {"SELECT id FROM t WHERE x > $1 AND g = $2 ORDER BY id", "(100, 2)", "SELECT id FROM t WHERE x > 100 AND g = 2 ORDER BY id"},
+    {"SELECT id, x + $1, s || $2 FROM t WHERE id <= $3 ORDER BY id", "(1000, '!', 5)",
+     "SELECT id, x + 1000, s || '!' FROM t WHERE id <= 5 ORDER BY id"},
+    {"SELECT COUNT(*) FROM t WHERE s LIKE $1", "('r%')", "SELECT COUNT(*) FROM t WHERE s LIKE 'r%'"},
+    {"SELECT id FROM t WHERE id IN ($1, $2, $3) ORDER BY id", "(3, 30, 33)", "SELECT id FROM t WHERE id IN (3, 30, 33) ORDER BY id"},
+    {"SELECT g, COUNT(*) FROM t GROUP BY g HAVING COUNT(*) > $1 ORDER BY g", "(14)",
+     "SELECT g, COUNT(*) FROM t GROUP BY g HAVING COUNT(*) > 14 ORDER BY g"},
+    {"SELECT t.id FROM t JOIN u ON u.tid = t.id WHERE u.v = $1 ORDER BY t.id", "(4)",
+     "SELECT t.id FROM t JOIN u ON u.tid = t.id WHERE u.v = 4 ORDER BY t.id"},
+    {"SELECT id FROM t WHERE id IN (SELECT tid FROM u WHERE v > $1) ORDER BY id", "(9)",
+     "SELECT id FROM t WHERE id IN (SELECT tid FROM u WHERE v > 9) ORDER BY id"},
+    {"SELECT $1 * 3, $2", "(7, 'x')", "SELECT 7 * 3, 'x'"},
+};
+
 /* S1-S8's forms: each answers the same prepared as written out */
 static const char *const g_forms[] = {
     "SELECT * FROM t ORDER BY id",
@@ -165,30 +183,15 @@ static void t_prep_forms(void)
     }
     CHECK(run("SET cross_check = off") == 0);
     /* $n against the literal twin: undeclared (each value its literal's type) and declared (converted exactly) */
-    static const char *const par[][3] = {
-        {"SELECT id, s FROM t WHERE id = $1", "(17)", "SELECT id, s FROM t WHERE id = 17"},
-        {"SELECT id FROM t WHERE x > $1 AND g = $2 ORDER BY id", "(100, 2)", "SELECT id FROM t WHERE x > 100 AND g = 2 ORDER BY id"},
-        {"SELECT id, x + $1, s || $2 FROM t WHERE id <= $3 ORDER BY id", "(1000, '!', 5)",
-         "SELECT id, x + 1000, s || '!' FROM t WHERE id <= 5 ORDER BY id"},
-        {"SELECT COUNT(*) FROM t WHERE s LIKE $1", "('r%')", "SELECT COUNT(*) FROM t WHERE s LIKE 'r%'"},
-        {"SELECT id FROM t WHERE id IN ($1, $2, $3) ORDER BY id", "(3, 30, 33)", "SELECT id FROM t WHERE id IN (3, 30, 33) ORDER BY id"},
-        {"SELECT g, COUNT(*) FROM t GROUP BY g HAVING COUNT(*) > $1 ORDER BY g", "(14)",
-         "SELECT g, COUNT(*) FROM t GROUP BY g HAVING COUNT(*) > 14 ORDER BY g"},
-        {"SELECT t.id FROM t JOIN u ON u.tid = t.id WHERE u.v = $1 ORDER BY t.id", "(4)",
-         "SELECT t.id FROM t JOIN u ON u.tid = t.id WHERE u.v = 4 ORDER BY t.id"},
-        {"SELECT id FROM t WHERE id IN (SELECT tid FROM u WHERE v > $1) ORDER BY id", "(9)",
-         "SELECT id FROM t WHERE id IN (SELECT tid FROM u WHERE v > 9) ORDER BY id"},
-        {"SELECT $1 * 3, $2", "(7, 'x')", "SELECT 7 * 3, 'x'"},
-    };
-    for (size_t k = 0; k < sizeof par / sizeof *par; k++) {
-        csv_to(&g_s, par[k][2], g_out2, sizeof g_out2);
-        snprintf(sql, sizeof sql, "PREPARE p AS %s", par[k][0]);
+    for (size_t k = 0; k < sizeof g_par / sizeof *g_par; k++) {
+        csv_to(&g_s, g_par[k][2], g_out2, sizeof g_out2);
+        snprintf(sql, sizeof sql, "PREPARE p AS %s", g_par[k][0]);
         CHECK(run(sql) == 0);
-        snprintf(sql, sizeof sql, "EXECUTE p %s", par[k][1]);
+        snprintf(sql, sizeof sql, "EXECUTE p %s", g_par[k][1]);
         const char *got = csv(sql);
         if (strcmp(body(got), body(g_out2)) != 0) {
             char m[1600];
-            snprintf(m, sizeof m, "%s with %s:\n      literal: %.300s\n      prepared: %.300s", par[k][0], par[k][1], g_out2, got);
+            snprintf(m, sizeof m, "%s with %s:\n      literal: %.300s\n      prepared: %.300s", g_par[k][0], g_par[k][1], g_out2, got);
             test_fail(__FILE__, __LINE__, m);
         }
         CHECK(run("DEALLOCATE p") == 0);
@@ -534,9 +537,102 @@ static void t_prep_param_values(void)
     done(db);
 }
 
+
+/* N2a: every form above described (imdb_describe): its COLUMNS frame the EXECUTE's byte for byte, in memory and from the
+ * lake cross-checked, no row tested; the $n forms' parameters typed as their literal twins' values are, their COLUMNS the
+ * EXECUTE's; the declared ones as declared */
+static bool cols_of(const imdb_result *r, imdbw_buf *b, imdb_err *e)
+{
+    imdbw_buf_reset(b);
+    if (!r->has_rows || !r->ncols) return true;
+    imdbw_msg cols;
+    memset(&cols, 0, sizeof cols);
+    bool ok = imdbw_columns_of(r, &cols, e) == 0;
+    if (ok) imdbw_msg_put(b, &cols, NULL);
+    imdbw_msg_free(&cols);
+    return ok && !b->err;
+}
+
+static void desc_vs(const char *name, const char *run_sql, const char *what)
+{
+    imdb_result d, r;
+    imdb_err e = {0}, ex = {0};
+    char m[1600];
+    int drc = imdb_describe(&g_s, name, &d, NULL, NULL, &e);
+    uint64_t tested = g_s.rows_tested;
+    int xrc = imdb_exec_one(&g_s, run_sql, strlen(run_sql), NULL, 0, &r, &ex);
+    imdbw_buf bd, br;
+    imdbw_buf_init(&bd);
+    imdbw_buf_init(&br);
+    if (drc || xrc || tested || !cols_of(&d, &bd, &e) || !cols_of(&r, &br, &e) || bd.len != br.len ||
+        (bd.len && memcmp(bd.p, br.p, bd.len))) {
+        snprintf(m, sizeof m, "%s: described %d (%s), %llu rows tested, run %d (%s), COLUMNS %zu and %zu bytes", what, drc, e.msg,
+                 (unsigned long long)tested, xrc, ex.msg, bd.len, br.len);
+        test_fail(__FILE__, __LINE__, m);
+    }
+    imdbw_buf_free(&bd);
+    imdbw_buf_free(&br);
+    if (!drc) imdb_result_free(&d);
+    if (!xrc) imdb_result_free(&r);
+}
+
+static void t_prep_describe(void)
+{
+    imdb_db *db = open_fresh();
+    CHECK(db);
+    if (!db) return;
+    load();
+    char sql[1400];
+    int n = 0;
+    for (int pass = 0; pass < 2; pass++) { /* in memory, then from the lake cross-checked */
+        for (size_t k = 0; k < sizeof g_forms / sizeof *g_forms; k++, n++) {
+            snprintf(sql, sizeof sql, "PREPARE f AS %s", g_forms[k]);
+            CHECK(run(sql) == 0);
+            desc_vs("f", "EXECUTE f", g_forms[k]);
+            CHECK(run("DEALLOCATE f") == 0);
+        }
+        for (size_t k = 0; k < sizeof g_par / sizeof *g_par; k++, n++) {
+            snprintf(sql, sizeof sql, "PREPARE p AS %s", g_par[k][0]);
+            CHECK(run(sql) == 0);
+            snprintf(sql, sizeof sql, "EXECUTE p %s", g_par[k][1]);
+            desc_vs("p", sql, g_par[k][0]);
+            CHECK(run("DEALLOCATE p") == 0);
+        }
+        CHECK(run("PREPARE dq (DECIMAL(10,2), TIMESTAMP) AS SELECT COUNT(*), MIN(d) FROM t WHERE d >= $1 AND ts > $2") == 0);
+        desc_vs("dq", "EXECUTE dq (20.5, '2026-01-10 00:00:00')", "dq");
+        CHECK(run("PREPARE fq (FLOAT64, BOOL) AS SELECT $1 / 4, NOT $2") == 0);
+        desc_vs("fq", "EXECUTE fq (3, true)", "fq");
+        /* t_prep_writes' statements, each run in a transaction rolled back */
+        static const char *const wr[][3] = {
+            {"ins", "PREPARE ins (INT64, TEXT) AS INSERT INTO t (id, s) VALUES ($1, $2) RETURNING id, s", "EXECUTE ins (100, 'a')"},
+            {"ups", "PREPARE ups (INT64) AS INSERT INTO t (id, x) VALUES ($1, 1) ON CONFLICT (id) DO UPDATE SET x = COALESCE(t.x, 0) + 1 "
+                    "RETURNING x", "EXECUTE ups (5)"},
+            {"del", "PREPARE del (INT64) AS DELETE FROM t WHERE id = $1 RETURNING id", "EXECUTE del (7)"},
+            {"lock", "PREPARE lock (INT64) AS SELECT id FROM t WHERE id = $1 FOR UPDATE", "EXECUTE lock (9)"},
+        };
+        for (size_t k = 0; k < sizeof wr / sizeof *wr; k++, n++) {
+            CHECK(run(wr[k][1]) == 0 && run("BEGIN") == 0);
+            desc_vs(wr[k][0], wr[k][2], wr[k][1]);
+            CHECK(run("ROLLBACK") == 0);
+        }
+        /* UPDATE ... FROM: refused by the describe (its join runs whole: the front end's gap list), taken by a run */
+        imdb_result ud;
+        imdb_err ue = {0};
+        CHECK(run("PREPARE uf AS UPDATE t SET x = t.x + u.v FROM u WHERE u.tid = t.id AND u.id = $1 RETURNING t.id") == 0);
+        CHECK(imdb_describe(&g_s, "uf", &ud, NULL, NULL, &ue) == IMDB_ERR_UNSUPPORTED && strstr(ue.msg, "a describe of") && !g_s.rows_tested);
+        imdb_result_free(&ud);
+        CHECK(run("BEGIN") == 0 && run("EXECUTE uf (1)") == 0 && run("ROLLBACK") == 0);
+        CHECK(run("DEALLOCATE ALL") == 0);
+        CHECK(run("CHECKPOINT") == 0 && run("SET cross_check = on") == 0);
+    }
+    CHECK(run("SET cross_check = off") == 0);
+    CHECK(n == 2 * (int)(sizeof g_forms / sizeof *g_forms + sizeof g_par / sizeof *g_par + 4));
+    done(db);
+}
 const test_case prep_tests[] = {
     {"prep_param_values", t_prep_param_values},
     {"prep_forms", t_prep_forms},
+    {"prep_describe", t_prep_describe},
     {"prep_writes", t_prep_writes},
     {"prep_rules", t_prep_rules},
     {"prep_events", t_prep_events},

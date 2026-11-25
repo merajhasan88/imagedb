@@ -1526,7 +1526,10 @@ DEALLOCATE by_id;
   `prepared` row: every session's). The C API has the
   same: `imdb_prepare`, `imdb_execute` (parameters as `imdb_value`s; an
   EXECUTE without values takes the API's as given),
-  `imdb_deallocate`. Not yet: EXPLAIN EXECUTE.
+  `imdb_deallocate`, and `imdb_describe` (a prepared statement's result
+  columns and each `$n`'s type, read at the session's read point without
+  reading a row or changing its transaction; `imdb_prepare_ex` declares the
+  types, as PREPARE name (type, ...) does). Not yet: EXPLAIN EXECUTE.
 
 Import and export, CSV (COPY):
 

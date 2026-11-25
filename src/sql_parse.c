@@ -2872,6 +2872,13 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
     uint32_t nt;
     if (imdb_sql_lex(s, n, &t, &nt, e)) return e->code;
     parser p = {s, t, nt, 0, e, st, 0, 0, 0, false, false, false};
+    uint16_t maxp = 0; /* N2a: the greatest $n the text names (imdb_describe's count) */
+    for (uint32_t k = 0; k < nt; k++)
+        if (t[k].kind == TK_PARAM) {
+            unsigned v = 0;
+            for (uint32_t q = 1; q < t[k].len; q++) v = v * 10 + (unsigned)(s[t[k].off + q] - '0');
+            if (v <= IMDB_MAX_PARAMS && v > maxp) maxp = (uint16_t)v;
+        }
     int rc = IMDB_OK;
     if (nt == 0 || (nt == 1 && t[0].kind == TK_SEMI)) {
         st->kind = ST_EMPTY;
@@ -3138,6 +3145,7 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
         st->explained = st->kind;
         st->kind = ST_EXPLAIN;
     }
+    st->nparam = maxp;
     imdb_free(t);
     if (rc) imdb_sql_stmt_free(st);
     return rc;

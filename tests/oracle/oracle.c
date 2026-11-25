@@ -3701,6 +3701,26 @@ static void tally_path(const char *p)
 
 /* P1 Q1: EXPLAIN's path (a join's plan) for a SELECT about to run, into out; false when EXPLAIN refused it */
 static long g_explained, g_explain_bad;
+/* N2a: every prepared statement described before its EXECUTE (imdb_describe): its columns (names, types, scales, ENUM ids, a
+ * top-level SUM's width) the run's, and never refused where the run is taken, but by its named rules (a join's write, ROUND's
+ * places as a parameter); a describe taken where the run fails agrees (a row's or a value's error is the run's) */
+static long g_described, g_describe_bad, g_describe_named, g_describe_unknown;
+static imdb_result g_desc;
+static bool g_desc_on;
+static void desc_check(const imdb_result *ir, const char *sql)
+{
+    if (!g_desc_on) return;
+    g_desc_on = false;
+    g_described++;
+    bool same = g_desc.has_rows == ir->has_rows && (!ir->has_rows || g_desc.ncols == ir->ncols);
+    for (uint16_t c = 0; same && ir->has_rows && c < ir->ncols; c++)
+        same = !strcmp(g_desc.names[c], ir->names[c]) && g_desc.ctype[c] == ir->ctype[c] && g_desc.cscale[c] == ir->cscale[c] &&
+               g_desc.ceid[c] == ir->ceid[c] && g_desc.cwide[c] == ir->cwide[c];
+    if (!same) {
+        g_describe_bad++;
+        printf("DESCRIBE MISMATCH: %s\n  described %u columns, the run %u\n", sql, g_desc.ncols, ir->ncols);
+    }
+}
 static bool explain_path(eng *e, const char *sql, char *out, size_t cap)
 {
     size_t n = strlen(sql);
@@ -3744,6 +3764,7 @@ static void exec_imdb_p(eng *e, const char *sql, bool rows, const int *ty, int n
         imdb_result_free(&ir);
         return;
     }
+    desc_check(&ir, sql); /* N2a */
     if (!rows) {
         unsigned long long n = 0;
         if (sscanf(ir.status, "%*s %llu", &n) == 1) r->affected = (long long)n;
@@ -4475,12 +4496,31 @@ static void exec_prepared(eng *e, sb *text, bool rows, const int *ty, int nty, r
         res_clear(r);
         res_fail(r, "PREPARE: %s", tmp.msg);
     } else {
+        imdb_err de = {0}; /* N2a: described first, at the read point its EXECUTE reads */
+        imdb_result_free(&g_desc);
+        imdb_param_desc dpd[IMDB_MAX_PARAMS];
+        uint16_t dnp = 0;
+        int drc = imdb_describe(&e->ses, "oq", &g_desc, dpd, &dnp, &de);
+        bool unk = false; /* an undecided $n the describe answers as bound TEXT, a run here passing another type: not compared */
+        for (int i = 0; api && i < g_npar && i < (int)dnp; i++) unk |= !dpd[i].type && pv[i].type != IMDB_T_TEXT;
+        g_describe_unknown += unk;
+        g_desc_on = !drc && !unk;
+        if (!drc && g_desc.ncols && getenv("IMDB_ORACLE_DESCRIBE_LIE")) g_desc.cscale[0] ^= 1; /* its own check: every one caught */
         if (api) {
             res_clear(r);
             e->statements++;
             exec_imdb_p(e, x.p, rows, ty, nty, r, pv, (uint32_t)g_npar);
         } else {
             exec_eng(e, x.p, rows, ty, nty, r);
+        }
+        g_desc_on = false;
+        if (drc && !unk && !r->err) { /* refused where the run was taken: a mismatch, but by its named rules */
+            if (strstr(de.msg, "a describe of ") || strstr(de.msg, "ROUND's places as a parameter")) {
+                g_describe_named++;
+            } else {
+                g_describe_bad++;
+                printf("DESCRIBE MISMATCH: %s\n  refused (%s), the run taken\n", x.p, de.msg);
+            }
         }
         exec_eng(e, "DEALLOCATE oq", false, NULL, 0, &tmp);
     }
@@ -6804,6 +6844,7 @@ int main(int argc, char **argv)
         if (e->env) SQLFreeHandle(SQL_HANDLE_ENV, e->env);
     }
     g_mismatches += g_explain_bad; /* P1 Q1: an EXPLAIN that disagrees with its run is a mismatch */
+    g_mismatches += g_describe_bad; /* N2a: a describe that disagrees with its run */
     printf("oracle: seeds %u-%u, %ld comparisons, %ld mismatches (", lo, hi, g_compared, g_mismatches);
     for (int d = 1, first = 1; d < ND; d++)
         if (g_eng[d].on) printf("%s%s", first ? "" : ", ", DNAME[d]), first = 0;
@@ -6822,6 +6863,9 @@ int main(int argc, char **argv)
     printf("oracle: imagedb alone: %ld CHECKPOINTs, %ld reopens; the paths it answered by:\n", g_checkpoints, g_reopens);
     for (int i = 0; i < g_npaths; i++) printf("  %7ld  %s\n", g_paths[i].n, g_paths[i].path);
     printf("oracle: EXPLAIN checked against the run on %ld SELECTs, %ld disagreements\n", g_explained, g_explain_bad);
+    printf("oracle: %ld prepared statements described against their runs, %ld disagreements, %ld refused by a named rule, %ld "
+           "not compared (an undecided $n, which a describe answers as TEXT, passed another type)\n",
+           g_described, g_describe_bad, g_describe_named, g_describe_unknown);
     bool servers = g_eng[D_PG].on || g_eng[D_MY].on || g_eng[D_MA].on || g_eng[D_MS].on;
     printf("oracle: %ld comparisons of P2 S2's grouped form (several keys and trees, DISTINCT, FILTER)\n", g_grp_compared);
     printf("oracle: %ld comparisons of P2 S6's window functions\n", g_win_compared);

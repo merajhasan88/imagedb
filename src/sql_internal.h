@@ -161,6 +161,7 @@ typedef struct sql_stmt {
     uint8_t kind;
     char table[IMDB_MAX_IDENT + 1];
     char alias[IMDB_MAX_IDENT + 1];             /* FROM table AS alias, or "" */
+    uint16_t nparam; /* N2a: the greatest $n its text names (0: none): imdb_describe's count */
     bool from_ext; /* E4: a FROM item written schema.name or aliased without AS (never in a view's text: the auditor's and
                     * an older binary's binders read format 1's grammar) */
     /* SELECT ... FROM table [AS alias] [INNER | LEFT [OUTER]] JOIN table2 [AS alias2] ON x = y */
@@ -365,6 +366,9 @@ typedef struct imdb_xnode {
     uint8_t unit;            /* P2: date_trunc's unit (IMDB_TRUNC_*), from its constant at bind (a probe's too: it is lexical) */
     const struct imdb_tz *tz; /* P2: AT TIME ZONE's or date_trunc's zone when a constant names it, looked up once a run (never
                               * in a probe: a view's re-bind never reads the host's zones); NULL: the value's, per row */
+    uint16_t dparam;         /* N2a: EX_LIT, a describe's $n with no value (an untyped NULL here): the type its use gives it
+                              * (x_type_null) is the parameter's, recorded */
+    uint8_t width;           /* N2a: EX_COL, an INT64 column's width (16, 32; 0 a BIGINT's): a $n compared with it described so */
 } imdb_xnode;
 
 #define IMDB_X_MAX_SCALE 38
