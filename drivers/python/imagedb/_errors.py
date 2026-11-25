@@ -70,17 +70,22 @@ class InsufficientPrivilege(ProgrammingError):
     """code 16: a privilege the role lacks"""
 
 
+class ReadOnlySqlTransaction(InternalError):
+    """code 17: a write in a READ ONLY transaction (psycopg's class for PostgreSQL's 25006)"""
+
+
 CODE_NAMES = {
     1: "I/O", 2: "damaged bytes", 3: "a limit", 4: "invalid input", 5: "out of memory", 6: "a constraint",
     7: "a verification", 8: "an authentication", 9: "a state", 10: "a syntax error", 11: "not found",
     12: "unsupported", 13: "history purged", 14: "a conflict", 15: "cancelled", 16: "a privilege",
+    17: "a read-only transaction",
 }
 
 _CODE_CLASS = {
     1: OperationalError, 2: InternalError, 3: OperationalError, 4: DataError, 5: OperationalError, 6: IntegrityError,
     7: InternalError, 8: AuthenticationError, 9: OperationalError, 10: ProgrammingError, 11: ProgrammingError,
     12: NotSupportedError, 13: OperationalError, 14: SerializationError, 15: QueryCanceledError,
-    16: InsufficientPrivilege,
+    16: InsufficientPrivilege, 17: ReadOnlySqlTransaction,
 }
 
 

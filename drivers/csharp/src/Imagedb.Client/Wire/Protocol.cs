@@ -161,4 +161,5 @@ public enum ImdbErrorCode
     Conflict = 14,
     Cancelled = 15,
     Privilege = 16,
+    ReadOnly = 17,  // a write in a READ ONLY transaction (PostgreSQL's 25006)
 }

@@ -30,6 +30,7 @@ pub enum ErrorCode {
     Conflict,
     Cancelled,
     Privilege,
+    ReadOnly,
     Other(u32),
 }
 
@@ -52,6 +53,7 @@ impl ServerError {
             14 => ErrorCode::Conflict,
             15 => ErrorCode::Cancelled,
             16 => ErrorCode::Privilege,
+            17 => ErrorCode::ReadOnly,
             n => ErrorCode::Other(n),
         }
     }

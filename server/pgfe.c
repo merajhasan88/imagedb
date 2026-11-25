@@ -275,6 +275,7 @@ const char *pgfe_sqlstate(int code)
     case IMDB_ERR_CONFLICT: return "40001";
     case IMDB_ERR_CANCELLED: return "57014";
     case IMDB_ERR_PRIVILEGE: return "42501";
+    case IMDB_ERR_READ_ONLY: return "25006"; /* slice 3a: read_only_sql_transaction */
     case IMDB_ERR_LIMIT: return "54000";
     case IMDB_ERR_UNSUPPORTED: return "0A000";
     case IMDB_ERR_STATE: return "25000";

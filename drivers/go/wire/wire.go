@@ -190,6 +190,7 @@ const (
 	CodeConflict    = 14
 	CodeCancelled   = 15
 	CodePrivilege   = 16
+	CodeReadOnly    = 17 // N2a slice 3a: a write in a READ ONLY transaction (PostgreSQL's 25006)
 )
 
 // Error is a codec refusal: Code is CodeCorrupt (damaged bytes), CodeLimit (a length past its bound, refused before its

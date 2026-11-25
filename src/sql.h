@@ -86,6 +86,9 @@ typedef struct imdb_session {
     uint32_t txn_timeout_ms;  /* SET transaction_timeout = ms: a transaction older can only roll back (R4; 0: none) */
     uint32_t idle_timeout_ms; /* SET idle_in_transaction_timeout = ms: one idle longer, the same (R4; 0: none) */
     uint8_t default_iso;      /* E3: SET default_transaction_isolation: a BEGIN's level when it names none (IMDB_ISO_*) */
+    bool default_iso_unc;     /* N2a slice 3a: that default named READ UNCOMMITTED (READ COMMITTED's behaviour, its name SHOW's) */
+    bool default_ro;          /* slice 3a: default_transaction_read_only (SET, SET SESSION CHARACTERISTICS): a block's mode naming none
+                               * and every autocommit statement's */
     uint8_t su_set;           /* N1e stage two: the superuser-only settings this enforced session SET itself (SU_*):
                                * demoted_reset takes back these alone (a harness's field, set directly, stays) */
     uint8_t priv_gate;        /* N1e stage two: the gate that refused this statement (0 A: its kind, a SET; 1 B: a read; 2 C: a
@@ -228,8 +231,10 @@ int imdb_prepare_ex(imdb_session *s, const char *name, const char *sql, size_t l
 /* N2a slice 2: what a statement's text is, for the PostgreSQL front end's Parse: a kind a prepared statement takes (SELECT,
  * INSERT, UPDATE, DELETE), one that runs as written and returns no rows (BEGIN, COMMIT, SET, DDL, ...), or one that returns
  * rows but is never prepared (SHOW, EXPLAIN, VERIFY, COPY, EXECUTE); its greatest $n. A text that does not parse: its error */
-enum { IMDB_STMT_PREPARABLE = 1, IMDB_STMT_PLAIN = 2, IMDB_STMT_ROWS = 3 };
+enum { IMDB_STMT_PREPARABLE = 1, IMDB_STMT_PLAIN = 2, IMDB_STMT_ROWS = 3, IMDB_STMT_SHOW = 4 }; /* SHOW: N2a slice 3a */
 int imdb_stmt_probe(const char *sql, size_t len, int *klass, uint16_t *nparam, bool *txexit, imdb_err *e); /* txexit: COMMIT, ROLLBACK, ROLLBACK TO (an aborted block takes them alone) */
+int imdb_show_describe(const imdb_session *ss, const char *sql, size_t len, imdb_result *r, imdb_err *e); /* slice 3a: an
+                                                                                            * IMDB_STMT_SHOW's columns, no row */
 /* whether the session holds a prepared statement of this name (the front end's: a DEALLOCATE ALL drops its statements too) */
 bool imdb_prepared_has(const imdb_session *s, const char *name);
 /* N2a slice 2: a $n's text (the PostgreSQL front end's text-format parameter) as a value of its described type, by the

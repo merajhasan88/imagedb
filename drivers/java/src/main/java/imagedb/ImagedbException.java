@@ -11,7 +11,7 @@ public class ImagedbException extends Exception {
     /** the engine's error classes (IMDB_ERR_* magnitudes) */
     public enum Kind {
         OTHER(0), IO(1), CORRUPT(2), LIMIT(3), INVALID(4), NOMEM(5), CONSTRAINT(6), VERIFY(7), AUTH(8), STATE(9), SYNTAX(10),
-        NOT_FOUND(11), UNSUPPORTED(12), HISTORY(13), CONFLICT(14), CANCELLED(15), PRIVILEGE(16);
+        NOT_FOUND(11), UNSUPPORTED(12), HISTORY(13), CONFLICT(14), CANCELLED(15), PRIVILEGE(16), READ_ONLY(17);
 
         public final int code;
 

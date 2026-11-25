@@ -1265,8 +1265,8 @@ static void ring_end(imdbs *s, conn *c)
 #define PGX_BYTES (16u << 20) /* a connection's portals' bytes together (their values' texts and bytes) */
 typedef struct pgstmt {
     char v3[64], eng[16];
-    int klass;                /* IMDB_STMT_PREPARABLE, or _PLAIN: its text run as written at an Execute */
-    char *text;               /* _PLAIN's */
+    int klass;                /* IMDB_STMT_PREPARABLE, or _PLAIN or _SHOW (slice 3a): its text run as written at an Execute */
+    char *text;               /* _PLAIN's and _SHOW's */
     uint32_t tlen;
     uint8_t *dtype, *dwidth;  /* Parse's declared types (a Bind's fallback where a describe is refused) */
     uint32_t *doid;           /* slice 2b: Parse's declared OIDs (a binary value's form) */
@@ -1446,6 +1446,7 @@ static int pg_describe(conn *c, pgx *x, const pgstmt *t, const pgport *po, bool 
     imdb_param_desc pd[IMDB_MAX_PARAMS];
     uint16_t np = 0;
     if (t->klass == IMDB_STMT_PREPARABLE && imdb_describe(&c->ses, t->eng, &d, pd, &np, e)) return e->code;
+    if (t->klass == IMDB_STMT_SHOW && imdb_show_describe(&c->ses, t->text, t->tlen, &d, e)) return e->code; /* slice 3a */
     imdbw_buf o;
     imdbw_buf_init(&o);
     if (params) {
@@ -1487,7 +1488,15 @@ static int pg_parse(conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf 
     if (klass == IMDB_STMT_ROWS)
         return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "SHOW, EXPLAIN, VERIFY, COPY and EXECUTE through the extended query protocol: "
                                                   "a later slice (send it as a simple Query)");
-    if (klass == IMDB_STMT_PLAIN && nparam) return imdb_fail(e, IMDB_ERR_INVALID, "a statement of this kind takes no $n");
+    if ((klass == IMDB_STMT_PLAIN || klass == IMDB_STMT_SHOW) && nparam)
+        return imdb_fail(e, IMDB_ERR_INVALID, "a statement of this kind takes no $n");
+    if (klass == IMDB_STMT_SHOW) { /* slice 3a: a name imagedb has not refused at the Parse, PostgreSQL 14's (pqro) */
+        imdb_result d;
+        imdb_result_init(&d);
+        int src = imdb_show_describe(&c->ses, p.query, p.qlen, &d, e);
+        imdb_result_free(&d);
+        if (src) return src;
+    }
     int k = pgx_stmt_live(c, x, p.name);
     if (k >= 0 && p.name[0]) return pgx_code(x, "42P05", imdb_fail(e, IMDB_ERR_INVALID, "prepared statement \"%s\" already exists", p.name));
     if (x->nst >= PGX_STMTS && (k < 0 || pgx_stmt_held(x, k))) /* (a replaced statement a portal holds stays, an orphan: no slot freed) */
@@ -1507,7 +1516,7 @@ static int pg_parse(conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf 
         rc = imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
     for (uint16_t i = 0; !rc && i < p.ntypes; i++) t.dtype[i] = types[i].type, t.dwidth[i] = types[i].width, t.doid[i] = p.oids[i];
     t.ndecl = p.ntypes;
-    if (!rc && klass == IMDB_STMT_PLAIN) {
+    if (!rc && (klass == IMDB_STMT_PLAIN || klass == IMDB_STMT_SHOW)) { /* slice 3a: a SHOW's text run as written too */
         if (!(t.text = imdbw_alloc(p.qlen ? p.qlen : 1, 1))) rc = imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
         else memcpy(t.text, p.query, p.qlen), t.tlen = p.qlen;
     } else if (!rc) {
@@ -1535,7 +1544,7 @@ static int pg_bind(conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf *
     const pgstmt *t = k >= 0 ? &x->st[k] : NULL;
     imdb_param_desc pd[IMDB_MAX_PARAMS];
     memset(pd, 0, sizeof pd);
-    int dcols = t && t->klass == IMDB_STMT_PLAIN ? 0 : -1; /* its result's columns (-1: no describe) */
+    int dcols = t && t->klass == IMDB_STMT_PLAIN ? 0 : t && t->klass == IMDB_STMT_SHOW ? 1 : -1; /* its result's columns (-1: no describe) */
     uint16_t np = 0;
     if (!rc && t->klass == IMDB_STMT_PREPARABLE) { /* the $n's types now, as its run binds; a describe refused: Parse's, else TEXT */
         imdb_result d;
@@ -1768,7 +1777,7 @@ static int pg_execute(imdbs *s, conn *c, pgx *x, const uint8_t *body, uint32_t n
     pthread_mutex_unlock(&s->mu);
     c->ses.disk_low = disk_low(s, IMDBSP_FREE_DATA, 0);
     bool was_open = c->ses.txn.open;
-    int rc = t->klass == IMDB_STMT_PLAIN ? imdb_exec_one(&c->ses, t->text, t->tlen, NULL, 0, res, e)
+    int rc = t->klass == IMDB_STMT_PLAIN || t->klass == IMDB_STMT_SHOW ? imdb_exec_one(&c->ses, t->text, t->tlen, NULL, 0, res, e)
                                          : imdb_execute(&c->ses, t->eng, p->nv ? p->v : NULL, p->nv, res, e);
     pthread_mutex_lock(&s->mu);
     s->n.statements++;

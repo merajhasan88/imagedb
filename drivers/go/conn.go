@@ -80,11 +80,12 @@ const (
 	CodeConflict    = wire.CodeConflict
 	CodeCancelled   = wire.CodeCancelled
 	CodePrivilege   = wire.CodePrivilege
+	CodeReadOnly    = wire.CodeReadOnly
 )
 
 // Error is the server's ERROR (Code, Index, Message) or the driver's own refusal with the same codes.
 type Error struct {
-	Code    int    // the engine's code (CodeIO ... CodePrivilege); one this driver does not know is kept as a number
+	Code    int    // the engine's code (CodeIO ... CodeReadOnly); one this driver does not know is kept as a number
 	Index   int    // the failed statement's (or parameter set's) index in its batch
 	Message string // the engine's words (never a row value)
 	Closed  bool   // the connection ended with it (a KILL, a refused login, a protocol error, the server's close)

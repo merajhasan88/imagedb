@@ -294,16 +294,16 @@ imagedb-server also speaks PostgreSQL's protocol 3.0 on a Unix-domain socket of 
 clients log in with SCRAM-SHA-256 and run the simple query protocol and the extended one (Parse, Bind, Describe,
 Execute, Close, Sync) in text and binary formats, a portal fetched in parts by an Execute's row count (its rows held
 between Executes, at most 16 MiB a connection). Verified with psql 14 and libpq programs; no JDBC or .NET driver
-connects yet (below: TCP, the session statements a pool runs, type loading). Values are PostgreSQL 14's text and
-binary forms (held byte for byte to a PostgreSQL 14 through libpq), with its CommandComplete tags, its SQLSTATE
-classes and its transaction-block rule (an error aborts the block: 25P02 until ROLLBACK). Not yet: TCP and TLS
-(pgjdbc connects over TCP by default), CancelRequest, COPY FROM (COPY TO sends imagedb's CSV, not PostgreSQL's
-text format), `SHOW` of a parameter, `SHOW TRANSACTION ISOLATION LEVEL` and `SET SESSION CHARACTERISTICS`
-(a JDBC pool runs them at its setup), the SQLSTATE sub-codes (23505 where the class says 23000), npgsql's type
-loading (`pg_type`), SMALLINT and INTEGER results as int2 and int4 (they go as int8). A session prepares at most
-512 statements, and a role's session at most its prepared bytes (`--role-prepared-bytes`, by default 64 MiB over
-`--role-conns`: about 45 statements at 32 connections), so a client caching server-prepared statements (pgjdbc's
-`preparedStatementCacheQueries`, 256 by default) needs that cap raised or its cache lowered.
+connects yet (below: TCP, type loading). Values are PostgreSQL 14's text and binary forms (held byte for byte to
+a PostgreSQL 14 through libpq), with its CommandComplete tags, its SQLSTATE classes and its transaction-block rule
+(an error aborts the block: 25P02 until ROLLBACK). READ ONLY blocks and the session's defaults (`BEGIN READ ONLY`,
+`SET SESSION CHARACTERISTICS`: a write refused with 25006), and `SHOW` of a setting by either protocol (Parse
+describes it: one text column). Not yet: TCP and TLS (pgjdbc connects over TCP by default), CancelRequest, COPY
+FROM (COPY TO sends imagedb's CSV, not PostgreSQL's text format), the SQLSTATE sub-codes (23505 where the class
+says 23000), npgsql's type loading (`pg_type`), SMALLINT and INTEGER results as int2 and int4 (they go as int8). A
+session prepares at most 512 statements, and a role's session at most its prepared bytes (`--role-prepared-bytes`,
+by default 64 MiB over `--role-conns`: about 45 statements at 32 connections), so a client caching server-prepared
+statements (pgjdbc's `preparedStatementCacheQueries`, 256 by default) needs that cap raised or its cache lowered.
 
 ## Durability and recovery
 
@@ -796,6 +796,7 @@ statement):
 | `transaction_timeout` | 0 to 86,400,000 ms | 0 (none) | a transaction older than it can only roll back (from the next BEGIN) |
 | `idle_in_transaction_timeout` | 0 to 86,400,000 ms | 0 (none) | a transaction idle that long can only roll back (from the next BEGIN) |
 | `default_transaction_isolation` | serializable, snapshot (or 'repeatable read'), 'read committed' (or 'read uncommitted') | snapshot | a BEGIN's level when it names none |
+| `default_transaction_read_only` | on, off | off | a BEGIN's access mode when it names none, and every autocommit statement's (READ ONLY: below) |
 | `statement_memory` | 0, or 1 MiB to 16 GiB | 0: a quarter of the budget, or 1 GiB | a statement's hard memory limit for what it reads (a write's too) |
 | `statement_row_limit` | 0 to 2^62 rows | 0 (none) | the rows a statement may test |
 | `slow_statement_ms` | 0 to 86,400,000 ms | 0 (none) | statements at least that long go to the event log |
@@ -807,11 +808,29 @@ Through the server, a role that is not a SUPERUSER sets each of these but `slow_
 `sync_replicas` and `sync_timeout_ms` (a superuser's: each reaches past its session), and `statement_memory` only
 up to its default.
 
-`BEGIN ISOLATION LEVEL SERIALIZABLE | SNAPSHOT | REPEATABLE READ | READ COMMITTED |
-READ UNCOMMITTED` (or `SET TRANSACTION ISOLATION LEVEL ...` before the transaction's
-first statement) chooses a transaction's isolation: SNAPSHOT by default (or
-`default_transaction_isolation`'s); REPEATABLE READ is SNAPSHOT, READ UNCOMMITTED is
-READ COMMITTED (uncommitted data is never visible).
+`BEGIN` or `START TRANSACTION` takes PostgreSQL's modes, commas between them optional: `ISOLATION LEVEL SERIALIZABLE
+| SNAPSHOT | REPEATABLE READ | READ COMMITTED | READ UNCOMMITTED`, `READ ONLY | READ WRITE` and `[NOT] DEFERRABLE`
+(a mode named twice or contradicted is refused; PostgreSQL takes the last). The level is SNAPSHOT by default (or
+`default_transaction_isolation`'s); REPEATABLE READ is SNAPSHOT, READ UNCOMMITTED is READ COMMITTED (uncommitted
+data is never visible; `SHOW transaction_isolation` names the level as it was asked for). `SET TRANSACTION`
+takes the same modes by PostgreSQL's rules: READ ONLY at any point of the block, READ WRITE and another level
+only before its first statement.  `SET SESSION CHARACTERISTICS AS TRANSACTION ...` sets the session's defaults
+(`default_transaction_isolation`, `default_transaction_read_only`). A READ ONLY transaction, or an autocommit statement
+while `default_transaction_read_only` is on, refuses every write (error `read-only`, code 17; PostgreSQL's 25006)
+whatever it would touch: INSERT, UPDATE, DELETE and COPY FROM (once a table holds the name, a zero-row one too),
+SELECT ... FOR UPDATE, nextval and setval, every DDL, role and grant statement, ERASE and COMPACT ... PURGE BEFORE;
+it runs reads, EXPLAIN, PREPARE (its EXECUTE of a write refused), CHECKPOINT, COMPACT and VERIFY. DEFERRABLE is
+refused where it would bind (a SERIALIZABLE READ ONLY transaction: imagedb has no wait for a safe snapshot) and
+as a session default.
+
+`SHOW name` answers one row of one TEXT column named by the setting: each name in the table above but `timezone` (`SHOW
+TIME ZONE`; a time in PostgreSQL's units: `30s`, `1500ms`); a role's `statement_timeout` and `statement_row_limit` as
+its statements run under them, the server's cap where it sets none or more, `transaction_isolation` (`SHOW TRANSACTION
+ISOLATION LEVEL`), `transaction_read_only`, and the fixed ones a PostgreSQL client reads (`server_version`,
+`server_version_num`, `server_encoding`, `client_encoding`, `DateStyle`, `IntervalStyle`, `integer_datetimes`,
+`standard_conforming_strings`, `max_identifier_length`, `is_superuser`, `in_hot_standby`); on a copy that cannot
+write (a replica, a read-only open) `transaction_read_only` is on, and on a replica `in_hot_standby` too; another name
+is refused (42704 through the front end).
 
 Environment variables:
 

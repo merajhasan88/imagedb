@@ -333,6 +333,8 @@ static int cmp_lock(const void *a, const void *b)
 int imdb_txn_lock_rows(imdb_db *db, imdb_txn *x, const imdb_table *t, const uint64_t *vids, uint64_t n,
                        imdb_err *e)
 {
+    if (db->ro_stmt || x->ro) /* N2a slice 3a: the backstop behind gate_read's refusal */
+        return imdb_fail(e, IMDB_ERR_READ_ONLY, "cannot execute SELECT FOR UPDATE in a read-only transaction");
     imdb_txn_lock *add = imdb_alloc_array(n ? n : 1, sizeof *add, e);
     if (!add) return e->code;
     uint64_t na = 0;

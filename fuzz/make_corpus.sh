@@ -252,6 +252,11 @@ mkdir -p "$OUT/wire"
 if [ -x build-fuzz/fuzz_wire ]; then
     IMDB_FUZZ_WIRE_SEEDS="$OUT/wire" setarch "$(uname -m)" -R build-fuzz/fuzz_wire > /dev/null 2>&1 || true
 fi
+# N2a: fuzz_pgfe's seeds, written by the harness itself (its seed mode: a well-formed input for each of its nine modes)
+mkdir -p "$OUT/pgfe"
+if [ -x build-fuzz/fuzz_pgfe ]; then
+    IMDB_FUZZ_PGFE_SEEDS="$OUT/pgfe" setarch "$(uname -m)" -R build-fuzz/fuzz_pgfe > /dev/null 2>&1 || true
+fi
 # F5c: fuzz_aice's readers (fuzz/fuzz_aice.c: the first byte picks one): a layer's files as the CLI writes them (its
 # table metadata JSON, its manifest lists and manifests, its Puffin files and a vector's blob), and two round-trip seeds
 mkdir -p "$OUT/aice"

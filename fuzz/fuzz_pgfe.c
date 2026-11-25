@@ -38,6 +38,137 @@ static void v3_whole(const uint8_t *p, size_t n)
     }
 }
 
+
+/* the seed mode (IMDB_FUZZ_PGFE_SEEDS=DIR, fuzz/make_corpus.sh's): a well-formed input for each of the nine modes, the
+ * mode's byte first, then the harness exits; so `make fuzz-run` starts fuzz_pgfe from the protocol's real shapes */
+static void put_seed(const char *dir, const char *name, uint8_t sel, const uint8_t *p, size_t n)
+{
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fputc(sel, f);
+    fwrite(p, 1, n, f);
+    fclose(f);
+}
+
+static size_t put_cstr(uint8_t *b, size_t o, const char *s)
+{
+    size_t l = strlen(s) + 1;
+    memcpy(b + o, s, l);
+    return o + l;
+}
+
+static size_t put16(uint8_t *b, size_t o, uint16_t v)
+{
+    b[o] = (uint8_t)(v >> 8), b[o + 1] = (uint8_t)v;
+    return o + 2;
+}
+
+static size_t put_msg(uint8_t *b, size_t o, char type, const uint8_t *body, size_t n)
+{
+    b[o++] = (uint8_t)type;
+    be32(b + o, (uint32_t)(n + 4)), o += 4;
+    if (n) memcpy(b + o, body, n); /* (a Sync's or a Terminate's body: none, NULL) */
+    return o + n;
+}
+
+int LLVMFuzzerInitialize(int *argc, char ***argv);
+int LLVMFuzzerInitialize(int *argc, char ***argv)
+{
+    (void)argc, (void)argv;
+    const char *dir = getenv("IMDB_FUZZ_PGFE_SEEDS");
+    if (!dir) return 0;
+    uint8_t b[1024], q[256], s[2048];
+    size_t o, n;
+    /* 0: a startup packet after its length word: protocol 3.0, user, database, application_name */
+    be32(b, 196608), o = 4;
+    o = put_cstr(b, o, "user"), o = put_cstr(b, o, "alice"), o = put_cstr(b, o, "database"), o = put_cstr(b, o, "imagedb");
+    o = put_cstr(b, o, "application_name"), o = put_cstr(b, o, "psql");
+    b[o++] = 0;
+    put_seed(dir, "startup", 0, b, o);
+    /* 1: a SASLInitialResponse's body, 0xff, a SASLResponse (RFC 7677's client messages) */
+    static const char first[] = "n,,n=,r=rOprNGfwEbeRWgbNEkqO", final[] =
+        "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+    o = put_cstr(b, 0, "SCRAM-SHA-256");
+    be32(b + o, sizeof first - 1), o += 4;
+    memcpy(b + o, first, sizeof first - 1), o += sizeof first - 1;
+    b[o++] = 0xff;
+    memcpy(b + o, final, sizeof final - 1), o += sizeof final - 1;
+    put_seed(dir, "sasl", 1, b, o);
+    /* the extended protocol's bodies (modes 4 to 7 alone, and inside mode 2's stream) */
+    uint8_t parse[128], bind[64], desc[8], exec[16];
+    size_t np = put_cstr(parse, 0, "s");
+    np = put_cstr(parse, np, "SELECT $1 AS a, $2 AS b");
+    np = put16(parse, np, 2);
+    be32(parse + np, 20), np += 4;
+    be32(parse + np, 0), np += 4;
+    size_t nb = put_cstr(bind, 0, "");
+    nb = put_cstr(bind, nb, "s");
+    nb = put16(bind, nb, 2), nb = put16(bind, nb, 0), nb = put16(bind, nb, 1); /* text, then binary */
+    nb = put16(bind, nb, 2);
+    be32(bind + nb, 1), nb += 4, bind[nb++] = '5';
+    be32(bind + nb, 8), nb += 4, memset(bind + nb, 0, 7), bind[nb + 7] = 9, nb += 8;
+    nb = put16(bind, nb, 1), nb = put16(bind, nb, 1); /* results binary */
+    size_t nd = 0;
+    desc[nd++] = 'P', nd = put_cstr(desc, nd, "");
+    size_t ne = put_cstr(exec, 0, "");
+    be32(exec + ne, 10), ne += 4;
+    put_seed(dir, "parse", 4, parse, np);
+    put_seed(dir, "bind", 5, bind, nb);
+    put_seed(dir, "describe", 6, desc, nd);
+    put_seed(dir, "execute", 7, exec, ne);
+    /* 2: a client's stream in pieces of 7: Query, Parse, Bind, Describe, Execute, Sync, Close, Terminate */
+    o = 0;
+    s[o++] = 6;
+    n = put_cstr(q, 0, "SELECT 1; BEGIN READ ONLY; SHOW transaction_isolation; ROLLBACK");
+    o = put_msg(s, o, 'Q', q, n);
+    o = put_msg(s, o, 'P', parse, np), o = put_msg(s, o, 'B', bind, nb), o = put_msg(s, o, 'D', desc, nd);
+    o = put_msg(s, o, 'E', exec, ne), o = put_msg(s, o, 'S', NULL, 0);
+    uint8_t cl[4] = {'S', 's', 0};
+    o = put_msg(s, o, 'C', cl, 3), o = put_msg(s, o, 'X', NULL, 0);
+    put_seed(dir, "stream", 2, s, o);
+    /* 3: a server's IMDBWIR1 stream in pieces of 5: DONE, ERROR, READY */
+    imdbw_buf w;
+    imdbw_buf_init(&w);
+    imdbw_text et[1] = {{(const uint8_t *)"cannot execute INSERT in a read-only transaction", 48}};
+    imdbw_msg m[3] = {{.type = IMDBW_DONE, .status = {(const uint8_t *)"SELECT 1", 8}},
+                      {.type = IMDBW_ERROR, .code = 17, .index = 0, .texts = et, .ntexts = 1},
+                      {.type = IMDBW_READY, .state = IMDBW_IN_TXN}};
+    for (int i = 0; i < 3; i++) imdbw_msg_put(&w, &m[i], NULL);
+    if (!w.err && w.len + 1 <= sizeof s) {
+        s[0] = 4;
+        memcpy(s + 1, w.p, w.len);
+        put_seed(dir, "server", 3, s, w.len + 1);
+    }
+    imdbw_buf_free(&w);
+    /* 8: a binary value by each OID with a form (the index into the mode's table, then PostgreSQL's send bytes) */
+    static const struct { uint8_t k, n; uint8_t v[20]; } bin[] = {
+        {0, 1, {1}},                                         /* bool */
+        {1, 3, {0, 0xff, 'a'}},                              /* bytea */
+        {2, 8, {0x80, 0, 0, 0, 0, 0, 0, 0}},                 /* int8, INT64_MIN */
+        {3, 2, {0x7f, 0xff}},                                /* int2 */
+        {4, 4, {0xff, 0xff, 0xff, 0xfe}},                    /* int4 -2 */
+        {5, 3, {'h', 0xc3, 0xa9}},                           /* text */
+        {7, 8, {0x3f, 0xf8, 0, 0, 0, 0, 0, 0}},              /* float8 1.5 */
+        {8, 4, {0, 0, 0x26, 0xe0}},                          /* date */
+        {9, 8, {0, 0, 0, 0x14, 0x1d, 0xd7, 0x60, 0}},        /* time */
+        {10, 8, {0, 2, 0xd1, 0x3e, 0x70, 0x60, 0x40, 0}},    /* timestamp */
+        {11, 8, {0xff, 0xfd, 0x2e, 0xc1, 0x8f, 0x9f, 0xc0, 0}}, /* timestamptz */
+        {12, 16, {0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3}}, /* interval: us, days, months */
+        {13, 12, {0, 2, 0, 0, 0, 0, 0, 2, 0, 12, 0x13, 0x88}}, /* numeric 12.50 */
+        {14, 16, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}}, /* uuid */
+    };
+    for (size_t i = 0; i < sizeof bin / sizeof *bin; i++) {
+        uint8_t v[24];
+        char name[32];
+        v[0] = bin[i].k;
+        memcpy(v + 1, bin[i].v, bin[i].n);
+        snprintf(name, sizeof name, "bin-%u", (unsigned)bin[i].k);
+        put_seed(dir, name, 8, v, (size_t)bin[i].n + 1);
+    }
+    exit(0);
+}
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (size < 2) return 0;

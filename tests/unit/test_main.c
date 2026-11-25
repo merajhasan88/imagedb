@@ -141,6 +141,7 @@ int main(int argc, char **argv)
         {"enum", enum_tests, &enum_ntests},    /* F3g: ENUM types */
         {"role", role_tests, &role_ntests},    /* L: roles and grants */
         {"priv", priv_tests, &priv_ntests},    /* N1e: privileges enforced */
+        {"ro", ro_tests, &ro_ntests},          /* N2a slice 3a: READ ONLY transactions */
         {"e3", e3_tests, &e3_ntests},          /* E3: SERIALIZABLE */
         {"e4", e4_tests, &e4_ntests},          /* E4: the catalog views */
         {"describe", describe_tests, &describe_ntests}, /* N2a: imdb_describe */

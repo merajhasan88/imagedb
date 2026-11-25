@@ -18,6 +18,7 @@ export const ERR = {
     CONFLICT: 14,
     CANCELLED: 15,
     PRIVILEGE: 16,
+    READ_ONLY: 17, /* a write in a READ ONLY transaction (PostgreSQL's 25006) */
 } as const;
 
 const NAMES: { [code: number]: string } = {};
@@ -32,7 +33,7 @@ export class ImdbError extends Error {
         this.code = code;
         this.name = 'ImdbError';
     }
-    /* the code's class (IO, CORRUPT, ..., CANCELLED, PRIVILEGE), or undefined for a code this driver does not know */
+    /* the code's class (IO, CORRUPT, ..., PRIVILEGE, READ_ONLY), or undefined for a code this driver does not know */
     get codeName(): string | undefined {
         return NAMES[this.code];
     }

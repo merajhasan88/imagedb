@@ -113,6 +113,11 @@ same "E4: the catalog views (a superuser's)" sock $none -- --csv -c "SELECT tabl
   -c "SELECT indexname, indexdef FROM pg_catalog.pg_indexes" \
   -c "COPY (SELECT table_name, column_name FROM information_schema.columns WHERE table_name = 'c') TO STDOUT"
 same "E4: the catalog over TCP with TLS" tcp $none -- -c "SELECT COUNT(*) FROM information_schema.columns AS c JOIN information_schema.tables t ON t.table_name = c.table_name"
+# N2a slice 3a: READ ONLY blocks and defaults, the session statements' lines, SHOW of a setting, code 17's line, by both
+same "3a: a READ ONLY block's refused write" sock $none -- -c "BEGIN READ ONLY; SHOW transaction_read_only; INSERT INTO c VALUES (99, 'nn', 9)"
+same "3a: START TRANSACTION, SET TRANSACTION, SHOW" sock $none -- -c "START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY; SET TRANSACTION READ ONLY; SHOW transaction_isolation; COMMIT"
+same "3a: the session's defaults over TCP with TLS" tcp $none -- -c "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY; SHOW default_transaction_read_only; DELETE FROM c WHERE id = 99"
+same "3a: SHOW of settings, a name imagedb has not" sock $none -- -c "SET statement_timeout = 90000; SHOW statement_timeout; SHOW DateStyle; SHOW TRANSACTION ISOLATION LEVEL; SHOW nosuch"
 same "the copies agree" sock $none -- -c "SELECT COUNT(*), SUM(v) FROM c" -c "SELECT COUNT(*) FROM a"
 
 # N1e stage two: the client's own commands (imagedb sql has none). A client holds a session open, reading a FIFO; another

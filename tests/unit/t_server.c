@@ -5484,6 +5484,8 @@ typedef struct pgc {
     int fd;
     uint32_t pid, key;
     char su[8]; /* the is_superuser ParameterStatus's value */
+    int nps; /* slice 3a: every ParameterStatus, name and value (t_server_pg_ro: SHOW gives each back) */
+    char psn[24][40], psv[24][64];
 } pgc;
 
 /* slice 2b: DataRow values in hex and RowDescription's format codes in the log */
@@ -5674,6 +5676,14 @@ static int pg_open(pgc *c, const char *user, const char *pw, bool ssl, char *err
         }
         if (t == 'K' && n == 8) c->pid = be32(b), c->key = be32(b + 4);
         if (t == 'S' && n > 13 && !memcmp(b, "is_superuser", 13)) snprintf(c->su, sizeof c->su, "%.*s", (int)(n - 14), (const char *)b + 13);
+        if (t == 'S' && c->nps < 24 && memchr(b, 0, n)) { /* name NUL value NUL */
+            size_t ln = strlen((const char *)b);
+            if (ln + 1 < n) {
+                snprintf(c->psn[c->nps], sizeof c->psn[0], "%s", (const char *)b);
+                snprintf(c->psv[c->nps], sizeof c->psv[0], "%.*s", (int)(n - ln - 2), (const char *)b + ln + 1);
+                c->nps++;
+            }
+        }
         if (t == 'Z') break;
         free(b), b = NULL;
     }
@@ -6356,6 +6366,121 @@ static void t_server_pg_serial(void)
     unserve(db, s);
 }
 
+/* N2a slice 3a through the front end (PostgreSQL 14's answers: .work/scratch/fe/pgro, pgx/pqro): a READ ONLY block's and
+ * the session default's writes refused 25006 (a COPY FROM answered at once, no CopyInResponse, nothing spooled), START
+ * TRANSACTION's tag, SET SESSION CHARACTERISTICS, BEGIN READ ONLY and a write through Parse; SHOW through Parse described
+ * (one text column) and run, an unknown name refused at the Parse (42704); every ParameterStatus the startup sends is what
+ * SHOW answers (but the startup's own: application_name, session_authorization); and over IMDBWIR1 the refusal is code 17 */
+static void t_server_pg_ro(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8], want[200], q[120];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE rt (id INT64 PRIMARY KEY)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "BEGIN READ ONLY", "C[BEGIN] Z[T]");
+    PGQ(&c, "INSERT INTO rt VALUES (1)", "E[25006] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    PGQ(&c, "START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY", "C[START TRANSACTION] Z[T]");
+    PGQ(&c, "SHOW TRANSACTION ISOLATION LEVEL", "T[transaction_isolation:25] D[serializable] C[SHOW] Z[T]");
+    PGQ(&c, "COPY rt FROM STDIN", "E[25006] Z[E]"); /* no G: no data asked for */
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    SOFT(spool_held(s) == 0);
+    PGQ(&c, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", "C[SET] Z[I]");
+    PGQ(&c, "DELETE FROM rt WHERE id = 99", "E[25006] Z[I]");
+    PGQ(&c, "SELECT * FROM rt FOR UPDATE", "E[25006] Z[I]");
+    PGQ(&c, "COPY rt FROM STDIN", "E[25006] Z[I]");
+    PGQ(&c, "SHOW default_transaction_read_only", "T[default_transaction_read_only:25] D[on] C[SHOW] Z[I]");
+    PGQ(&c, "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE", "C[SET] Z[I]");
+    PGQ(&c, "INSERT INTO rt VALUES (1)", "C[INSERT 0 1] Z[I]");
+    /* SHOW through Parse: described, run; an unknown name refused at the Parse */
+    px_parse(c.fd, "sh", "SHOW transaction_read_only", 0, NULL);
+    px_named(c.fd, 'D', 'S', "sh");
+    px_bind(c.fd, "", "sh", 0, NULL, 0, 0);
+    px_named(c.fd, 'D', 'P', "");
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 t T[transaction_read_only:25] 2 T[transaction_read_only:25] D[off] C[SHOW] Z[I]");
+    px_parse(c.fd, "", "SHOW nosuch_setting", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[42704] Z[I]");
+    /* the modes and a write through Parse */
+    px_parse(c.fd, "", "BEGIN READ ONLY", 0, NULL);
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 C[BEGIN] Z[T]");
+    px_parse(c.fd, "", "INSERT INTO rt VALUES (2)", 0, NULL); /* Parse and Bind taken in the block, the run refused */
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 E[25006] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    px_parse(c.fd, "", "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED", 0, NULL);
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 C[SET] Z[I]");
+    PGQ(&c, "SHOW default_transaction_isolation", "T[default_transaction_isolation:25] D[read committed] C[SHOW] Z[I]");
+    /* each ParameterStatus of the startup, SHOW's answer */
+    SOFT(c.nps >= 10);
+    for (int i = 0; i < c.nps; i++) {
+        if (!strcmp(c.psn[i], "application_name") || !strcmp(c.psn[i], "session_authorization")) continue;
+        snprintf(q, sizeof q, "SHOW %s", c.psn[i]);
+        snprintf(want, sizeof want, "T[%s:25] D[%s] C[SHOW] Z[I]", c.psn[i], c.psv[i]);
+        PGQ(&c, q, want);
+    }
+    /* a pool's role (not a superuser) through Parse: the session statements its own, a granted read in its default READ
+     * ONLY, a write refused by the mode before its privilege (25006, then 42501 read-write) */
+    PGQ(&c, "CREATE ROLE pr LOGIN PASSWORD 'pw-pr'", "C[CREATE ROLE] Z[I]");
+    PGQ(&c, "GRANT SELECT ON rt TO pr", "C[GRANT] Z[I]");
+    pgc d;
+    CHECK(pg_open(&d, "pr", "pw-pr", false, err, sizeof err, code) == 0);
+    px_parse(d.fd, "", "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", 0, NULL);
+    px_bind(d.fd, "", "", 0, NULL, 0, 0);
+    px_exec(d.fd, "", 0);
+    pg_send(d.fd, 'S', NULL, 0);
+    PGQ(&d, NULL, "1 2 C[SET] Z[I]");
+    px_parse(d.fd, "", "SHOW TRANSACTION ISOLATION LEVEL", 0, NULL);
+    px_bind(d.fd, "", "", 0, NULL, 0, 0);
+    px_named(d.fd, 'D', 'P', "");
+    px_exec(d.fd, "", 0);
+    pg_send(d.fd, 'S', NULL, 0);
+    PGQ(&d, NULL, "1 2 T[transaction_isolation:25] D[repeatable read] C[SHOW] Z[I]");
+    PGQ(&d, "SHOW is_superuser", "T[is_superuser:25] D[off] C[SHOW] Z[I]");
+    PGQ(&d, "SELECT COUNT(*) AS n FROM rt", "T[n:20] D[1] C[SELECT 1] Z[I]");
+    PGQ(&d, "INSERT INTO rt VALUES (5)", "E[25006] Z[I]");
+    px_parse(d.fd, "", "START TRANSACTION READ WRITE", 0, NULL);
+    px_bind(d.fd, "", "", 0, NULL, 0, 0);
+    px_exec(d.fd, "", 0);
+    pg_send(d.fd, 'S', NULL, 0);
+    PGQ(&d, NULL, "1 2 C[START TRANSACTION] Z[T]");
+    PGQ(&d, "INSERT INTO rt VALUES (5)", "E[42501] Z[E]");
+    PGQ(&d, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    PGQ(&d, "SET default_transaction_read_only = off", "C[SET] Z[I]");
+    PGQ(&d, "SHOW default_transaction_read_only", "T[default_transaction_read_only:25] D[off] C[SHOW] Z[I]");
+    close(d.fd);
+    close(c.fd);
+    /* IMDBWIR1: code 17 */
+    imdbc *w = login("admin", "pw-admin");
+    CHECK(w);
+    reply r = {0};
+    uint32_t ro = (uint32_t)-IMDB_ERR_READ_ONLY;
+    SOFT(ro == 17);
+    SOFT(q1(w, "BEGIN READ ONLY", &r) == 0 && !r.nerr);
+    SOFT(q1(w, "INSERT INTO rt VALUES (3)", &r) == 0 && r.nerr == 1 && r.err_code == ro && strstr(r.err, "read-only"));
+    SOFT(q1(w, "ROLLBACK", &r) == 0 && !r.nerr);
+    SOFT(q1(w, "SET default_transaction_read_only = on", &r) == 0 && !r.nerr);
+    SOFT(q1(w, "COPY rt FROM STDIN", &r) == 0 && !r.copy_in && r.nerr == 1 && r.err_code == ro);
+    SOFT(spool_held(s) == 0);
+    SOFT(q1(w, "SELECT COUNT(*) FROM rt", &r) == 0 && !r.nerr && !strcmp(r.text, "1\n"));
+    imdbc_close(w);
+    unserve(db, s);
+}
+
 
 /* slice 2b: a Bind of raw values (len UINT32_MAX: NULL) with its parameters' formats and its results' (each list as given) */
 static void px_bind_x(int fd, const char *portal, const char *stmt, uint16_t np, const uint8_t *const *v, const uint32_t *len,
@@ -6761,6 +6886,7 @@ const test_case server_tests[] = {
     {"server_pg_doom", t_server_pg_doom},
     {"server_pg_ext", t_server_pg_ext},
     {"server_pg_serial", t_server_pg_serial},
+    {"server_pg_ro", t_server_pg_ro},
     {"server_pg_ext_kill", t_server_pg_ext_kill},
     {"server_pg_bin", t_server_pg_bin},
     {"server_pg_susp", t_server_pg_susp},

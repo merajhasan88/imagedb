@@ -75,7 +75,7 @@ public final class Wire {
     // the engine's error codes (IMDB_ERR_* magnitudes): an ERROR's code
     public static final int E_IO = 1, E_CORRUPT = 2, E_LIMIT = 3, E_INVALID = 4, E_NOMEM = 5, E_CONSTRAINT = 6,
             E_VERIFY = 7, E_AUTH = 8, E_STATE = 9, E_SYNTAX = 10, E_NOTFOUND = 11, E_UNSUPPORTED = 12, E_HISTORY = 13,
-            E_CONFLICT = 14, E_CANCELLED = 15, E_PRIVILEGE = 16;
+            E_CONFLICT = 14, E_CANCELLED = 15, E_PRIVILEGE = 16, E_READ_ONLY = 17;
 
     public static String typeName(int t) {
         switch (t) {

@@ -35,6 +35,8 @@ enum {
     IMDB_ERR_CONFLICT = -14,   /* a concurrent commit won: retry the transaction */
     IMDB_ERR_CANCELLED = -15,  /* the statement was cancelled or ran past its timeout: nothing it did stays */
     IMDB_ERR_PRIVILEGE = -16,  /* N1e: the session's role lacks a privilege the statement needs: nothing it did stays */
+    IMDB_ERR_READ_ONLY = -17,  /* N2a slice 3a: a write in a READ ONLY transaction (PostgreSQL's 25006): nothing it did stays; the
+                                * wire's code 17 (additive: a client takes a code it does not know as an error of no class) */
 };
 
 typedef struct imdb_err {

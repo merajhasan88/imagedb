@@ -2084,6 +2084,10 @@ static int undo_push(imdb_db *db, const imdb_undo *u, imdb_err *e)
 
 static imdb_op *tx_push(imdb_db *db, imdb_err *e)
 {
+    if (db->ro_stmt) { /* N2a slice 3a: the backstop behind a read-only statement's gates (sql_exec.c): none may reach here */
+        imdb_fail(e, IMDB_ERR_READ_ONLY, "cannot write in a read-only transaction");
+        return NULL;
+    }
     if (db->ntx >= db->lim_txn_ops) {
         imdb_fail(e, IMDB_ERR_LIMIT, "transaction exceeds %u operations", db->lim_txn_ops);
         return NULL;
@@ -3497,6 +3501,7 @@ int imdb_txseq_load(imdb_db *db, const uint32_t *ids, uint32_t n, imdb_err *e)
 
 int imdb_seq_next(imdb_db *db, imdb_sequence *s, int64_t *out, imdb_err *e)
 {
+    if (db->ro_stmt) return imdb_fail(e, IMDB_ERR_READ_ONLY, "cannot execute nextval() in a read-only transaction"); /* slice 3a */
     if (!db->in_txn) return imdb_fail(e, IMDB_ERR_STATE, "nextval outside a transaction");
     if (s->dropped_at) return imdb_fail(e, IMDB_ERR_NOTFOUND, "sequence %s was dropped", s->d.name);
     int64_t v = s->last;
@@ -3512,6 +3517,7 @@ int imdb_seq_next(imdb_db *db, imdb_sequence *s, int64_t *out, imdb_err *e)
 
 int imdb_seq_set(imdb_db *db, imdb_sequence *s, int64_t v, bool called, imdb_err *e)
 {
+    if (db->ro_stmt) return imdb_fail(e, IMDB_ERR_READ_ONLY, "cannot execute setval() in a read-only transaction"); /* slice 3a */
     if (!db->in_txn) return imdb_fail(e, IMDB_ERR_STATE, "no transaction");
     if (s->dropped_at) return imdb_fail(e, IMDB_ERR_NOTFOUND, "sequence %s was dropped", s->d.name);
     if (v < s->d.min || v > s->d.max)
@@ -5700,6 +5706,12 @@ static int maintain_body(imdb_db *db, imdb_err *e)
 /* one operation (stage 3c-1): the segment cache trims when the outermost ends */
 int imdb_maintain(imdb_db *db, imdb_err *e)
 {
+#ifdef IMDB_STORE_CHECKS
+    if (db->ro_stmt) { /* N2a slice 3a: the policies run between statements: a read-only statement's flag never outlives it */
+        fprintf(stderr, "imagedb: a read-only statement's backstop still set at the policies\n");
+        abort();
+    }
+#endif
     imdb_op_enter(db);
     bool was = db->maintaining; /* N1b: its commits are not a statement's (db->stmt_seq) */
     db->maintaining = true;
@@ -6118,6 +6130,12 @@ void imdb_reset_state(imdb_db *db)
 int imdb_close(imdb_db *db)
 {
     if (!db) return IMDB_OK;
+#ifdef IMDB_STORE_CHECKS
+    if (db->ro_stmt) { /* N2a slice 3a: no statement runs at the close */
+        fprintf(stderr, "imagedb: a read-only statement's backstop still set at the close\n");
+        abort();
+    }
+#endif
     if (db->failed) imdb_event_failed(db, db->warning); /* P1 M2: a failure no statement logged */
     imdb_event_begin(db, "close"); /* P1 M2 */
     imdb_event_int(db, "commit", (int64_t)db->seq);

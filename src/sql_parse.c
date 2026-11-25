@@ -2114,11 +2114,51 @@ static int isolation(parser *p, sql_stmt *st)
         if (expect_kw(p, "read")) return p->e->code;
         st->iso = SQL_ISO_SNAPSHOT; /* as in PostgreSQL: snapshot isolation */
     } else if (kw(p, "read")) {
-        if (!kw(p, "committed") && !kw(p, "uncommitted")) return fail_at(p, "COMMITTED or UNCOMMITTED");
+        if (kw(p, "uncommitted")) st->iso_unc = true; /* slice 3a: its name kept (SHOW), READ COMMITTED's behaviour */
+        else if (!kw(p, "committed")) return fail_at(p, "COMMITTED or UNCOMMITTED");
         st->iso = SQL_ISO_READ_COMMITTED; /* uncommitted data is never visible */
     } else {
         return fail_at(p, "SNAPSHOT, REPEATABLE READ, READ COMMITTED, READ UNCOMMITTED or SERIALIZABLE");
     }
+    return IMDB_OK;
+}
+
+/* N2a slice 3a: a transaction's modes, PostgreSQL's (BEGIN, START TRANSACTION, SET TRANSACTION, SET SESSION
+ * CHARACTERISTICS AS TRANSACTION): ISOLATION LEVEL x, READ ONLY, READ WRITE, [NOT] DEFERRABLE, commas between optional;
+ * each at most once, never contradicted (PostgreSQL takes the last: a difference by name); need: at least one. DEFERRABLE
+ * is refused at its run where it would bind (SERIALIZABLE READ ONLY: imagedb has no wait for a safe snapshot) */
+static int txn_modes(parser *p, sql_stmt *st, bool need)
+{
+    int n = 0;
+    bool iso = false, ro = false, def = false;
+    for (;;) {
+        bool comma = n && tok(p, TK_COMMA); /* a mode must follow it */
+        if (tok_is_kw(p, p->i, "isolation")) {
+            if (iso) return imdb_fail(p->e, IMDB_ERR_SYNTAX, "a transaction's isolation level named twice");
+            if (isolation(p, st)) return p->e->code;
+            iso = true;
+        } else if (tok_is_kw(p, p->i, "read") && (tok_is_kw(p, p->i + 1, "only") || tok_is_kw(p, p->i + 1, "write"))) {
+            if (ro) return imdb_fail(p->e, IMDB_ERR_SYNTAX, "a transaction's access mode (READ ONLY, READ WRITE) named twice");
+            p->i++;
+            st->txro = kw(p, "only") ? 1 : (kw(p, "write"), 2);
+            ro = true;
+        } else if (tok_is_kw(p, p->i, "not") && tok_is_kw(p, p->i + 1, "deferrable")) {
+            if (def) return imdb_fail(p->e, IMDB_ERR_SYNTAX, "a transaction's DEFERRABLE named twice");
+            p->i += 2;
+            def = true;
+            st->txdef = 2;
+        } else if (tok_is_kw(p, p->i, "deferrable")) { /* refused at its run where it binds: SERIALIZABLE READ ONLY */
+            if (def) return imdb_fail(p->e, IMDB_ERR_SYNTAX, "a transaction's DEFERRABLE named twice");
+            p->i++;
+            def = true;
+            st->txdef = 1;
+        } else {
+            if (comma) return fail_at(p, "ISOLATION LEVEL, READ ONLY, READ WRITE or [NOT] DEFERRABLE after ,");
+            break;
+        }
+        n++;
+    }
+    if (need && !n) return fail_at(p, "ISOLATION LEVEL, READ ONLY, READ WRITE or [NOT] DEFERRABLE");
     return IMDB_OK;
 }
 
@@ -2996,7 +3036,12 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
     else if (kw(&p, "begin")) {
         st->kind = ST_BEGIN;
         if (!kw(&p, "transaction")) kw(&p, "work");
-        if (tok_is_kw(&p, p.i, "isolation")) rc = isolation(&p, st);
+        rc = txn_modes(&p, st, false); /* slice 3a: ISOLATION LEVEL, READ ONLY, READ WRITE, NOT DEFERRABLE */
+    } else if (tok_is_kw(&p, p.i, "start") && tok_is_kw(&p, p.i + 1, "transaction")) { /* slice 3a: PostgreSQL's, its own tag */
+        p.i += 2;
+        st->kind = ST_BEGIN;
+        st->start_txn = true;
+        rc = txn_modes(&p, st, false);
     } else if (kw(&p, "commit")) {
         st->kind = ST_COMMIT;
         if (!kw(&p, "transaction")) kw(&p, "work");
@@ -3060,6 +3105,11 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
         else if (kw(&p, "memory")) st->kind = ST_SHOW_MEMORY;
         else if (kw(&p, "stats")) st->kind = ST_SHOW_STATS;
         else if (kw(&p, "transactions")) st->kind = ST_SHOW_TRANSACTIONS;
+        else if (tok_is_kw(&p, p.i, "transaction") && tok_is_kw(&p, p.i + 1, "isolation") && tok_is_kw(&p, p.i + 2, "level")) {
+            p.i += 3; /* slice 3a: PostgreSQL's, SHOW transaction_isolation */
+            st->kind = ST_SHOW_VAR;
+            memcpy(st->set_name, "transaction_isolation", sizeof "transaction_isolation");
+        }
         else if (kw(&p, "erasure")) { /* AT n: through commit n (the default: the current commit) */
             st->kind = ST_SHOW_ERASURE;
             if (kw(&p, "at") && !(rc = uint_lit(&p, &st->n)) && st->n == 0) rc = fail_at(&p, "a commit number from 1");
@@ -3097,14 +3147,21 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
                     }
                 }
             }
+        } else if (p.t[p.i].kind == TK_IDENT) { /* slice 3a: SHOW name, PostgreSQL's (a name imagedb does not have: 42704 at its run) */
+            st->kind = ST_SHOW_VAR;
+            rc = ident(&p, st->set_name);
         } else {
-            rc = fail_at(&p, "TABLES, VIEWS, DIGEST, HISTORY, LOG, LAKE, IDENTITY or REPLICAS after SHOW");
+            rc = fail_at(&p, "TABLES, VIEWS, DIGEST, HISTORY, LOG, LAKE, IDENTITY, REPLICAS or a setting's name after SHOW");
         }
     } else if (kw(&p, "set")) {
         st->kind = ST_SET;
-        if (kw(&p, "transaction")) {
+        if (tok_is_kw(&p, p.i, "session") && tok_is_kw(&p, p.i + 1, "characteristics")) { /* slice 3a: the session's defaults */
+            p.i += 2;
+            st->kind = ST_SET_SESSCHAR;
+            if (!(rc = expect_kw(&p, "as")) && !(rc = expect_kw(&p, "transaction"))) rc = txn_modes(&p, st, true);
+        } else if (kw(&p, "transaction")) {
             st->kind = ST_SET_TXN;
-            rc = isolation(&p, st);
+            rc = txn_modes(&p, st, true); /* slice 3a: READ ONLY and READ WRITE too */
         } else if (tok_is_kw(&p, p.i, "time") && tok_is_kw(&p, p.i + 1, "zone")) { /* P2: SET TIME ZONE x */
             p.i += 2;
             memcpy(st->set_name, "timezone", 9);
@@ -3115,7 +3172,8 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
             else {
                 const sql_tok *v = &p.t[p.i];
                 /* E3: default_transaction_isolation's value as PostgreSQL writes it, quoted (two words: 'read committed') */
-                bool quoted = v->kind == TK_STR && !strcmp(st->set_name, "default_transaction_isolation");
+                bool quoted = v->kind == TK_STR && (!strcmp(st->set_name, "default_transaction_isolation") ||
+                                                    !strcmp(st->set_name, "default_transaction_read_only")); /* slice 3a */
                 if (((v->kind == TK_IDENT || v->kind == TK_INT) || quoted) && v->len <= IMDB_MAX_IDENT) {
                     for (uint32_t k = 0; k < v->len; k++) {
                         char c = s[v->off + k];

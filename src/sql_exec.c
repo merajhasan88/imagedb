@@ -386,6 +386,10 @@ static int seq_named(xctx *x, const uint8_t *s, uint32_t len, imdb_sequence **ou
     return IMDB_OK;
 }
 
+/* N2a slice 3a: the access mode this session's statement runs under: its block's, or an autocommit statement's the
+ * session's default (default_transaction_read_only) */
+static bool ro_now(const imdb_session *ss) { return ss->txn.open ? ss->txn.ro : ss->default_ro; }
+
 static int xenv_seqfn(void *ctx, uint8_t fn, const imdb_xval *a, uint8_t nargs, imdb_xval *out, imdb_err *e)
 {
     xctx *x = ctx;
@@ -410,6 +414,9 @@ static int xenv_seqfn(void *ctx, uint8_t fn, const imdb_xval *a, uint8_t nargs, 
             }
         return imdb_fail(e, IMDB_ERR_STATE, "currval of sequence %s: no nextval of it in this session yet", s->d.name);
     }
+    if (ro_now(x->ss)) /* N2a slice 3a: after the sequence's name (PostgreSQL's order: 42P01, then 25006) */
+        return imdb_fail(e, IMDB_ERR_READ_ONLY, "cannot execute %s() in a read-only transaction",
+                         fn == FN_NEXTVAL ? "nextval" : "setval");
     if (fn == FN_NEXTVAL) {
         int64_t v;
         if (x_nextval(x, s, &v, e)) return e->code;
@@ -6096,6 +6103,10 @@ static const imdb_role *gate_role(const imdb_session *ss)
  * through read_table again: the invoker's rights (PostgreSQL 15's security_invoker; §8e names the deviation) */
 static int gate_read(xctx *x, const sql_stmt *st, uint8_t okind, uint32_t oid, const char *name, imdb_err *e)
 {
+    /* N2a slice 3a: FOR UPDATE in a read-only transaction, after the name (PostgreSQL's order: 42P01, 25006, 42501); a
+     * bind-only pass and a describe run nothing (PostgreSQL's Parse and Describe take it, its Execute refuses) */
+    if (st->for_update && st->kind != ST_EXPLAIN && okind == IMDB_OBJ_TABLE && ro_now(x->ss) && !x->probe && !x->dpar)
+        return imdb_fail(e, IMDB_ERR_READ_ONLY, "cannot execute SELECT FOR UPDATE in a read-only transaction");
     const imdb_role *r = gate_role(x->ss);
     if (!r) return IMDB_OK;
     uint32_t need = IMDB_PRIV_SELECT | (st->for_update && okind == IMDB_OBJ_TABLE ? IMDB_PRIV_UPDATE : 0);
@@ -6110,6 +6121,12 @@ static int gate_read(xctx *x, const sql_stmt *st, uint8_t okind, uint32_t oid, c
  * count). A name no table holds passes: the statement's own refusal follows (no table, or a view's) */
 static int gate_write(xctx *x, const sql_stmt *st, imdb_err *e)
 {
+    /* N2a slice 3a: a row write in a read-only transaction, whoever runs it, once a table holds the name (PostgreSQL's
+     * order: 42P01, 25006, 42501): every row of it refused, none written or not (a zero-row UPDATE too); EXPLAIN and a
+     * describe write nothing (PostgreSQL's EXPLAIN INSERT runs) */
+    if (st->kind != ST_EXPLAIN && !x->dpar && !x->probe && ro_now(x->ss) && imdb_table_by_name(x->db, st->table))
+        return imdb_fail(e, IMDB_ERR_READ_ONLY, "cannot execute %s in a read-only transaction",
+                         st->kind == ST_COPY_FROM ? "COPY FROM" : imdb_stmt_verb(st->kind));
     const imdb_role *r = gate_role(x->ss);
     if (!r) return IMDB_OK;
     /* 2b-3: the disk headroom, before the privileges (a role's every row write is refused alike, whatever it holds: the
@@ -6155,6 +6172,7 @@ int imdb_priv_kind_need(int kind)
     case ST_SHOW_PREPARED: case ST_SHOW_TIMEZONE: case ST_SHOW_TABLES: case ST_SHOW_VIEWS: case ST_SHOW_INDEXES:
     case ST_SHOW_RETENTION: case ST_SHOW_IDENTITY: /* (a read point: every DONE carries the same) */
     case ST_SHOW_REPLICATION: /* (this session's last commit's replication: ss->last_repl) */
+    case ST_SHOW_VAR: case ST_SET_SESSCHAR: /* N2a slice 3a: the session's own (SHOW is_superuser its role's) */
         return NEED_ANY;
     case ST_SELECT: case ST_INSERT: case ST_UPDATE: case ST_DELETE: case ST_COPY_FROM: case ST_COPY_TO:
     case ST_SHOW_HISTORY: case ST_SHOW_GRANTS: case ST_EXPLAIN: /* (EXPLAIN: Gate A asks for the explained kind) */
@@ -6171,6 +6189,35 @@ int imdb_priv_kind_need(int kind)
     return -1;
 }
 
+/* N2a slice 3a: a statement kind in a read-only transaction (PostgreSQL 14's answers, .work/scratch/fe/pgro): taken
+ * (transaction control, SET, PREPARE, DEALLOCATE, EXECUTE (its prepared statement classified at its run), CHECKPOINT and
+ * COMPACT (no answer changes), VERIFY); run with its writes refused where they are decided (IMDB_RO_GATED: a row
+ * write at gate_write once a table holds the name, FOR UPDATE at gate_read, nextval and setval at their call; db->ro_stmt
+ * the backstop); refused at its start, whatever it would touch (DDL, roles and grants, ERASE, COMPACT ... PURGE BEFORE:
+ * each changes what a read or AS OF answers). An allow-list: -1 for a kind it does not name, refused, so a kind added
+ * later is refused until classified here (t_ro walks every kind) */
+int imdb_ro_kind_need(int kind)
+{
+    switch (kind) {
+    case ST_EMPTY: case ST_BEGIN: case ST_COMMIT: case ST_ROLLBACK: case ST_SAVEPOINT: case ST_ROLLBACK_TO:
+    case ST_RELEASE: case ST_SET_TXN: case ST_SET_SESSCHAR: case ST_SET: case ST_PREPARE: case ST_DEALLOCATE:
+    case ST_EXECUTE: case ST_CHECKPOINT: case ST_COMPACT:
+        return IMDB_RO_TAKEN;
+    case ST_SELECT: case ST_INSERT: case ST_UPDATE: case ST_DELETE: case ST_COPY_FROM: case ST_COPY_TO: case ST_EXPLAIN:
+    case ST_VERIFY: case ST_SHOW_TABLES: case ST_SHOW_DIGEST: case ST_SHOW_HISTORY: case ST_SHOW_LOG: case ST_SHOW_LAKE:
+    case ST_SHOW_IDENTITY: case ST_SHOW_REPLICAS: case ST_SHOW_REPLICATION: case ST_SHOW_ERASURE: case ST_SHOW_MEMORY:
+    case ST_SHOW_INDEXES: case ST_SHOW_RETENTION: case ST_SHOW_STATS: case ST_SHOW_TRANSACTIONS: case ST_SHOW_PREPARED:
+    case ST_SHOW_TIMEZONE: case ST_SHOW_VIEWS: case ST_SHOW_ROLES: case ST_SHOW_GRANTS: case ST_SHOW_VAR:
+        return IMDB_RO_GATED;
+    case ST_CREATE: case ST_CREATE_INDEX: case ST_DROP_INDEX: case ST_DROP_TABLE: case ST_ALTER_RETENTION:
+    case ST_ALTER_TABLE: case ST_CREATE_VIEW: case ST_DROP_VIEW: case ST_CREATE_SEQUENCE: case ST_DROP_SEQUENCE:
+    case ST_CREATE_TYPE: case ST_ALTER_TYPE: case ST_DROP_TYPE: case ST_CREATE_ROLE: case ST_ALTER_ROLE:
+    case ST_DROP_ROLE: case ST_GRANT: case ST_REVOKE: case ST_ERASE_SUBJECT: case ST_ERASE_WHERE: case ST_ERASE_ROLE:
+        return IMDB_RO_REFUSED;
+    }
+    return -1;
+}
+
 /* SET's names open to every role: each changes this session alone (statement_memory only up to the default: its
  * handler). A superuser's: slow_statement_ms (it writes the event log every session shares; PostgreSQL's
  * log_min_duration_statement is a superuser's too), cross_check (every statement run twice), sync_replicas and
@@ -6181,7 +6228,7 @@ static bool set_open(const char *name)
     static const char *const open[] = {"timezone", "access_path", "join_plan", "identity",
                                        "statement_memory", "statement_row_limit", "transaction_timeout",
                                        "idle_in_transaction_timeout", "statement_timeout", "default_transaction_isolation",
-                                       "min_commit"};
+                                       "min_commit", "default_transaction_read_only"}; /* slice 3a: the last */
     for (size_t i = 0; i < sizeof open / sizeof open[0]; i++)
         if (!strcmp(name, open[i])) return true;
     return false;
@@ -11047,6 +11094,7 @@ bool imdb_copy_in_open(imdb_session *ss, const char *sql, size_t len)
     memset(st, 0, sizeof *st);
     bool in = !imdb_sql_parse(sql, len, st, &e) && st->kind == ST_COPY_FROM;
     if (in && !imdb_table_by_name(ss->db, st->table)) in = false; /* no table (or a view): refused unrun, no data asked */
+    if (in && ro_now(ss)) in = false; /* N2a slice 3a: a read-only transaction's (its run refuses it, 25006): no data asked */
     if (in && ss->enforce) {
         xctx x = {.ss = ss, .db = ss->db, .sql = sql, .st = st};
         in = !gate_kind(ss, st, &e) && !gate_write(&x, st, &e);
@@ -12106,6 +12154,7 @@ static int stmt_class(int kind)
     case ST_SHOW_INDEXES: case ST_SHOW_RETENTION: case ST_SHOW_STATS: case ST_SHOW_TRANSACTIONS: case ST_EXPLAIN:
     case ST_SHOW_PREPARED: /* P2 S9 */
     case ST_SHOW_TIMEZONE: /* P2 */
+    case ST_SHOW_VAR: /* N2a slice 3a */
     case ST_SHOW_VIEWS: /* P2 S7 */
     case ST_SHOW_ROLES: case ST_SHOW_GRANTS: /* L */
         return IMDB_SC_SHOW;
@@ -12274,6 +12323,102 @@ static int exec_show_timezone(const imdb_session *ss, imdb_result *r, imdb_err *
     return res_finish(r, e);
 }
 
+/* N2a slice 3a: a time setting in PostgreSQL's text, the largest unit holding it whole (SHOW statement_timeout: 0, 1500ms,
+ * 30s, 90s, 1min; PostgreSQL 14's answers, pgro-pg.out) */
+static void ms_text(char *o, size_t n, uint64_t ms)
+{
+    static const struct { uint64_t u; const char *s; } un[] = {{86400000u, "d"}, {3600000u, "h"}, {60000u, "min"},
+                                                               {1000u, "s"}, {1u, "ms"}};
+    if (!ms) {
+        snprintf(o, n, "0");
+        return;
+    }
+    for (size_t i = 0; i < sizeof un / sizeof un[0]; i++)
+        if (ms % un[i].u == 0) {
+            snprintf(o, n, "%llu%s", (unsigned long long)(ms / un[i].u), un[i].s);
+            return;
+        }
+}
+
+/* slice 3a: a level by PostgreSQL's four names, each true of imagedb's behaviour (SNAPSHOT is PostgreSQL's REPEATABLE READ:
+ * snapshot isolation; READ UNCOMMITTED as PostgreSQL's, READ COMMITTED's behaviour under its own name) */
+static const char *iso_name(uint8_t iso, bool unc)
+{
+    return iso == IMDB_ISO_SERIALIZABLE ? "serializable"
+           : iso == IMDB_ISO_SNAPSHOT   ? "repeatable read"
+           : unc                        ? "read uncommitted"
+                                        : "read committed";
+}
+
+/* N2a slice 3a: SHOW name, PostgreSQL's (one row, one TEXT column named by the setting's own spelling): the names SET takes
+ * (the session's values; a time in PostgreSQL's units), the block's modes, and the fixed ones a PostgreSQL client reads,
+ * as the front end's ParameterStatus states them (t_server ties the two); a name imagedb has not: 42704 */
+static const char *show_var(const imdb_session *ss, const char *n, const char **colp, char *buf, size_t bufn)
+{
+    const char *col = NULL, *v = NULL;
+    bool ro = ro_now(ss);
+    uint8_t iso = ss->txn.open ? ss->txn.iso : ss->default_iso;
+    bool unc = ss->txn.open ? ss->txn.iso_unc : ss->default_iso_unc;
+    /* a role's statement runs held to the server's caps (imdb_cap_eff, read at each statement): SHOW says what it runs
+     * under, never a session's 0 its cap replaces (the advisor's 19:4x) */
+    const imdb_caps *cp = ss->enforce ? &ss->caps : NULL;
+#define SV(name, val) else if (!strcasecmp(n, name)) col = name, v = (val)
+#define SN(name, fmt, x) else if (!strcasecmp(n, name)) col = name, snprintf(buf, bufn, fmt, x), v = buf
+#define ST(name, ms) else if (!strcasecmp(n, name)) col = name, ms_text(buf, bufn, ms), v = buf
+    if (0) {}
+    SV("transaction_isolation", iso_name(iso, unc));
+    SV("transaction_read_only", ro || ss->db->replica || ss->db->read_only ? "on" : "off"); /* a copy that cannot write too */
+    SV("default_transaction_isolation", iso_name(ss->default_iso, ss->default_iso_unc));
+    SV("default_transaction_read_only", ss->default_ro ? "on" : "off");
+    ST("statement_timeout", imdb_cap_eff(ss->db, cp, ss->role, ss->stmt_timeout_ms, ss->caps.stmt_ms));
+    ST("transaction_timeout", ss->txn_timeout_ms);
+    ST("idle_in_transaction_timeout", ss->idle_timeout_ms);
+    SN("statement_memory", "%llu", (unsigned long long)ss->stmt_memory);
+    SN("statement_row_limit", "%llu", (unsigned long long)imdb_cap_eff(ss->db, cp, ss->role, ss->row_limit, ss->caps.row_limit));
+    SN("slow_statement_ms", "%u", ss->slow_ms);
+    SN("sync_replicas", "%u", ss->sync_replicas);
+    SN("sync_timeout_ms", "%u", ss->sync_wait_ms);
+    SN("min_commit", "%llu", (unsigned long long)ss->min_commit);
+    SV("cross_check", ss->cross_check ? "on" : "off");
+    SV("identity", ss->show_identity ? "on" : "off");
+    SV("access_path", ss->access_path == IMDB_PATH_INDEX     ? "index"
+                      : ss->access_path == IMDB_PATH_SCAN    ? "scan"
+                      : ss->access_path == IMDB_PATH_STORE   ? "store"
+                      : ss->access_path == IMDB_PATH_ORDERED ? "ordered"
+                                                             : "auto");
+    SV("join_plan", ss->join_plan == IMDB_JOIN_HASH ? "hash" : ss->join_plan == IMDB_JOIN_INDEX ? "index" : "auto");
+    SV("server_version", "14.0 (imagedb)");
+    SV("server_version_num", "140000");
+    SV("server_encoding", "UTF8");
+    SV("client_encoding", "UTF8");
+    SV("DateStyle", "ISO, MDY");
+    SV("IntervalStyle", "postgres");
+    SV("integer_datetimes", "on");
+    SV("standard_conforming_strings", "on");
+    SN("max_identifier_length", "%u", (unsigned)IMDB_MAX_IDENT);
+    SV("is_superuser", !ss->enforce || imdb_role_superuser(&ss->db->rc, ss->role) ? "on" : "off");
+    SV("in_hot_standby", ss->db->replica ? "on" : "off"); /* a replica's handle (the server refuses one: its startup's off) */
+#undef SV
+#undef SN
+#undef ST
+    *colp = col;
+    return v;
+}
+
+static int exec_show_var(const imdb_session *ss, const sql_stmt *st, imdb_result *r, imdb_err *e)
+{
+    const char *col = NULL;
+    char buf[64];
+    const char *v = show_var(ss, st->set_name, &col, buf, sizeof buf);
+    if (!v) return imdb_fail(e, IMDB_ERR_NOTFOUND, "unrecognized configuration parameter \"%s\"", st->set_name);
+    res_cols(r, 1);
+    res_name(r, 0, col);
+    imdb_cell *row = res_row(r, e);
+    if (!row) return e->code;
+    res_put_str(r, &row[0], v);
+    return res_finish(r, e);
+}
+
 static int exec_show_prepared(const imdb_session *ss, imdb_result *r, imdb_err *e)
 {
     res_cols(r, 4);
@@ -12332,7 +12477,8 @@ static bool group_neutral(int kind)
     case ST_INSERT: case ST_UPDATE: case ST_DELETE: case ST_SELECT: case ST_COPY_FROM: case ST_COPY_TO:
     case ST_BEGIN: case ST_COMMIT: case ST_ROLLBACK: case ST_SAVEPOINT: case ST_ROLLBACK_TO: case ST_RELEASE:
     case ST_SET: case ST_SET_TXN: case ST_EMPTY: case ST_PREPARE: case ST_EXECUTE: case ST_DEALLOCATE: case ST_EXPLAIN:
-    case ST_SHOW_STATS: case ST_SHOW_TRANSACTIONS: case ST_SHOW_PREPARED: case ST_SHOW_TIMEZONE:
+    case ST_SHOW_STATS: case ST_SHOW_TRANSACTIONS: case ST_SHOW_PREPARED: case ST_SHOW_TIMEZONE: case ST_SHOW_VAR:
+    case ST_SET_SESSCHAR: /* N2a slice 3a */
         return true;
     default:
         return false;
@@ -12359,8 +12505,8 @@ const char *imdb_stmt_verb(int kind)
     case ST_SHOW_TABLES: case ST_SHOW_DIGEST: case ST_SHOW_HISTORY: case ST_SHOW_LOG: case ST_SHOW_LAKE: case ST_SHOW_IDENTITY:
     case ST_SHOW_REPLICAS: case ST_SHOW_REPLICATION: case ST_SHOW_ERASURE: case ST_SHOW_MEMORY: case ST_SHOW_INDEXES:
     case ST_SHOW_RETENTION: case ST_SHOW_STATS: case ST_SHOW_TRANSACTIONS: case ST_SHOW_PREPARED: case ST_SHOW_VIEWS:
-    case ST_SHOW_TIMEZONE: case ST_SHOW_ROLES: case ST_SHOW_GRANTS: return "SHOW";
-    case ST_SET: case ST_SET_TXN: return "SET";
+    case ST_SHOW_TIMEZONE: case ST_SHOW_ROLES: case ST_SHOW_GRANTS: case ST_SHOW_VAR: return "SHOW";
+    case ST_SET: case ST_SET_TXN: case ST_SET_SESSCHAR: return "SET";
     case ST_EMPTY: return "";
     case ST_SAVEPOINT: return "SAVEPOINT";
     case ST_RELEASE: return "RELEASE";
@@ -12425,6 +12571,7 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
     x.env.edb = ss->db; /* F3g */
     imdb_db *db = ss->db;
     uint64_t seq_before = db->seq;
+    bool ro_prev = db->ro_stmt; /* N2a slice 3a: the backstop's, put back at the switch's end and at done */
     if (db->failed) {
         /* in-memory state may be half-installed: no answers until reopen + replay */
         stmt_drop(st, owned);
@@ -12436,6 +12583,18 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
         stmt_drop(st, owned);
         return imdb_fail(e, IMDB_ERR_STATE,
                          "replica has unauthorised redactions or an unverified lake; resume apply before querying");
+    }
+    /* N2a slice 3a: a kind a read-only transaction refuses (imdb_ro_kind_need), before Gate A (PostgreSQL's order: 25006,
+     * then 42501) and before a DDL's "commits on its own"; an aborted block's own refusal (25P02) first */
+    if (ro_now(ss) && !(ss->txn.open && ss->txn.err_abort)) {
+        int k = imdb_ro_kind_need(st->kind);
+        if (k == IMDB_RO_TAKEN && st->kind == ST_COMPACT && st->has_purge) k = IMDB_RO_REFUSED; /* AS OF's answers change */
+        if (k < 0 || k == IMDB_RO_REFUSED) {
+            const char *v = st->kind == ST_COMPACT ? "COMPACT ... PURGE BEFORE" : imdb_stmt_verb(st->kind);
+            rc = imdb_fail(e, IMDB_ERR_READ_ONLY, "cannot execute %s in a read-only transaction", v && *v ? v : "it");
+            stmt_drop(st, owned);
+            return rc;
+        }
     }
     ss->priv_gate = 0, ss->priv_rel = 0; /* N1e stage two: a refusal's gate and relation (priv_note) */
     if (ss->enforce && (rc = gate_kind(ss, st, e))) { /* N1e: Gate A, before anything of the statement runs */
@@ -12486,7 +12645,8 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
     bool control = st->kind == ST_BEGIN || st->kind == ST_COMMIT || st->kind == ST_ROLLBACK || st->kind == ST_SET ||
                    st->kind == ST_EMPTY || st->kind == ST_SAVEPOINT || st->kind == ST_ROLLBACK_TO ||
                    st->kind == ST_RELEASE || st->kind == ST_SET_TXN || st->kind == ST_PREPARE || st->kind == ST_DEALLOCATE ||
-                   st->kind == ST_SHOW_PREPARED || st->kind == ST_SHOW_TIMEZONE; /* P2 S9, P2: the session's, no transaction's */
+                   st->kind == ST_SHOW_PREPARED || st->kind == ST_SHOW_TIMEZONE || /* P2 S9, P2: the session's, no transaction's */
+                   st->kind == ST_SHOW_VAR || st->kind == ST_SET_SESSCHAR; /* N2a slice 3a: the session's and its block's modes alone */
     /* R1: a cancel asked for before this statement is dropped; what runs to its end (COMMIT, the statements that commit
      * on their own, the physical ones) is never checked, so neither a cancel nor the deadline cuts a logged op part
      * way */
@@ -12564,6 +12724,9 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
                                            st->kind == ST_SHOW_VIEWS || /* P2 S7 */
                                            st->kind == ST_SHOW_ROLES || st->kind == ST_SHOW_GRANTS); /* L */
     if (ceiling) imdb_heap_ceiling_set(imdb_heap_bytes() + workspace_of(ss), workspace_of(ss));
+    /* N2a slice 3a: the backstop behind the gates, set after the swap-in (a parked transaction's writes replayed are
+     * the store's) as the ceiling is, put back before the policies between transactions (expiry's commit) */
+    if (ro_now(ss) && imdb_ro_kind_need(st->kind) == IMDB_RO_GATED) db->ro_stmt = true;
     switch (st->kind) {
     case ST_EMPTY: break;
     case ST_CREATE: { /* F2a: its columns' DEFAULTs (op 23): each a value of its column, or a clock its type suits */
@@ -12859,6 +13022,11 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
             rc = imdb_fail(e, IMDB_ERR_STATE, "transaction already open");
             break;
         }
+        if (st->txdef == 1 && iso_of(ss, st->iso) == IMDB_ISO_SERIALIZABLE && (st->txro ? st->txro == 1 : ss->default_ro)) {
+            rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "DEFERRABLE in a SERIALIZABLE READ ONLY transaction (a wait for a safe "
+                                                    "snapshot): not in imagedb"); /* slice 3a: the one place it binds */
+            break;
+        }
         imdb_txn_begin(db, &ss->txn, iso_of(ss, st->iso));
         ss->txn.begin_ns = ss->txn.last_ns = now_ns; /* R4 */
         ss->txn.begin_us = imdb_now_us(); /* F2a: the transaction's now() */
@@ -12866,16 +13034,50 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
         ss->txn.idle_ms = ss->idle_timeout_ms;
         ss->txn.caps = ss->enforce ? &ss->caps : NULL; /* N1e stage two: held to them at each check, by the role then */
         ss->txn.role = ss->role;
-        snprintf(r->status, sizeof r->status, "BEGIN");
+        ss->txn.ro = st->txro ? st->txro == 1 : ss->default_ro; /* N2a slice 3a: its modes, else the session's defaults */
+        ss->txn.iso_unc = st->iso ? st->iso_unc : ss->default_iso_unc;
+        ss->txn.deferrable = st->txdef == 1;
+        snprintf(r->status, sizeof r->status, "%s", st->start_txn ? "START TRANSACTION" : "BEGIN");
+        if (st->start_txn) snprintf(r->verb, sizeof r->verb, "START TRANSACTION"); /* PostgreSQL's tag */
         break;
-    case ST_SET_TXN:
-        if (!txn || ss->txn.started) {
-            rc = imdb_fail(e, IMDB_ERR_STATE, "SET TRANSACTION goes right after BEGIN, before the first statement");
+    case ST_SET_TXN: { /* N2a slice 3a: PostgreSQL 14's rules (pgro2-pg.out): READ ONLY at any point of the block; READ WRITE
+                        * once it has run a statement only if it is READ WRITE already; a level once it has run one only if it
+                        * is that level; what it does not name kept */
+        if (!txn) {
+            rc = imdb_fail(e, IMDB_ERR_STATE, "SET TRANSACTION goes inside a transaction (BEGIN)");
             break;
         }
-        ss->txn.iso = iso_of(ss, st->iso);
+        uint8_t iso = st->iso ? iso_of(ss, st->iso) : ss->txn.iso;
+        bool unc = st->iso ? st->iso_unc : ss->txn.iso_unc;
+        if (ss->txn.started && st->iso && (iso != ss->txn.iso || unc != ss->txn.iso_unc)) {
+            rc = imdb_fail(e, IMDB_ERR_STATE, "SET TRANSACTION ISOLATION LEVEL must be called before any query");
+            break;
+        }
+        if (ss->txn.started && st->txro == 2 && ss->txn.ro) {
+            rc = imdb_fail(e, IMDB_ERR_STATE, "transaction read-write mode must be set before any query");
+            break;
+        }
+        bool ro = st->txro ? st->txro == 1 : ss->txn.ro, dfr = st->txdef ? st->txdef == 1 : ss->txn.deferrable;
+        if (dfr && iso == IMDB_ISO_SERIALIZABLE && ro) {
+            rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "DEFERRABLE in a SERIALIZABLE READ ONLY transaction (a wait for a safe "
+                                                    "snapshot): not in imagedb");
+            break;
+        }
+        ss->txn.iso = iso, ss->txn.iso_unc = unc, ss->txn.ro = ro, ss->txn.deferrable = dfr;
         snprintf(r->status, sizeof r->status, "SET TRANSACTION");
         break;
+    }
+    case ST_SET_SESSCHAR: /* N2a slice 3a: the session's defaults, a later block's and every autocommit statement's */
+        if (st->txdef == 1) { /* default_transaction_deferrable: a default that would bind a later block (not kept) */
+            rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "DEFERRABLE as a session's default: not in imagedb (NOT DEFERRABLE is "
+                                                    "taken)");
+            break;
+        }
+        if (st->iso) ss->default_iso = iso_of(ss, st->iso), ss->default_iso_unc = st->iso_unc;
+        if (st->txro) ss->default_ro = st->txro == 1;
+        snprintf(r->status, sizeof r->status, "SET");
+        break;
+    case ST_SHOW_VAR: rc = exec_show_var(ss, st, r, e); break; /* N2a slice 3a */
     case ST_SAVEPOINT:
     case ST_ROLLBACK_TO:
     case ST_RELEASE:
@@ -13107,13 +13309,19 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
             else if (!strcmp(v, "read committed") || !strcmp(v, "read uncommitted")) ss->default_iso = IMDB_ISO_READ_COMMITTED;
             else rc = imdb_fail(e, IMDB_ERR_INVALID, "default_transaction_isolation is serializable, snapshot (repeatable read) or "
                                 "read committed (read uncommitted)");
+            if (!rc) ss->default_iso_unc = !strcmp(v, "read uncommitted"); /* slice 3a: the name SHOW gives back */
+        } else if (strcmp(st->set_name, "default_transaction_read_only") == 0) { /* N2a slice 3a: PostgreSQL's boolean spellings */
+            const char *v = st->set_value;
+            if (!strcmp(v, "on") || !strcmp(v, "true") || !strcmp(v, "1") || !strcmp(v, "yes")) ss->default_ro = true;
+            else if (!strcmp(v, "off") || !strcmp(v, "false") || !strcmp(v, "0") || !strcmp(v, "no")) ss->default_ro = false;
+            else rc = imdb_fail(e, IMDB_ERR_INVALID, "default_transaction_read_only is on or off");
         } else if (strcmp(st->set_name, "min_commit") == 0) {
             int64_t v;
             if (imdb_parse_int64(st->set_value, strlen(st->set_value), &v, e) || v < 0)
                 rc = imdb_fail(e, IMDB_ERR_INVALID, "min_commit is a commit number (0: no requirement)");
             else ss->min_commit = (uint64_t)v;
         } else {
-            rc = imdb_fail(e, IMDB_ERR_NOTFOUND, "unknown setting %s (cross_check, access_path, join_plan, identity, min_commit, idle_in_transaction_timeout, statement_memory, statement_row_limit, statement_timeout, slow_statement_ms, sync_replicas, transaction_timeout, sync_timeout_ms, default_transaction_isolation)",
+            rc = imdb_fail(e, IMDB_ERR_NOTFOUND, "unknown setting %s (cross_check, access_path, join_plan, identity, min_commit, idle_in_transaction_timeout, statement_memory, statement_row_limit, statement_timeout, slow_statement_ms, sync_replicas, transaction_timeout, sync_timeout_ms, default_transaction_isolation, default_transaction_read_only)",
                            st->set_name);
         }
         if (!rc && ss->enforce) su_note(ss, st->set_name); /* N1e stage two: what demoted_reset may take back */
@@ -13121,6 +13329,7 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
         break;
     }
     if (ceiling) imdb_heap_ceiling_set(0, 0);
+    db->ro_stmt = ro_prev; /* N2a slice 3a: before the commit, the FOREIGN KEYs' check and the policies */
     wceil_lift(&x); /* P2 S8: a write that left before lifting its own (an error), before its savepoint is restored */
     if (!rc) rc = res_labels(r, db, e); /* F3g: its ENUM columns' labels, before any commit: a failure rolls a write back */
     if (wr) {
@@ -13182,6 +13391,7 @@ done:
     ss->rows_tested = x.tested; /* D8 #4: the first plan's count, for the caller and the tests */
     if (ss->txn.open) ss->txn.last_ns = mono_ns(); /* R4: idle from here */
     if (ceiling) imdb_heap_ceiling_set(0, 0);
+    db->ro_stmt = ro_prev; /* N2a slice 3a */
     wceil_lift(&x); /* P2 S8: a write that left before lifting its own */
     { /* P1 M2: a slow statement (its shape: no row value) and the handle's failure, once, in the event log */
         uint64_t us = (mono_ns() - now_ns) / 1000u;
@@ -13349,6 +13559,7 @@ int imdb_stmt_probe(const char *sql, size_t len, int *klass, uint16_t *nparam, b
         *nparam = st->nparam;
         *txexit = k == ST_COMMIT || k == ST_ROLLBACK || k == ST_ROLLBACK_TO;
         *klass = k == ST_SELECT || k == ST_INSERT || k == ST_UPDATE || k == ST_DELETE ? IMDB_STMT_PREPARABLE
+                 : k == ST_SHOW_VAR || k == ST_SHOW_TIMEZONE ? IMDB_STMT_SHOW /* N2a slice 3a: described unrun */
                  : k == ST_EXPLAIN || k == ST_VERIFY || k == ST_COPY_TO || k == ST_COPY_FROM || k == ST_EXECUTE ||
                          (imdb_stmt_verb(k) && !strcmp(imdb_stmt_verb(k), "SHOW"))
                      ? IMDB_STMT_ROWS
@@ -13360,6 +13571,31 @@ int imdb_stmt_probe(const char *sql, size_t len, int *klass, uint16_t *nparam, b
 }
 
 bool imdb_prepared_has(const imdb_session *s, const char *name) { return prep_find(s, name) != NULL; }
+
+/* N2a slice 3a: an IMDB_STMT_SHOW's columns as its run gives them, no row (the extended protocol's Describe): SHOW name's one
+ * TEXT column by the setting's spelling, SHOW TIME ZONE's; a name imagedb has not refused as its run refuses it (42704) */
+int imdb_show_describe(const imdb_session *ss, const char *sql, size_t len, imdb_result *r, imdb_err *e)
+{
+    sql_stmt *st = imdb_alloc(sizeof *st, e);
+    if (!st) return e->code;
+    int rc = imdb_sql_parse(sql, len, st, e);
+    if (!rc) {
+        const char *col = NULL;
+        char buf[64];
+        if (st->kind == ST_SHOW_TIMEZONE) col = "TimeZone";
+        else if (st->kind != ST_SHOW_VAR) rc = imdb_fail(e, IMDB_ERR_INVALID, "not a SHOW of a setting");
+        else if (!show_var(ss, st->set_name, &col, buf, sizeof buf))
+            rc = imdb_fail(e, IMDB_ERR_NOTFOUND, "unrecognized configuration parameter \"%s\"", st->set_name);
+        if (!rc) {
+            res_cols(r, 1);
+            res_name(r, 0, col);
+            rc = res_finish(r, e);
+        }
+        imdb_sql_stmt_free(st);
+    }
+    imdb_free(st);
+    return rc;
+}
 int imdb_prepare_ex(imdb_session *s, const char *name, const char *sql, size_t len, const imdb_param_desc *types,
                     uint16_t ntypes, imdb_err *e)
 {

@@ -134,6 +134,7 @@ const char *imdb_err_name(int code)
     case IMDB_ERR_CONFLICT: return "conflict";
     case IMDB_ERR_CANCELLED: return "cancelled";
     case IMDB_ERR_PRIVILEGE: return "privilege";
+    case IMDB_ERR_READ_ONLY: return "read-only";
     }
     return "unknown";
 }

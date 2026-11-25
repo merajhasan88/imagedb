@@ -23,7 +23,7 @@ from . import _wire as wire
 from ._dbapi import Connection, Cursor, Result, connect
 from ._errors import (AuthenticationError, DatabaseError, DataError, Error, InsufficientPrivilege, IntegrityError,
                       InterfaceError, InternalError, NotSupportedError, OperationalError, ProgrammingError,
-                      ProtocolError, QueryCanceledError, SerializationError, Warning)
+                      ProtocolError, QueryCanceledError, ReadOnlySqlTransaction, SerializationError, Warning)
 from ._native import Interval, Null
 from ._raw import RawConnection, connect_tcp, connect_unix
 from ._wire import Column, ReadPoint, Session, WriteCommit
@@ -86,7 +86,8 @@ __all__ = [
     "connect_unix", "connect_tcp", "Interval", "Null", "Column", "ReadPoint", "WriteCommit", "Session", "Warning",
     "Error", "InterfaceError", "DatabaseError", "DataError", "OperationalError", "IntegrityError", "InternalError",
     "ProgrammingError", "NotSupportedError", "ProtocolError", "AuthenticationError", "SerializationError",
-    "QueryCanceledError", "InsufficientPrivilege", "STRING", "BINARY", "NUMBER", "DATETIME", "ROWID", "Date", "Time",
+    "QueryCanceledError", "InsufficientPrivilege", "ReadOnlySqlTransaction", "STRING", "BINARY", "NUMBER", "DATETIME",
+    "ROWID", "Date", "Time",
     "Timestamp", "Binary", "DateFromTicks", "TimeFromTicks", "TimestampFromTicks", "IDLE", "IN_TRANSACTION", "DOOMED",
     "wire",
 ] + ["T_" + n for n in ("NONE", "INT64", "FLOAT64", "BOOL", "TEXT", "DECIMAL", "TIMESTAMP", "TIMESTAMPTZ", "DATE",

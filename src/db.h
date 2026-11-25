@@ -538,6 +538,9 @@ typedef struct imdb_db {
     uint64_t stmt_seq;
     uint8_t stmt_head[32];
     bool maintaining;
+    bool ro_stmt;             /* N2a slice 3a: a read-only statement runs (sql_exec.c sets it after its swap-in, clears it at its
+                               * switch's end, before the policies): tx_push, imdb_txn_lock_rows, imdb_seq_next and imdb_seq_set
+                               * refuse (IMDB_ERR_READ_ONLY), the backstop behind its kind's gate */
     uint64_t role_gen;        /* N1b: moves at every install and erasure of a role's entries, privileges or memberships:
                                * the server makes its logins again when it moves (a password, NOLOGIN, a rename, DROP, ERASE) */
     uint64_t last_time;
@@ -943,6 +946,10 @@ typedef struct imdb_txn {
                                 * rollback (its aborted transaction
                                 * block): ROLLBACK TO SAVEPOINT recovers it, as PostgreSQL's does */
     uint8_t iso;
+    bool ro;                   /* N2a slice 3a: READ ONLY (BEGIN, START TRANSACTION, SET TRANSACTION, the session's default): its
+                                * writes refused, 25006 (sql_exec.c: ro_kind_need, gate_write, gate_read, xenv_seqfn) */
+    bool iso_unc;              /* slice 3a: READ UNCOMMITTED named (READ COMMITTED's behaviour; SHOW names it, PostgreSQL's) */
+    bool deferrable;           /* slice 3a: DEFERRABLE named (no effect unless SERIALIZABLE READ ONLY, which imagedb refuses it in) */
     uint64_t snap;             /* the commit its first statement saw */
     uint64_t snap_us;          /* that commit's time: a table's expiry passes it once older than the retention */
     uint64_t stmt_snap;        /* the current statement's snapshot */
