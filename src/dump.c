@@ -11,6 +11,7 @@
 #include "db_internal.h"
 #include "log.h"
 #include "sql.h"
+#include "sql_internal.h"
 #include "util.h"
 
 typedef struct dumper {
@@ -60,34 +61,35 @@ static int retention_text(const imdb_table *t, char *out, size_t n, imdb_err *e)
 /* a value as a literal the column's type reads back: its text (COPY's), TEXT, TIMESTAMP and TIMESTAMPTZ (in UTC, +00:
  * never the session's zone) quoted with '' */
 /* F3g: bytes as a string literal, ' doubled */
-static void quoted(dumper *d, const char *p, size_t n)
+static void quoted(imdb_buf *b, const char *p, size_t n)
 {
-    imdb_buf_put_str(&d->b, "'");
-    for (size_t i = 0; i < n; i++) imdb_buf_put(&d->b, p[i] == '\'' ? "''" : &p[i], p[i] == '\'' ? 2 : 1);
-    imdb_buf_put_str(&d->b, "'");
+    imdb_buf_put_str(b, "'");
+    for (size_t i = 0; i < n; i++) imdb_buf_put(b, p[i] == '\'' ? "''" : &p[i], p[i] == '\'' ? 2 : 1);
+    imdb_buf_put_str(b, "'");
 }
 
-static int literal_text(dumper *d, const imdb_value *v, imdb_err *e)
+/* (E4: information_schema.columns' column_default writes it too: one spelling of a DEFAULT's literal) */
+int imdb_literal_text(const imdb_db *db, const imdb_value *v, imdb_buf *b, imdb_err *e)
 {
     if (v->type == IMDB_T_ENUM) { /* F3g: its label, quoted */
-        const imdb_enumdef *ed = imdb_enum_def(d->s.db, v->eid);
+        const imdb_enumdef *ed = imdb_enum_def(db, v->eid);
         if (!ed || v->i < 0 || v->i >= ed->n) return imdb_fail(e, IMDB_ERR_STATE, "dump: an ENUM value of no label");
-        quoted(d, ed->text + ed->off[v->i], ed->off[v->i + 1] - ed->off[v->i]);
+        quoted(b, ed->text + ed->off[v->i], ed->off[v->i + 1] - ed->off[v->i]);
         return IMDB_OK;
     }
     if (!imdb_type_bytes(v->type) && v->type != IMDB_T_TIMESTAMP && v->type != IMDB_T_TIMESTAMPTZ && v->type != IMDB_T_DATE &&
         v->type != IMDB_T_TIME && v->type != IMDB_T_INTERVAL) { /* F3b: a DATE and a TIME quoted, as their literals are
                                                                 * strings; F3d: a UUID and a BYTEA; F3f: an INTERVAL */
-        imdb_format_value(v, &d->b);
+        imdb_format_value(v, b);
         return IMDB_OK;
     }
     imdb_buf s;
     imdb_buf_init(&s);
     imdb_format_value(v, &s);
     int rc = imdb_buf_check(&s, e);
-    imdb_buf_put_str(&d->b, "'");
-    for (size_t i = 0; !rc && i < s.len; i++) imdb_buf_put(&d->b, s.p[i] == '\'' ? (const uint8_t *)"''" : &s.p[i], s.p[i] == '\'' ? 2 : 1);
-    imdb_buf_put_str(&d->b, "'");
+    imdb_buf_put_str(b, "'");
+    for (size_t i = 0; !rc && i < s.len; i++) imdb_buf_put(b, s.p[i] == '\'' ? (const uint8_t *)"''" : &s.p[i], s.p[i] == '\'' ? 2 : 1);
+    imdb_buf_put_str(b, "'");
     imdb_buf_free(&s);
     return rc;
 }
@@ -137,7 +139,7 @@ static int default_text(dumper *d, const imdb_table *t, uint16_t c, imdb_err *e)
     }
     if (tc->wdef.null) return IMDB_OK;
     imdb_buf_put_str(&d->b, " DEFAULT ");
-    return literal_text(d, &tc->wdef, e);
+    return imdb_literal_text(d->s.db, &tc->wdef, &d->b, e);
 }
 
 static int column_text(dumper *d, const imdb_table *t, uint16_t i, imdb_err *e)
@@ -330,7 +332,7 @@ int imdb_dump_ex(imdb_db *db, uint32_t batch, uint32_t flags, imdb_copy_write_fn
         imdb_buf_printf(&d->b, "CREATE TYPE %s AS ENUM (", t->def->name);
         for (uint16_t k = 0; k < t->def->n; k++) {
             if (k) imdb_buf_put_str(&d->b, ", ");
-            quoted(d, t->def->text + t->def->off[k], t->def->off[k + 1] - t->def->off[k]);
+            quoted(&d->b, t->def->text + t->def->off[k], t->def->off[k + 1] - t->def->off[k]);
         }
         imdb_buf_put_str(&d->b, ");\n");
         rc = put(d, e);

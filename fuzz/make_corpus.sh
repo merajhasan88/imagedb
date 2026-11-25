@@ -153,6 +153,13 @@ for q in "SELECT COUNT(*), SUM(amount) FROM txns AS OF 3 WHERE user_id = 42 AND 
          "DROP TYPE IF EXISTS mood CASCADE" "CREATE TABLE e (m mood PRIMARY KEY, n mood NOT NULL DEFAULT 'ok')" \
          "SELECT CAST(m AS TEXT), CAST('ok' AS mood) FROM e WHERE m > 'sad' AND n IN ('ok', '')" \
          "PREPARE q (mood, TEXT) AS SELECT m FROM e WHERE m = \$1 AND CAST(n AS TEXT) <> \$2" \
+         "SELECT t.table_name, c.column_name FROM information_schema.tables t JOIN information_schema.columns AS c ON c.table_name = t.table_name WHERE t.table_type = 'VIEW' ORDER BY 1" \
+         "SELECT * FROM pg_catalog.pg_indexes x, information_schema.referential_constraints r WHERE x.indexname = r.unique_constraint_name" \
+         "INSERT INTO public.t SELECT id + 1, s FROM public.t x WHERE x.id > 0 RETURNING id" "DELETE FROM public.t USING public.u y WHERE y.tid = t.id" \
+         "COPY public.t FROM STDIN" "SELECT * FROM information_schema.referential_constraints_aaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+         "SELECT * FROM information_schema.tables AS OF 1 WHERE table_name IN (SELECT table_name FROM information_schema.views)" \
+         "CREATE VIEW cv AS SELECT x.id FROM public.t x" "SELECT * FROM foo.t, pg_catalog.pg_class" \
+         "SELECT * FROM information_schema.referential_constraints_aaaaaaaaaaaaaaaaaaaa" "SELECT * FROM information_schema.referential_constraints_aaaaaaaaaaaaaaaaaaaaa" \
          "SELECT AVG(f) FROM t HAVING COUNT(*) BETWEEN 1 AND 10 OFFSET 0 LIMIT 0"; do
   printf '%s' "$q" > "$OUT/sql/q$i"; i=$((i+1))
 done

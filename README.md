@@ -1370,6 +1370,44 @@ DROP VIEW big_eu;
 - A view's text is the operator's, like a table's name: ERASE SUBJECT does not reach a literal in it. The log holds it
   until a RETIRE cuts below its commit; a dropped view leaves its name and commits in the manifest, not its text.
 
+Catalog views (E4), PostgreSQL 14's columns, built at the statement's read point from the catalog (nothing stored):
+
+```sql
+SELECT table_name, table_type FROM information_schema.tables;
+SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = 'orders' ORDER BY ordinal_position;
+SELECT c.constraint_name, k.column_name FROM information_schema.table_constraints AS c
+  JOIN information_schema.key_column_usage AS k ON k.constraint_name = c.constraint_name WHERE c.constraint_type = 'PRIMARY KEY';
+SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'orders';
+```
+
+- information_schema's tables, columns, views, table_constraints, key_column_usage, check_constraints,
+  referential_constraints and sequences, and pg_catalog.pg_indexes, each with the columns tools read, named and meant as
+  PostgreSQL 14's; in FROM and JOIN (a SELECT's, a nested one's, WITH's), by its last part (`tables.table_name`) or AS;
+  AS OF reads the catalog at that commit (a table in its last shape, as every read; a dropped view's name alone, its
+  text gone with its drop). Every table and view is in schema `public` (table_catalog `imagedb`): `public.t` names t
+  in a read and as the target of INSERT, UPDATE, DELETE and COPY (not yet in DDL). FROM takes an alias without AS
+  (`FROM t x`). A view's query keeps format 1's grammar: its tables unqualified, its aliases with AS (the auditor and
+  a format-1 binary re-bind every view's text), and no catalog view.
+- As PostgreSQL 14: a NOT NULL is a CHECK constraint (named 2200_TABLE_POSITION_not_null with imagedb's own numbers,
+  check_clause `x IS NOT NULL`); ordinal_position a column's place as PostgreSQL's attnum (a dropped column a
+  gap); the key is t_pkey (t_pkey1, t_pkey2, ... where a
+  relation or one of the table's CHECKs or FOREIGN KEYs holds that name, PostgreSQL's choice; PostgreSQL fixes it when
+  the key is made and then refuses an index or a constraint of that name, while imagedb stores none and takes both, so
+  here it is chosen at each read and may change when such an object is made or dropped) and pg_indexes lists it; a FOREIGN KEY t_col_fkey; an IDENTITY's
+  sequence is not in sequences. Not as PostgreSQL: a text (column_default, a CHECK's, a generated column's, a view's
+  definition) is as written, PostgreSQL's its deparse; a SERIAL column is an IDENTITY here (is_identity YES); a view's
+  columns keep no length, width or precision (text, bigint, numeric); indexdef says USING btree for imagedb's ordered
+  index, the spelling tools parse.
+- A role's session (imagedb-server, a role that is no superuser) sees what PostgreSQL 14 shows a role owning nothing:
+  tables and views it holds any privilege on; their columns and key columns with SELECT, INSERT or UPDATE; their
+  constraints with INSERT, UPDATE or DELETE; no CHECK clause, sequence or view definition (an owner's: here a
+  superuser's); every index in pg_indexes, which says no more than SHOW TABLES (each key's columns) and SHOW
+  INDEXES (the rest) already tell anyone.
+- Read only (a write naming one is refused by name, as an UPDATE ... FROM or DELETE ... USING one), never FOR UPDATE,
+  never in a view's query; a SERIALIZABLE transaction reading one after DDL committed past its snapshot is refused
+  (CONFLICT), as for a table altered since. Its rows are the statement's memory, under statement_memory, built whole
+  once a statement whatever a WHERE or LIMIT keeps (the ceiling's "narrow it, or add LIMIT" does not shrink a catalog
+  view: a large catalog under a small ceiling wants statement_memory raised).
 Window functions:
 
 ```sql

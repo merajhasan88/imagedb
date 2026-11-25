@@ -5149,11 +5149,13 @@ static int dec38_battery(unsigned seed)
 static bool g_iv;
 static unsigned long g_iv_compared, g_iv_unit_compared, g_iv_text_compared, g_iv_text_refused;
 static bool g_en;                  /* F3g: --enum (en_battery) */
+static bool g_cat;                 /* E4: --catalog (cat_battery) */
 static bool g_scram;               /* L: --scram (scram_battery) */
 static int scram_battery(unsigned seed);
 static bool g_privs;               /* N1e: --privs (privs_battery) */
 static int privs_battery(unsigned seed);
 static int en_battery(unsigned seed);
+static int cat_battery(unsigned seed); /* E4 */
 
 typedef struct ivv {
     int32_t mon, day;
@@ -5642,6 +5644,7 @@ static int run_seed(unsigned seed, int steps)
     if (g_dec38 && dec38_battery(seed)) return -1; /* F3e: after it, likewise */
     if (g_iv && iv_battery(seed)) return -1;      /* F3f: likewise */
     if (g_en && en_battery(seed)) return -1;     /* F3g: likewise */
+    if (g_cat && cat_battery(seed)) return -1;   /* E4: likewise */
     if (g_scram && scram_battery(seed)) return -1; /* L: likewise (PostgreSQL alone) */
     return g_privs ? privs_battery(seed) : 0;      /* N1e: last, so every battery's draws before it are unchanged */
 }
@@ -5807,6 +5810,260 @@ static int en_battery(unsigned seed)
 }
 
 
+
+/* ---- E4, --catalog: the catalog views against every server engine, a battery per seed ---------------------------------
+ * One to three tables cat_t0... a seed, of drawn columns (each type imagedb has a spelling of in every engine, NULL or
+ * NOT NULL), a key of one or two keyable columns (cat_t0's its first, an INT64), now and then a named CHECK, an index, a
+ * FOREIGN KEY to cat_t0 by a table constraint (MySQL ignores a column's) of a drawn action, and a view cat_v; made in
+ * imagedb (a fresh directory a seed) and in PostgreSQL, MySQL, MariaDB and SQL Server (dropped and made again a seed;
+ * SQLite has no information_schema: not asked). Asked of all four servers (their information_schema spells these alike):
+ * the tables and their types, each table's columns by place and nullability. Of PostgreSQL alone (the others spell
+ * types, constraints and indexes their own way): each column's data_type, length, precision, radix, scale, udt_name and
+ * whether a DEFAULT; the constraints by name and type, the NOT NULLs' count, the key columns, the NOT NULLs' clauses, the
+ * FOREIGN KEYs' rules, pg_indexes' indexdef, the view's check_option. Names and texts that differ by design (a NOT NULL's
+ * numbers, a CHECK's text as written) are left out (README, Catalog views) */
+
+static unsigned long g_cat_all, g_cat_pg;
+
+typedef struct cat_ty {
+    const char *imdb, *pg, *my, *ms; /* each engine's name (its length, or precision and scale, after it) */
+    uint8_t args;                    /* 0, 1 (a length), 2 (precision and scale) */
+    bool key, intish;                /* keyable in every engine; an integer (a CHECK's, a DEFAULT's) */
+} cat_ty;
+
+static const cat_ty cat_types[] = {
+    {"INT64", "BIGINT", "BIGINT", "BIGINT", 0, true, true},
+    {"INTEGER", "INTEGER", "INT", "INT", 0, true, true},
+    {"SMALLINT", "SMALLINT", "SMALLINT", "SMALLINT", 0, true, true},
+    {"DECIMAL", "NUMERIC", "DECIMAL", "DECIMAL", 2, false, false},
+    {"VARCHAR", "VARCHAR", "VARCHAR", "VARCHAR", 1, true, false},
+    {"TEXT", "TEXT", "TEXT", "VARCHAR(MAX)", 0, false, false},
+    {"BOOL", "BOOLEAN", "BOOLEAN", "BIT", 0, false, false},
+    {"DATE", "DATE", "DATE", "DATE", 0, false, false},
+    {"TIMESTAMP", "TIMESTAMP", "DATETIME", "DATETIME2", 0, false, false},
+    {"FLOAT64", "DOUBLE PRECISION", "DOUBLE", "FLOAT", 0, false, false},
+};
+enum { CAT_NT = sizeof cat_types / sizeof *cat_types };
+
+static int cat_exec(unsigned seed, int d, const char *sql)
+{
+    res r;
+    memset(&r, 0, sizeof r);
+    exec_eng(&g_eng[d], sql, false, NULL, 0, &r);
+    int rc = r.err ? -1 : 0;
+    if (rc) {
+        g_mismatches++;
+        fprintf(stderr, "MISMATCH seed %u (--catalog, its tables), %s refused: %s\n  %s\n", seed, DNAME[d], r.msg, sql);
+    }
+    res_clear(&r);
+    return rc;
+}
+
+static void cat_type(sb *b, int d, const cat_ty *t, int a1, int a2)
+{
+    const char *f = d == D_IMDB ? t->imdb : d == D_PG ? t->pg : d == D_MS ? t->ms : t->my;
+    if (t->args == 2) sb_printf(b, "%s(%d,%d)", f, a1, a2);
+    else if (t->args == 1) sb_printf(b, "%s(%d)", f, a1);
+    else sb_str(b, f);
+}
+
+/* the engine's own filter of its schema: imagedb's every table is public; PostgreSQL's public, MySQL's and MariaDB's
+ * the connection's database, SQL Server's dbo */
+static const char *cat_schema(int d, const char *col)
+{
+    static char f[ND][96];
+    if (d == D_IMDB) return "";
+    snprintf(f[d], sizeof f[d], " AND %s = %s", col, d == D_PG ? "'public'" : d == D_MS ? "'dbo'" : "DATABASE()");
+    return f[d];
+}
+
+/* SQL Server's database is case-sensitive: its INFORMATION_SCHEMA and column names in capitals (outside quotes) */
+static void cat_upper(char *s)
+{
+    bool q = false;
+    for (; *s; s++) {
+        if (*s == '\'') q = !q;
+        else if (!q && *s >= 'a' && *s <= 'z') *s = (char)(*s - 'a' + 'A');
+    }
+}
+
+static int cat_battery(unsigned seed)
+{
+    int nt = (int)rr(1, 3);
+    int ncol[3], ty[3][6], a1[3][6], a2[3][6], key[3][2], nkey[3], chk[3], idx[3], fk[3], fkact[3], def[3];
+    bool nn[3][6];
+    bool view = chance(50);
+    static const char *const acts[] = {"NO ACTION", "CASCADE", "SET NULL"};
+    for (int t = 0; t < nt; t++) {
+        ncol[t] = (int)rr(1, 6);
+        for (int c = 0; c < ncol[t]; c++) {
+            ty[t][c] = t == 0 && c == 0 ? 0 : (int)rr(0, CAT_NT - 1);
+            a1[t][c] = cat_types[ty[t][c]].args == 2 ? (int)rr(2, 18) : (int)rr(1, 64);
+            a2[t][c] = cat_types[ty[t][c]].args == 2 ? (int)rr(0, a1[t][c]) : 0;
+            nn[t][c] = chance(30);
+        }
+        nkey[t] = 0;
+        if (t == 0) key[t][nkey[t]++] = 0;
+        else
+            for (int c = 0; c < ncol[t] && nkey[t] < 2; c++)
+                if (cat_types[ty[t][c]].key && (nkey[t] == 0 || chance(40))) key[t][nkey[t]++] = c;
+        if (!nkey[t]) ty[t][0] = 0, key[t][nkey[t]++] = 0; /* no keyable column drawn: the first an INT64 */
+        chk[t] = idx[t] = def[t] = -1;
+        for (int c = 0; c < ncol[t]; c++) {
+            if (cat_types[ty[t][c]].intish && chk[t] < 0 && chance(40)) chk[t] = c;
+            bool kc = false;
+            for (int k = 0; k < nkey[t]; k++) kc |= key[t][k] == c;
+            if (cat_types[ty[t][c]].key && !kc && idx[t] < 0 && chance(30)) idx[t] = c; /* (never the key's column) */
+        }
+        for (int c = 0; c < ncol[t]; c++) { /* a DEFAULT on a column outside the key */
+            bool inkey = false;
+            for (int k = 0; k < nkey[t]; k++) inkey |= key[t][k] == c;
+            if (!inkey && cat_types[ty[t][c]].intish && def[t] < 0 && chance(40)) def[t] = c;
+        }
+        fk[t] = t > 0 && chance(60);
+        fkact[t] = (int)rr(0, 2);
+    }
+    for (int d = 0; d < ND; d++) {
+        if (!g_eng[d].on || d == D_SQLITE) continue;
+        if (d != D_IMDB) {
+            if (cat_exec(seed, d, "DROP VIEW IF EXISTS cat_v")) return -1;
+            for (int t = 2; t >= 0; t--) {
+                char q[64];
+                snprintf(q, sizeof q, "DROP TABLE IF EXISTS cat_t%d", t);
+                if (cat_exec(seed, d, q)) return -1;
+            }
+        }
+        for (int t = 0; t < nt; t++) {
+            sb s = {0};
+            sb_printf(&s, "CREATE TABLE cat_t%d (", t);
+            for (int c = 0; c < ncol[t]; c++) {
+                sb_printf(&s, "%sc%d ", c ? ", " : "", c);
+                cat_type(&s, d, &cat_types[ty[t][c]], a1[t][c], a2[t][c]);
+                bool inkey = false;
+                for (int k = 0; k < nkey[t]; k++) inkey |= key[t][k] == c;
+                if (inkey && d == D_MS) sb_str(&s, " NOT NULL"); /* (SQL Server's key columns are NOT NULL: said) */
+                else if (nn[t][c] && !inkey) sb_str(&s, " NOT NULL");
+                if (c == def[t]) sb_str(&s, " DEFAULT 5");
+            }
+            if (fk[t]) sb_printf(&s, ", r0 %s", d == D_IMDB ? "INT64" : "BIGINT");
+            sb_str(&s, ", PRIMARY KEY (");
+            for (int k = 0; k < nkey[t]; k++) sb_printf(&s, "%sc%d", k ? ", " : "", key[t][k]);
+            sb_str(&s, ")");
+            if (chk[t] >= 0) sb_printf(&s, ", CONSTRAINT cat_t%d_chk CHECK (c%d > 0)", t, chk[t]);
+            if (fk[t])
+                sb_printf(&s, ", CONSTRAINT cat_t%d_r0_fkey FOREIGN KEY (r0) REFERENCES cat_t0 (c0) ON DELETE %s", t, acts[fkact[t]]);
+            sb_str(&s, ")");
+            int rc = cat_exec(seed, d, s.p);
+            free(s.p);
+            if (rc) return -1;
+            if (idx[t] >= 0) {
+                char q[96];
+                snprintf(q, sizeof q, "CREATE INDEX cat_t%d_i ON cat_t%d (c%d)", t, t, idx[t]);
+                if (cat_exec(seed, d, q)) return -1;
+            }
+        }
+        if (view && cat_exec(seed, d, "CREATE VIEW cat_v AS SELECT c0 FROM cat_t0")) return -1;
+    }
+    enum { NQ = 10 };
+    for (int qn = 0; qn < NQ; qn++) {
+        static res out[ND];
+        int tys[9], nty = 0;
+        bool all = qn < 2; /* 0, 1: all four servers; the rest PostgreSQL alone */
+        char sql[ND][900];
+        for (int d = 0; d < ND; d++) {
+            if (!g_eng[d].on || d == D_SQLITE || (!all && d != D_IMDB && d != D_PG)) continue;
+            sb s = {0};
+            switch (qn) {
+            case 0:
+                sb_printf(&s, "SELECT table_name, table_type FROM information_schema.tables WHERE table_name LIKE 'cat%%'%s "
+                              "ORDER BY table_name", cat_schema(d, "table_schema"));
+                tys[0] = tys[1] = TY(CT_TXT, 0), nty = 2;
+                break;
+            case 1:
+                sb_printf(&s, "SELECT table_name, column_name, ordinal_position, is_nullable FROM information_schema.columns "
+                              "WHERE table_name LIKE 'cat_t%%'%s ORDER BY table_name, ordinal_position",
+                          cat_schema(d, "table_schema"));
+                tys[0] = tys[1] = tys[3] = TY(CT_TXT, 0), tys[2] = TY(CT_INT, 0), nty = 4;
+                break;
+            case 2:
+                sb_printf(&s, "SELECT table_name, column_name, data_type, character_maximum_length, numeric_precision, "
+                              "numeric_precision_radix, numeric_scale, udt_name, CASE WHEN column_default IS NULL THEN 0 ELSE 1 "
+                              "END FROM information_schema.columns WHERE table_name LIKE 'cat%%'%s ORDER BY table_name, "
+                              "ordinal_position", cat_schema(d, "table_schema"));
+                tys[0] = tys[1] = tys[2] = tys[7] = TY(CT_TXT, 0);
+                tys[3] = tys[4] = tys[5] = tys[6] = tys[8] = TY(CT_INT, 0), nty = 9;
+                break;
+            case 3:
+                sb_printf(&s, "SELECT table_name, constraint_name, constraint_type FROM information_schema.table_constraints "
+                              "WHERE table_name LIKE 'cat%%' AND constraint_name NOT LIKE '%%not_null'%s ORDER BY table_name, "
+                              "constraint_name", cat_schema(d, "table_schema"));
+                tys[0] = tys[1] = tys[2] = TY(CT_TXT, 0), nty = 3;
+                break;
+            case 4:
+                sb_printf(&s, "SELECT table_name, COUNT(*) FROM information_schema.table_constraints WHERE table_name LIKE 'cat%%' "
+                              "AND constraint_name LIKE '%%not_null'%s GROUP BY table_name ORDER BY table_name",
+                          cat_schema(d, "table_schema"));
+                tys[0] = TY(CT_TXT, 0), tys[1] = TY(CT_INT, 0), nty = 2;
+                break;
+            case 5:
+                sb_printf(&s, "SELECT table_name, constraint_name, column_name, ordinal_position, position_in_unique_constraint "
+                              "FROM information_schema.key_column_usage WHERE table_name LIKE 'cat%%'%s ORDER BY 1, 2, 4",
+                          cat_schema(d, "table_schema"));
+                tys[0] = tys[1] = tys[2] = TY(CT_TXT, 0), tys[3] = tys[4] = TY(CT_INT, 0), nty = 5;
+                break;
+            case 6:
+                sb_printf(&s, "SELECT tc.table_name, cc.check_clause FROM information_schema.check_constraints AS cc JOIN "
+                              "information_schema.table_constraints AS tc ON tc.constraint_name = cc.constraint_name WHERE "
+                              "tc.table_name LIKE 'cat%%' AND cc.constraint_name LIKE '%%not_null'%s ORDER BY 1, 2",
+                          cat_schema(d, "tc.table_schema"));
+                tys[0] = tys[1] = TY(CT_TXT, 0), nty = 2;
+                break;
+            case 7:
+                sb_printf(&s, "SELECT constraint_name, unique_constraint_name, match_option, update_rule, delete_rule FROM "
+                              "information_schema.referential_constraints WHERE constraint_name LIKE 'cat%%'%s ORDER BY 1",
+                          cat_schema(d, "constraint_schema"));
+                for (int k = 0; k < 5; k++) tys[k] = TY(CT_TXT, 0);
+                nty = 5;
+                break;
+            case 8:
+                sb_printf(&s, "SELECT tablename, indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename LIKE 'cat%%'%s "
+                              "ORDER BY 1, 2", cat_schema(d, "schemaname"));
+                tys[0] = tys[1] = tys[2] = TY(CT_TXT, 0), nty = 3;
+                break;
+            default:
+                sb_printf(&s, "SELECT table_name, check_option FROM information_schema.views WHERE table_name LIKE 'cat%%'%s",
+                          cat_schema(d, "table_schema"));
+                tys[0] = tys[1] = TY(CT_TXT, 0), nty = 2;
+                break;
+            }
+            snprintf(sql[d], sizeof sql[d], "%s", s.p ? s.p : "");
+            free(s.p);
+            if (d == D_MS) cat_upper(sql[d]);
+            exec_eng(&g_eng[d], sql[d], true, tys, nty, &out[d]);
+        }
+        const res *base = &out[D_IMDB];
+        for (int d = 1; d < ND; d++) {
+            if (!g_eng[d].on || d == D_SQLITE || (!all && d != D_PG)) continue;
+            if (all) g_cat_all++;
+            else g_cat_pg++;
+            const res *o = &out[d];
+            const char *why = base->err != o->err ? "one refused it" : base->err ? "both refused it" : base->n != o->n ? "another number of rows" : NULL;
+            size_t at = 0;
+            for (at = 0; !why && at < base->n; at++)
+                if (strcmp(base->rows[at], o->rows[at])) why = "another row";
+            if (!why) continue;
+            g_mismatches++;
+            fprintf(stderr, "MISMATCH seed %u (--catalog, query %d), imagedb against %s: %s\n  imagedb: %s\n  %s: %s\n", seed, qn,
+                    DNAME[d], why, sql[D_IMDB], DNAME[d], sql[d]);
+            fprintf(stderr, "  imagedb: %s (%zu rows)\n", base->err ? base->msg : "ok", base->n);
+            if (!base->err) show_rows(base, at ? at - 1 : 0);
+            fprintf(stderr, "  %s: %s (%zu rows)\n", DNAME[d], o->err ? o->msg : "ok", o->n);
+            if (!o->err) show_rows(o, at ? at - 1 : 0);
+            return -1;
+        }
+    }
+    return 0;
+}
 /* ---- L, --scram: SCRAM-SHA-256 verifiers against PostgreSQL's, a battery per seed ----------------------------------
  * Two passwords drawn per seed (printable ASCII, 1 to 40 characters). PostgreSQL makes a verifier of the first (CREATE ROLE
  * ora_scram ... PASSWORD, password_encryption scram-sha-256): imagedb parses its text (pg_authid.rolpassword), takes it
@@ -6487,6 +6744,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--dec38")) g_dec38 = true; /* F3e */
         else if (!strcmp(argv[i], "--interval")) g_iv = true; /* F3f */
         else if (!strcmp(argv[i], "--enum")) g_en = true; /* F3g */
+        else if (!strcmp(argv[i], "--catalog")) g_cat = true; /* E4 */
         else if (!strcmp(argv[i], "--scram")) g_scram = true; /* L */
         else if (!strcmp(argv[i], "--privs")) g_privs = true; /* N1e */
         else if (!strcmp(argv[i], "--tz")) g_tz = true; /* P2: time zones */
@@ -6602,6 +6860,10 @@ int main(int argc, char **argv)
         printf("oracle: %lu comparisons of F3g's ENUM battery against all five engines (a table x3 a seed, seven queries), %lu "
                "of its order against PostgreSQL, MySQL and MariaDB, %lu of its ranges, MIN and MAX against PostgreSQL alone\n",
                g_en_all, g_en_ord, g_en_pg);
+    if (g_cat)
+        printf("oracle: %lu comparisons of E4's catalog views against PostgreSQL, MySQL, MariaDB and SQL Server (one to three "
+               "tables a seed: the tables, each column by place and nullability), %lu against PostgreSQL alone (types, lengths, "
+               "precisions, constraints, key columns, NOT NULLs, FOREIGN KEY rules, indexes, the view)\n", g_cat_all, g_cat_pg);
     if (g_scram)
         printf("oracle: %lu checks of L's SCRAM-SHA-256 verifiers against PostgreSQL's (its text read, written back and its keys "
                "derived again by imagedb; imagedb's taken by PostgreSQL as it is), %lu SCRAM logins (one with the password, "

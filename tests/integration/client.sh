@@ -104,6 +104,15 @@ same "piped stdin" sock "$WORK/s2.sql" --
 same "piped stdin over TCP" tcp "$WORK/s2.sql" -- -c "DELETE FROM c WHERE id = 8"
 same "an open transaction at exit" sock $none -- -c "BEGIN; INSERT INTO c VALUES (9, 'nine', 90); SELECT COUNT(*) FROM c"
 same "errors' words" sock $none -- -c "SELEC 1" -c "INSERT INTO c VALUES (1, 'dup', 1)" -c "SELECT missing FROM c"
+printf '10,ten,100\n' > "$WORK/data2"
+same "E4: COPY public.c with its data on stdin, public.c read" sock "$WORK/data2" -- -c "COPY public.c FROM STDIN" \
+  -c "SELECT COUNT(*) FROM public.c"
+same "E4: the catalog views (a superuser's)" sock $none -- --csv -c "SELECT table_name, table_type FROM information_schema.tables" \
+  -c "SELECT table_name, column_name, ordinal_position, data_type, is_nullable FROM information_schema.columns WHERE table_name = 'c'" \
+  -c "SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = 'c'" \
+  -c "SELECT indexname, indexdef FROM pg_catalog.pg_indexes" \
+  -c "COPY (SELECT table_name, column_name FROM information_schema.columns WHERE table_name = 'c') TO STDOUT"
+same "E4: the catalog over TCP with TLS" tcp $none -- -c "SELECT COUNT(*) FROM information_schema.columns AS c JOIN information_schema.tables t ON t.table_name = c.table_name"
 same "the copies agree" sock $none -- -c "SELECT COUNT(*), SUM(v) FROM c" -c "SELECT COUNT(*) FROM a"
 
 # N1e stage two: the client's own commands (imagedb sql has none). A client holds a session open, reading a FIFO; another
@@ -153,7 +162,13 @@ rd -c "SELECT COUNT(*) FROM c" > "$WORK/k" 2>&1 || fail "the role's read: $(cat 
 rc=0
 rd -c "INSERT INTO c VALUES (100, 'x', 1)" > "$WORK/k" 2>&1 || rc=$?
 [ "$rc" != 0 ] && grep -q "permission denied" "$WORK/k" || fail "the role's write: exit $rc: $(cat "$WORK/k")"
+# E4: the role's catalog through the server, by PostgreSQL 14's rules: the table it may read and its columns, no view's
+# definition, no CHECK clause (an owner's), every index (as SHOW INDEXES)
+rd --csv -c "SELECT table_name FROM information_schema.tables" -c "SELECT COUNT(*) FROM information_schema.columns" \
+  -c "SELECT COUNT(*) FROM information_schema.check_constraints" > "$WORK/k" 2>&1 || fail "the role's catalog: $(cat "$WORK/k")"
+printf 'table_name\n"c"\ncount\n3\ncount\n0\n' | cmp -s - "$WORK/k" || fail "the role's catalog: $(cat "$WORK/k")"
 echo "client.sh: a role logs in to a server with --mem-limit, its privileges holding it"
+echo "client.sh: E4's catalog views through the server, a superuser's and a role's"
 
 kill -TERM "$spid"
 sc=0

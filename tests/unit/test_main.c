@@ -142,6 +142,7 @@ int main(int argc, char **argv)
         {"role", role_tests, &role_ntests},    /* L: roles and grants */
         {"priv", priv_tests, &priv_ntests},    /* N1e: privileges enforced */
         {"e3", e3_tests, &e3_ntests},          /* E3: SERIALIZABLE */
+        {"e4", e4_tests, &e4_ntests},          /* E4: the catalog views */
         {"pq", pq_tests, &pq_ntests},          /* F5: the canonical Parquet subset's codec */
         {"ice", ice_tests, &ice_ntests},       /* F5c: the Iceberg v3 layer per copy */
         {"tz", tz_tests, &tz_ntests}, /* P2: time zones */

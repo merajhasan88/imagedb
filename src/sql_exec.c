@@ -180,6 +180,11 @@ static int res_labels(imdb_result *r, const imdb_db *db, imdb_err *e)
 
 static void res_name(imdb_result *r, uint16_t i, const char *n) { snprintf(r->names[i], sizeof r->names[i], "%s", n); }
 
+/* E4: the builders above, for sql_info.c's catalog views */
+imdb_cell *imdb_sres_row(imdb_result *r, imdb_err *e) { return res_row(r, e); }
+void imdb_sres_put(imdb_result *r, imdb_cell *c, const imdb_value *v) { res_put(r, c, v); }
+int imdb_sres_finish(imdb_result *r, imdb_err *e) { return res_finish(r, e); }
+
 /* ---- execution context -------------------------------------------------------- */
 
 typedef struct xrset { /* P2 S4: a nested SELECT's rows, read as a table by its name (rset_prepare) */
@@ -225,6 +230,8 @@ typedef struct xctx {
      * first: a name not found then defers it); upv, the row of it this run computes for (NULL in the bind-only
      * pass: its columns are typed NULLs). A derived table or a CTE has no up (LATERAL is a later step). */
     const struct xctx *up;
+    struct xctx *root; /* E4: the statement's outermost context (NULL in that one): where its catalog views are built, once
+                        * a statement at a read point, whatever nested runs read them */
     const struct xscope *upscope;
     const imdb_value *upv;
     bool deferred;                /* a name was not found while upscope was NULL */
@@ -3114,7 +3121,8 @@ static int run_nested(xctx *x, const sql_stmt *in, imdb_result *r, uint8_t mode,
     xctx s = {.ss = x->ss, .db = x->db, .sql = x->sql, .params = x->params, .nparams = x->nparams, .st = in,
               .row_limit = x->row_limit, .deadline_ns = x->deadline_ns, .deadline_ms = x->deadline_ms,
               .deadline_cap = x->deadline_cap, .row_cap = x->row_cap, .checks = x->checks, .ticks = x->ticks,
-              .next_check = x->next_check, .tested = x->tested, .nested = true, .vdepth = x->vdepth, .deps = x->deps};
+              .next_check = x->next_check, .tested = x->tested, .nested = true, .vdepth = x->vdepth, .deps = x->deps,
+              .root = x->root ? x->root : x};
     s.env.check = xenv_check;
     s.env.subq = xenv_subq;
     s.env.ctx = &s;
@@ -6098,6 +6106,65 @@ static void res_put_int_or_null(xctx *x, const imdb_table *t, imdb_result *r, im
     res_put(r, c, &nv);
 }
 
+/* E4: a catalog view (information_schema.V, pg_catalog.pg_indexes; a qualified name, the parser's: no table holds a
+ * '.'): its rows built at the statement's read point from the catalog (sql_info.c), read as a row set; once a statement
+ * at each read point (on x->vis as NAME@SNAP). Anyone's (PostgreSQL grants information_schema to PUBLIC: no Gate B), its rows
+ * what the session's role may see. Never in a view's text, created, expanded or re-bound by replay and VERIFY (vdepth:
+ * the auditor's binder knows no catalog view, and a view's rows would follow DDL no dependency notes); never FOR UPDATE;
+ * under SERIALIZABLE (not AS OF) refused, the transaction doomed, once DDL committed after the snapshot (the rows are
+ * the catalog's shapes now: E3's rule for a table altered since) */
+/* E4: a catalog view's row set, held by the statement's outermost context, seen by the context reading it too (its scan
+ * finds its rows by its table: rset_of) */
+static int catalog_seen(xctx *x, const xrset *rs, imdb_err *e)
+{
+    if (rset_of(x, rs->t)) return IMDB_OK;
+    if (x->nvis >= sizeof x->vis / sizeof *x->vis)
+        return imdb_fail(e, IMDB_ERR_LIMIT, "more than %u views in one statement", IMDB_MAX_VIEW_REFS);
+    x->vis[x->nvis++] = rs;
+    return IMDB_OK;
+}
+
+static int read_catalog(xctx *x, const sql_stmt *st, const char *name, imdb_table **out, imdb_err *e)
+{
+    if (x->vdepth) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a view cannot read the catalog view %s", name);
+    if (st->for_update) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "FOR UPDATE of the catalog view %s", name);
+    int which = imdb_info_find(name);
+    if (!which) return imdb_fail(e, IMDB_ERR_NOTFOUND, "no catalog view %s", name);
+    uint64_t snap, pend;
+    if (snapshot_of(x, st, &snap, &pend, e)) return e->code;
+    imdb_txn *tx = &x->ss->txn;
+    if (!x->probe && !st->has_asof && tx->open && tx->iso == IMDB_ISO_SERIALIZABLE && x->db->last_ddl > tx->snap) {
+        imdb_txn_doom(tx, "the catalog changed after this SERIALIZABLE transaction's snapshot");
+        return imdb_fail(e, IMDB_ERR_CONFLICT, "the catalog changed after this SERIALIZABLE transaction's snapshot (%s); "
+                         "retry the transaction", name);
+    }
+    /* once a statement at a read point, whatever nested runs read it (a correlated subquery runs once an outer row: one
+     * build, not one a run): built and kept by the statement's outermost context (o), its row set named NAME@SNAP (no
+     * plain name matches it, so read_table's lookup by name never finds it; an AS OF a row set of its own). A bind-only
+     * pass builds its columns alone where it runs (no row set without rows ever stands in the statement's) */
+    xctx *o = x->probe ? x : x->root ? x->root : x;
+    char key[sizeof ((xrset *)0)->name];
+    if (snprintf(key, sizeof key, "%s@%llu", name, (unsigned long long)snap) >= (int)sizeof key)
+        return imdb_fail(e, IMDB_ERR_STATE, "a catalog view's row set name past its room");
+    for (int i = (int)o->nvis - 1; i >= 0; i--)
+        if (!strcmp(o->vis[i]->name, key)) {
+            *out = o->vis[i]->t;
+            return catalog_seen(x, o->vis[i], e);
+        }
+    if (o->nvown >= IMDB_MAX_VIEW_REFS || o->nvis >= sizeof o->vis / sizeof *o->vis)
+        return imdb_fail(e, IMDB_ERR_LIMIT, "more than %u views in one statement", IMDB_MAX_VIEW_REFS);
+    xrset *rs = xalloc(o, sizeof *rs, e);
+    if (!rs) return e->code;
+    imdb_result_init(&rs->r);
+    o->vown[o->nvown++] = rs; /* o's xfree frees its result from here on */
+    memcpy(rs->name, key, sizeof key);
+    if (imdb_info_build(x->db, which, snap, gate_role(x->ss), !x->probe, &rs->r, e) || rset_table(o, rs, e)) return e->code;
+    snprintf(rs->t->s.name, sizeof rs->t->s.name, "%s", name); /* its messages' name (the key's the row set's) */
+    o->vis[o->nvis++] = rs;
+    *out = rs->t;
+    return catalog_seen(x, rs, e);
+}
+
 static int read_table(xctx *x, const sql_stmt *st, const char *name, imdb_table **out, imdb_err *e)
 {
     for (int i = (int)x->nvis - 1; i >= 0; i--) /* P2 S4: a row set by its name first, the latest made (WITH shadows) */
@@ -6105,6 +6172,7 @@ static int read_table(xctx *x, const sql_stmt *st, const char *name, imdb_table 
             *out = x->vis[i]->t;
             return IMDB_OK;
         }
+    if (strchr(name, '.')) return read_catalog(x, st, name, out, e); /* E4 */
     uint64_t snap, pend;
     if (snapshot_of(x, st, &snap, &pend, e)) return e->code;
     imdb_table *t = imdb_table_at(x->db, name, snap);
@@ -6160,10 +6228,26 @@ static int cmp_viewdep(const void *a, const void *b)
     return imdb_viewdep_less(x, y) ? -1 : imdb_viewdep_less(y, x) ? 1 : 0;
 }
 
+/* E4: a view's text in format 1's grammar alone: no FROM item written schema.name or aliased without AS (the auditor's
+ * binder and a format-1 binary re-bind every logged view text; neither reads them: README, Catalog views). CREATE
+ * VIEW's probe and the re-bind of replay and VERIFY both pass here, so neither path takes a text the other refuses */
+static int view_text_plain(const sql_stmt *s, imdb_err *e)
+{
+    if (s->from_ext)
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a view's query names its tables unqualified (t, not public.t) and its "
+                                                  "aliases with AS (FROM t AS x)");
+    for (uint8_t i = 0; i < s->nsub; i++)
+        if (view_text_plain(s->sub[i], e)) return e->code;
+    for (uint8_t i = 0; i < s->narm; i++)
+        if (view_text_plain(s->arm[i], e)) return e->code;
+    return IMDB_OK;
+}
+
 /* the bind-only pass over a view's query q (x->sql its text): its result typed, nothing read, the tables and views it
  * names noted in *deps, sorted */
 static int view_probe(xctx *x, const sql_stmt *q, imdb_result *pr, xdeps *deps, imdb_err *e)
 {
+    if (view_text_plain(q, e)) return e->code;
     memset(deps, 0, sizeof *deps);
     xdeps *deps0 = x->deps;
     uint8_t vd0 = x->vdepth;

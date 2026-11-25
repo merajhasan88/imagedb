@@ -2364,11 +2364,39 @@ static void view_lie(const char *dir, const char *kind)
         d.text = text;
         d.text_len = (uint32_t)strlen(text);
         op.vdef = &d;
+    } else if ((strcmp(kind, "public") == 0 || strcmp(kind, "bare") == 0) && t->s.cols[0].type == IMDB_T_INT64) {
+        /* E4: a view text outside format 1's grammar, which the engine reads in a query (public.t, FROM t x) */
+        op.code = IMDB_OP_CREATE_VIEW;
+        d.id = db->nviews;
+        snprintf(d.name, sizeof d.name, "lie_%s", kind);
+        snprintf(col.name, sizeof col.name, "%s", t->s.cols[0].name);
+        d.ncols = 1;
+        d.cols = &col;
+        d.ndeps = 1;
+        d.deps = &dep;
+        if (strcmp(kind, "public") == 0) snprintf(text, sizeof text, "SELECT %s FROM public.%s", t->s.cols[0].name, t->s.name);
+        else snprintf(text, sizeof text, "SELECT x.%s FROM %s x", t->s.cols[0].name, t->s.name);
+        d.text = text;
+        d.text_len = (uint32_t)strlen(text);
+        op.vdef = &d;
+    } else if (strcmp(kind, "catalog") == 0) { /* E4: a view reading a catalog view, which no view may */
+        op.code = IMDB_OP_CREATE_VIEW;
+        d.id = db->nviews;
+        snprintf(d.name, sizeof d.name, "lie_catalog");
+        snprintf(col.name, sizeof col.name, "table_name");
+        col.type = IMDB_T_TEXT;
+        d.ncols = 1;
+        d.cols = &col;
+        d.ndeps = 0;
+        snprintf(text, sizeof text, "SELECT table_name FROM information_schema.tables");
+        d.text = text;
+        d.text_len = (uint32_t)strlen(text);
+        op.vdef = &d;
     } else if (strcmp(kind, "drop-named") == 0 && db->nviews >= 2) {
         op.code = IMDB_OP_DROP_VIEW;
         op.view = 0;
     } else {
-        fputs("imdb-forge: view-lie DIR drop-table | name | deps | type (table 0's first column INT64) | drop-named (two views)\n", stderr);
+        fputs("imdb-forge: view-lie DIR drop-table | name | deps | type (table 0's first column INT64) | drop-named (two views) | catalog | public | bare\n", stderr);
         exit(1);
     }
     append_commit(dir, db, &op, 1, &sg, NULL);

@@ -767,6 +767,20 @@ done
 echo "   VA a table dropped under a view, VB a view named as a table, VC a view dropped under another: both refuse;
    VD a view whose dependencies omit what its text reads, VE one whose column it types otherwise: the engine's
    re-bind and the auditor's own binder (P2 S7b) refuse both (design.md §5, Views)"
+for kind in catalog public bare; do
+  PV=$WORK/view-$kind; make_vdb "$PV"
+  "$FORGE" view-lie "$PV" "$kind"
+  case $kind in
+    catalog) we="a view cannot read the catalog view information_schema.tables" ;;
+    public) we="names its tables unqualified" ;;
+    bare) we="its aliases with AS" ;;
+  esac
+  must_fail "$we" "$BIN" verify "$PV"
+  must_fail "view lie_$kind: its text does not bind" "$AUD" verify "$PV"
+done
+echo "   VF (E4) a signed CREATE VIEW whose text reads a catalog view (information_schema.tables), names a table public.t
+   or aliases one without AS: outside format 1's grammar for a view (the auditor's binder and a format-1 binary read
+   none), refused by the engine's re-bind by name and by the auditor's binder"
 
 
 echo "== LA-LP: roles and grants (L) broken, each signed or in the manifest: a reserved name, a live role's name taken by a

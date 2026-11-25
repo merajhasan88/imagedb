@@ -307,6 +307,22 @@ static int alias(parser *p, char out[IMDB_MAX_IDENT + 1])
     return ident(p, out);
 }
 
+/* E4: a FROM item's alias, with AS or without it (FROM t x: what every driver's catalog query writes, as PostgreSQL and
+ * the SQL standard take it): a bare one is any identifier but a reserved word and the words that may follow a FROM item
+ * (a join's, a clause's: PostgreSQL reserves them) */
+static int from_alias(parser *p, char out[IMDB_MAX_IDENT + 1], bool *bare)
+{
+    static const char *const follows[] = {"join", "left", "right", "inner", "full", "cross", "natural", "outer", "offset",
+                                          "having", "window", "for", "using", "fetch", "lateral", "tablesample"};
+    out[0] = 0;
+    if (tok_is_kw(p, p->i, "as")) return alias(p, out);
+    if (p->t[p->i].kind != TK_IDENT || is_reserved(p, p->i)) return IMDB_OK;
+    for (size_t k = 0; k < sizeof follows / sizeof *follows; k++)
+        if (tok_is_kw(p, p->i, follows[k])) return IMDB_OK;
+    if (bare) *bare = true;
+    return ident(p, out);
+}
+
 /* F3f: a word naming an INTERVAL field (the SQL standard's qualifiers, refused this slice) */
 static bool iv_field_word(const parser *p, uint32_t i)
 {
@@ -1846,6 +1862,8 @@ static int insert_query(parser *p, sql_stmt *st)
     return rc;
 }
 
+static int target_name(parser *p, char *table); /* E4: below */
+
 /* P2 S10: COPY t [(cols)] FROM STDIN | TO STDOUT [[WITH] (option, ...)] and COPY (query) TO STDOUT [...]. No file name,
  * ever: a statement's text may come from anyone who can send SQL, and the operator's files are the client's to open
  * (the CLI's -c with a redirection, a script's inline data, imdb_session_copy_io). Options: HEADER [TRUE | FALSE],
@@ -1861,7 +1879,7 @@ static int parse_copy(parser *p, sql_stmt *st)
         if (!kw(p, "to")) return fail_at(p, "TO STDOUT after COPY's query");
         if (!kw(p, "stdout")) return fail_at(p, "STDOUT (COPY writes to the client's stream; no file names)");
     } else {
-        if (ident(p, st->table)) return p->e->code;
+        if (target_name(p, st->table)) return p->e->code;
         if (tok(p, TK_LP)) {
             do {
                 if (st->ncols >= IMDB_MAX_COLS) return imdb_fail(p->e, IMDB_ERR_LIMIT, "too many columns");
@@ -1933,7 +1951,7 @@ static int join_source(parser *p, sql_stmt *st, const char *what)
     in->has_join = true;
     in->join_kind = SQL_JOIN_INNER;
     memcpy(in->table, st->table, sizeof in->table);
-    if (ident(p, in->table2) || alias(p, in->alias2)) return p->e->code;
+    if (target_name(p, in->table2) || from_alias(p, in->alias2, NULL)) return p->e->code;
     if (p->t[p->i].kind == TK_COMMA) return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "%s one table (more: a later step)", what);
     if (!strcmp(in->table2, st->table) && !in->alias2[0])
         return imdb_fail(p->e, IMDB_ERR_INVALID, "%s %s again: name it with AS", what, st->table);
@@ -2028,7 +2046,7 @@ static int returning(parser *p, sql_stmt *st)
 static int parse_insert(parser *p, sql_stmt *st)
 {
     st->kind = ST_INSERT;
-    if (expect_kw(p, "into") || ident(p, st->table)) return p->e->code;
+    if (expect_kw(p, "into") || target_name(p, st->table)) return p->e->code;
     if (p->t[p->i].kind == TK_LP && !query_at(p, p->i + 1)) { /* a column list: (SELECT ...) is a query (P2 S8) */
         tok(p, TK_LP);
         do {
@@ -2136,10 +2154,55 @@ static int parse_nested(parser *p, sql_stmt *outer, const char *name)
     return rc;
 }
 
+/* E4: a table a write names (INSERT's, UPDATE's and DELETE's target, COPY's table, UPDATE ... FROM's and DELETE ...
+ * USING's): a name, or public.name (the drivers' qualified names) as that name; a catalog view refused by name (it is
+ * read only, and a write's sources are tables: a SELECT reads it) */
+static int target_name(parser *p, char *table)
+{
+    if (ident(p, table)) return p->e->code;
+    if (!tok(p, TK_DOT)) return IMDB_OK;
+    char rel[IMDB_MAX_IDENT + 1];
+    if (ident(p, rel)) return p->e->code;
+    if (!strcmp(table, "information_schema") || !strcmp(table, "pg_catalog"))
+        return imdb_fail(p->e, IMDB_ERR_INVALID, "%s.%s is a catalog view: it is read only (a SELECT reads it)", table, rel);
+    if (strcmp(table, "public"))
+        return imdb_fail(p->e, IMDB_ERR_NOTFOUND, "no schema %s (imagedb has public, information_schema and pg_catalog)", table);
+    memcpy(table, rel, sizeof rel);
+    return IMDB_OK;
+}
+
+/* E4: a FROM item's name, perhaps qualified by a schema: public.t is t (PostgreSQL's one schema, so tools that qualify
+ * every name work); information_schema.v and pg_catalog.v stay qualified, a name space of their own (an identifier holds
+ * no '.': names fold to [a-z0-9_], none quoted), read_table's catalog views, each read by its last part when no AS
+ * names it (PostgreSQL's range variable: information_schema.tables is tables); any other schema refused by name */
+static int from_name(parser *p, sql_stmt *st, char *table, char *al)
+{
+    if (ident(p, table)) return p->e->code;
+    if (!tok(p, TK_DOT)) return from_alias(p, al, &st->from_ext);
+    char sch[IMDB_MAX_IDENT + 1], rel[IMDB_MAX_IDENT + 1];
+    memcpy(sch, table, sizeof sch);
+    if (ident(p, rel)) return p->e->code;
+    if (!strcmp(sch, "public")) {
+        st->from_ext = true; /* (a catalog view in a view: read_catalog's own refusal) */
+        memcpy(table, rel, sizeof rel);
+        return from_alias(p, al, NULL);
+    }
+    if (strcmp(sch, "information_schema") && strcmp(sch, "pg_catalog"))
+        return imdb_fail(p->e, IMDB_ERR_NOTFOUND, "no schema %s (imagedb has public, information_schema and pg_catalog)", sch);
+    size_t ns = strlen(sch), nr = strlen(rel);
+    if (ns + 1 + nr > IMDB_MAX_IDENT) return imdb_fail(p->e, IMDB_ERR_NOTFOUND, "no catalog view %s.%s", sch, rel);
+    memcpy(table, sch, ns);
+    table[ns] = '.';
+    memcpy(table + ns + 1, rel, nr + 1);
+    if (from_alias(p, al, NULL)) return p->e->code;
+    if (!al[0]) memcpy(al, rel, nr + 1);
+    return IMDB_OK;
+}
+
 /* P2 S4: a table where FROM or a join names one: a name, or (SELECT ...) AS name, the name required */
 static int from_item(parser *p, sql_stmt *st, char *table, char *al)
 {
-    if (!tok(p, TK_LP)) return ident(p, table) || alias(p, al) ? p->e->code : IMDB_OK;
+    if (!tok(p, TK_LP)) return from_name(p, st, table, al);
     char name[IMDB_MAX_IDENT + 1];
     uint16_t at = (uint16_t)st->nsub;
     if (parse_nested(p, st, "") || expect(p, TK_RP, ")")) return p->e->code;
@@ -2895,7 +2958,7 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
     }
     else if (kw(&p, "update")) {
         st->kind = ST_UPDATE;
-        if (!(rc = ident(&p, st->table)) && !(rc = expect_kw(&p, "set"))) {
+        if (!(rc = target_name(&p, st->table)) && !(rc = expect_kw(&p, "set"))) {
             do {
                 if (st->nset >= IMDB_MAX_COLS) {
                     rc = imdb_fail(e, IMDB_ERR_LIMIT, "too many assignments");
@@ -2912,7 +2975,7 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
         }
     } else if (kw(&p, "delete")) {
         st->kind = ST_DELETE;
-        if (!(rc = expect_kw(&p, "from")) && !(rc = ident(&p, st->table))) {
+        if (!(rc = expect_kw(&p, "from")) && !(rc = target_name(&p, st->table))) {
             if (tok_is_kw(&p, p.i, "using")) rc = join_source(&p, st, "DELETE ... USING"); /* P2 S8 */
             else if (kw(&p, "where")) rc = preds(&p, st);
         }

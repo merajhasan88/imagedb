@@ -161,6 +161,8 @@ typedef struct sql_stmt {
     uint8_t kind;
     char table[IMDB_MAX_IDENT + 1];
     char alias[IMDB_MAX_IDENT + 1];             /* FROM table AS alias, or "" */
+    bool from_ext; /* E4: a FROM item written schema.name or aliased without AS (never in a view's text: the auditor's and
+                    * an older binary's binders read format 1's grammar) */
     /* SELECT ... FROM table [AS alias] [INNER | LEFT [OUTER]] JOIN table2 [AS alias2] ON x = y */
     bool has_join, join_left;                   /* join_left: join_kind is SQL_JOIN_LEFT */
     uint8_t join_kind;                          /* P2 S3: SQL_JOIN_INNER .. SQL_JOIN_CROSS */
@@ -525,5 +527,27 @@ int imdb_x_trunc_local(uint8_t unit, const struct imdb_tz *z, imdb_xenv *env, in
 int imdb_x_tstz_text(const char *s, size_t n, imdb_xenv *env, int64_t *out, imdb_err *e);
 int imdb_x_like(const uint8_t *s, uint32_t n, const uint8_t *p, uint32_t m, uint32_t esc, imdb_xenv *env, bool *match,
                 imdb_err *e);
+
+
+/* E4 (sql_info.c): the catalog views, information_schema's and pg_catalog.pg_indexes (design.md §5, Catalog views).
+ * imdb_info_find: a qualified name's view (IMDB_INFO_*), 0 for none. imdb_info_build: its columns into r, and with
+ * rows its rows at read point snap, as role sees them (NULL: everything, a superuser's or the embedded API's); r's
+ * TEXT finished (imdb_sres_finish) */
+enum {
+    IMDB_INFO_TABLES = 1, IMDB_INFO_COLUMNS, IMDB_INFO_VIEWS, IMDB_INFO_TABLE_CONSTRAINTS, IMDB_INFO_KEY_COLUMN_USAGE,
+    IMDB_INFO_CHECK_CONSTRAINTS, IMDB_INFO_REFERENTIAL_CONSTRAINTS, IMDB_INFO_SEQUENCES, IMDB_INFO_PG_INDEXES,
+};
+struct imdb_role;
+int imdb_info_find(const char *qualified);
+int imdb_info_build(imdb_db *db, int which, uint64_t snap, const struct imdb_role *role, bool rows, imdb_result *r,
+                    imdb_err *e);
+unsigned long imdb_test_info_builds(void); /* the tests': builds with rows so far */
+/* sql_exec.c's result builders, for sql_info.c: a row (zeroed), a value into its cell (TEXT copied into the result),
+ * the TEXT pointers made at the end */
+imdb_cell *imdb_sres_row(imdb_result *r, imdb_err *e);
+void imdb_sres_put(imdb_result *r, imdb_cell *c, const imdb_value *v);
+int imdb_sres_finish(imdb_result *r, imdb_err *e);
+/* dump.c: a value as a literal its column's type reads back (a DEFAULT's spelling) */
+int imdb_literal_text(const imdb_db *db, const imdb_value *v, imdb_buf *b, imdb_err *e);
 
 #endif
