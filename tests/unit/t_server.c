@@ -2129,7 +2129,8 @@ static uint64_t ends_of(imdbs *s, int cause)
  * error); a second SESSION is refused at the next read; an ERROR first is a login refused, its words connect's error */
 typedef struct fakesrv {
     int lfd;
-    int mode; /* 0 SESSION 7; 1 an id of 0; 2 a PONG first; 3 two SESSIONs; 4 an ERROR first */
+    int mode; /* 0 SESSION 7; 1 an id of 0; 2 a PONG first; 3 two SESSIONs; 4 an ERROR first; 5 the verdict, then nothing (a
+               * server older than SESSION); 6 the hello read, then nothing (a server stalled mid-login) */
 } fakesrv;
 
 static bool fk_read(int fd, uint8_t *p, size_t n)
@@ -2158,6 +2159,14 @@ static void *fake_main(void *arg)
     if (fd < 0) return NULL;
     uint8_t hello[IMDBW_HELLO_LEN], chb[IMDBW_CHALLENGE_LEN], proof[IMDBW_KEY], sig[IMDBW_KEY], vb[IMDBW_VERDICT_LEN];
     uint8_t am[IMDBW_AUTHMSG_LEN], zero[IMDBW_KEY] = {0};
+    if (f->mode == 6) { /* the hello read, then silence to the client's close */
+        uint8_t x6;
+        if (fk_read(fd, hello, sizeof hello))
+            while (read(fd, &x6, 1) > 0) {
+            }
+        close(fd);
+        return NULL;
+    }
     imdbw_challenge ch;
     memset(&ch, 0, sizeof ch);
     ch.version = 1;
@@ -2177,7 +2186,9 @@ static void *fake_main(void *arg)
         if (ok) memcpy(vd.sig, sig, IMDBW_KEY);
         if (!imdbw_verdict_put(&vd, vb) && write(fd, vb, sizeof vb) == (ssize_t)sizeof vb && ok) {
             imdbw_msg m = {.type = IMDBW_SESSION, .sid = 7};
-            if (f->mode == 1) { /* an id of 0: written by hand (the encoder refuses it) */
+            if (f->mode == 5) {
+                /* nothing: an older server's login ends at its verdict */
+            } else if (f->mode == 1) { /* an id of 0: written by hand (the encoder refuses it) */
                 uint8_t raw[13] = {9, 0, 0, 0, IMDBW_SESSION};
                 if (write(fd, raw, sizeof raw) != (ssize_t)sizeof raw) abort();
             } else if (f->mode == 2) {
@@ -2207,7 +2218,8 @@ static void t_client_session(void)
 {
     char path[256];
     snprintf(path, sizeof path, "%s/fake.s", test_tmpdir());
-    for (int mode = 0; mode < 5; mode++) {
+    imdbc_test_login_ms(300); /* the 11-24 review: the login's bound, short here */
+    for (int mode = 0; mode < 7; mode++) {
         unlink(path);
         int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         struct sockaddr_un sa;
@@ -2220,8 +2232,12 @@ static void t_client_session(void)
         CHECK(pthread_create(&th, NULL, fake_main, &f) == 0);
         imdbc *c = NULL;
         imdb_err e = {0};
+        uint64_t t0 = imdb_mono_ns();
         int rc = imdbc_connect(path, "alice", "pw-fake", 7, &c, &e);
-        if (mode == 0 || mode == 3) {
+        uint64_t took_ms = (imdb_mono_ns() - t0) / 1000000;
+        if (mode == 5 || mode == 6) { /* bounded: an IMDB_ERR_IO within the bound (and well before a test's timeout) */
+            CHECK(rc == IMDB_ERR_IO && !c && strstr(e.msg, "no reply within 300 ms") && took_ms >= 250 && took_ms < 10000);
+        } else if (mode == 0 || mode == 3) {
             CHECK(rc == IMDB_OK && c && imdbc_session_id(c) == 7);
             if (mode == 3 && c) {
                 imdbw_msg m;
@@ -2239,11 +2255,196 @@ static void t_client_session(void)
         close(lfd);
     }
     unlink(path);
+    imdbc_test_login_ms(0);
 }
 static bool refused_after_login(const char *user, const char *pw, const char *want);
 static bool list_of(imdbc *c, reply *r);
 static int sess_at(const reply *r, uint64_t id);
 
+
+/* the 11-24 review: a login held between its challenge and its proof (the raw exchange), so a role changes between the
+ * snapshot its challenge came from and its admission */
+typedef struct rawlog {
+    int fd;
+    uint8_t hb[IMDBW_HELLO_LEN], chb[IMDBW_CHALLENGE_LEN];
+    imdbw_challenge ch;
+} rawlog;
+
+static bool rawlog_begin(rawlog *r, const char *user)
+{
+    memset(r, 0, sizeof *r);
+    r->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    memcpy(sa.sun_path, g_sock, strlen(g_sock) + 1);
+    struct timeval tv = {10, 0};
+    imdbw_hello h;
+    memset(&h, 0, sizeof h);
+    h.version = 1;
+    memcpy(h.user, user, strlen(user));
+    test_rand_bytes(h.nonce, sizeof h.nonce);
+    imdb_err e = {0};
+    return r->fd >= 0 && !connect(r->fd, (struct sockaddr *)&sa, sizeof sa) &&
+           !setsockopt(r->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) && !imdbw_hello_put(&h, r->hb) &&
+           write(r->fd, r->hb, sizeof r->hb) == (ssize_t)sizeof r->hb &&
+           recv(r->fd, r->chb, sizeof r->chb, MSG_WAITALL) == (ssize_t)sizeof r->chb && !imdbw_challenge_get(r->chb, &r->ch, &e);
+}
+
+/* the proof for pw against the held challenge; the verdict's code (-1: the exchange failed, -2: an OK verdict whose
+ * signature is not the server's) */
+static int rawlog_finish(rawlog *r, const char *pw)
+{
+    uint8_t am[IMDBW_AUTHMSG_LEN], proof[IMDBW_PROOF_LEN], want[IMDBW_KEY], vb[IMDBW_VERDICT_LEN], zero[IMDBW_KEY] = {0};
+    imdbw_verdict v;
+    imdb_err e = {0};
+    imdbw_auth_message(IMDBW_EP_UNIX, r->hb, r->chb, zero, am);
+    if (imdbw_scram_client(pw, strlen(pw), &r->ch, am, proof, want) || write(r->fd, proof, sizeof proof) != (ssize_t)sizeof proof ||
+        recv(r->fd, vb, sizeof vb, MSG_WAITALL) != (ssize_t)sizeof vb || imdbw_verdict_get(vb, &v, &e))
+        return -1;
+    return v.code == IMDBW_VERDICT_OK && memcmp(v.sig, want, IMDBW_KEY) ? -2 : (int)v.code;
+}
+
+/* a server's frame on the raw connection, decoded into m (its body in buf) */
+static bool rawlog_frame(rawlog *r, imdbw_msg *m, uint8_t *buf, size_t cap)
+{
+    uint8_t h[IMDBW_HEAD];
+    uint32_t len = 0;
+    uint8_t type = 0;
+    imdb_err e = {0};
+    memset(m, 0, sizeof *m);
+    return recv(r->fd, h, sizeof h, MSG_WAITALL) == (ssize_t)sizeof h && !imdbw_head_get(h, true, &len, &type, &e) && len &&
+           len - 1 <= cap && (len == 1 || recv(r->fd, buf, len - 1, MSG_WAITALL) == (ssize_t)(len - 1)) &&
+           !imdbw_msg_get(type, buf, len - 1, NULL, m, &e);
+}
+
+/* The 11-24 review's admission (srv.c admit_current): a login proven against the snapshot its challenge came from is
+ * admitted only as the login catalog stands at its admission. Each case: a login held at its challenge, the role changed
+ * through another session (its reply leaves after the logins are made again: logins_made moved), the old proof sent:
+ * a new password, a rename, NOLOGIN and DROP each the wrong password's verdict, the login and the role's tally untouched
+ * (logins unchanged, the refusal counted, a superuser's SESSIONS no session of the role); a superuser demoted meanwhile
+ * admitted as it now stands (its SESSIONS its own role's alone). Before the fix each was admitted with the old snapshot */
+static void t_server_login_current(void)
+{
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.role_conns = 1; /* a refused login that entered its role's tally would refuse the role's next login */
+    imdbs *s = NULL;
+    imdb_db *db = serve(&s, &o);
+    CHECK(db);
+    if (!db) return;
+    imdbc *a = login("admin", "pw-admin");
+    CHECK(a);
+    reply r = {0};
+    static const char *const make[] = {"CREATE ROLE k1 LOGIN PASSWORD 'pw-k1'", "CREATE ROLE k2 LOGIN PASSWORD 'pw-k2'",
+                                       "CREATE ROLE k3 LOGIN PASSWORD 'pw-k3'", "CREATE ROLE k4 LOGIN PASSWORD 'pw-k4'",
+                                       "CREATE ROLE boss LOGIN SUPERUSER PASSWORD 'pw-boss'"};
+    for (size_t i = 0; i < sizeof make / sizeof *make; i++) SOFT(q1(a, make[i], &r) == 0 && !r.nerr);
+    static const struct {
+        const char *user, *pw, *change, *after_user, *after_pw; /* after: a login as the role now stands (NULL: none) */
+    } k[] = {
+        {"k1", "pw-k1", "ALTER ROLE k1 PASSWORD 'pw-k1b'", "k1", "pw-k1b"},
+        {"k2", "pw-k2", "ALTER ROLE k2 RENAME TO k2b", "k2b", "pw-k2"}, /* the verifier kept: the name alone decides */
+        {"k3", "pw-k3", "ALTER ROLE k3 NOLOGIN", NULL, NULL},
+        {"k4", "pw-k4", "DROP ROLE k4", NULL, NULL},
+    };
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
+        rawlog h;
+        imdbs_counts c0, c1;
+        SOFT(rawlog_begin(&h, k[i].user));
+        imdbs_counts_get(s, &c0);
+        SOFT(q1(a, k[i].change, &r) == 0 && !r.nerr);
+        imdbs_counts_get(s, &c1);
+        SOFT(c1.logins_made > c0.logins_made); /* the change published before its reply */
+        int v = rawlog_finish(&h, k[i].pw);
+        if (v != IMDBW_VERDICT_REFUSED) {
+            char m[300];
+            snprintf(m, sizeof m, "%s, %s between its challenge and its proof: verdict %d, want the refusal", k[i].user,
+                     k[i].change, v);
+            test_fail(__FILE__, __LINE__, m);
+        }
+        imdbs_counts_get(s, &c1);
+        SOFT(c1.logins == c0.logins);
+        /* a superuser's list while the refused connection is still open: admin's session alone (admitted, it would be listed) */
+        SOFT(list_of(a, &r) && r.nsess == 1);
+        if (k[i].after_user) { /* the role as it now stands logs in, the refused connection still open: it holds no place
+                               * in the role's tally (role_conns 1) */
+            imdbc *x = login(k[i].after_user, k[i].after_pw);
+            SOFT(x);
+            imdbc_close(x);
+        }
+        close(h.fd);
+        if (k[i].after_user) {
+            bool gone = false; /* its session ended before the next case lists */
+            for (int w = 0; w < 500 && !gone; w++) {
+                gone = list_of(a, &r) && r.nsess == 1;
+                if (!gone) usleep(10000);
+            }
+            SOFT(gone);
+        }
+    }
+    /* each comparison alone (the review's checks/admission.c through imdbs_test_admit): a role's keys from its own
+     * challenge (its salt and count) and password, its id from a superuser's SESSIONS */
+    imdbc *x = login("k1", "pw-k1b");
+    SOFT(x && list_of(a, &r));
+    uint32_t kid = 0, aid = 0;
+    for (uint32_t i = 0; i < r.nsess && i < 16; i++) {
+        if (!strcmp(r.sname[i], "k1")) kid = r.sess[i].role;
+        if (!strcmp(r.sname[i], "admin")) aid = r.sess[i].role;
+    }
+    imdbc_close(x);
+    SOFT(kid && aid && kid != aid);
+    bool alone = false; /* k1's session ended: the hook's admissions meet no place taken */
+    for (int w = 0; w < 500 && !alone; w++) {
+        alone = list_of(a, &r) && r.nsess == 1;
+        if (!alone) usleep(10000);
+    }
+    SOFT(alone);
+    imdbw_challenge kc, ac;
+    imdb_scram kv, av;
+    imdb_err ke = {0};
+    SOFT(raw_challenge("k1", &kc) && !imdb_scram_make("pw-k1b", 6, kc.iter, kc.salt, kc.salt_len, &kv, &ke));
+    SOFT(raw_challenge("admin", &ac) && !imdb_scram_make("pw-admin", 8, ac.iter, ac.salt, ac.salt_len, &av, &ke));
+    bool sup = true;
+    SOFT(imdbs_test_admit(s, kid, "k1", kv.stored, kv.server, &sup) == 1 && !sup); /* as it stands: a role */
+    SOFT(imdbs_test_admit(s, aid, "admin", av.stored, av.server, &sup) == 1 && sup); /* a superuser's flag the current one */
+    uint8_t flip[IMDBW_KEY];
+    memcpy(flip, kv.stored, sizeof flip), flip[7] ^= 1;
+    SOFT(imdbs_test_admit(s, kid, "k1", flip, kv.server, NULL) == 0); /* StoredKey alone */
+    memcpy(flip, kv.server, sizeof flip), flip[7] ^= 1;
+    SOFT(imdbs_test_admit(s, kid, "k1", kv.stored, flip, NULL) == 0); /* ServerKey alone */
+    SOFT(imdbs_test_admit(s, kid, "k1x", kv.stored, kv.server, NULL) == 0); /* the name alone */
+    SOFT(imdbs_test_admit(s, aid, "k1", kv.stored, kv.server, NULL) == 0); /* another role's id */
+    SOFT(imdbs_test_admit(s, 0xffffffu, "k1", kv.stored, kv.server, NULL) == 0); /* an id no login holds */
+    x = login("k1", "pw-k1b"); /* the hook's admissions left no place taken (role_conns 1) */
+    SOFT(x);
+    imdbc_close(x);
+    /* a superuser demoted between: admitted (its keys and name stand) as what it now is, not as its snapshot was */
+    rawlog h;
+    imdbs_counts c0, c1;
+    SOFT(rawlog_begin(&h, "boss"));
+    imdbs_counts_get(s, &c0);
+    SOFT(q1(a, "ALTER ROLE boss NOSUPERUSER", &r) == 0 && !r.nerr);
+    imdbs_counts_get(s, &c1);
+    SOFT(c1.logins_made > c0.logins_made);
+    SOFT(rawlog_finish(&h, "pw-boss") == IMDBW_VERDICT_OK);
+    uint8_t buf[4096];
+    imdbw_msg m;
+    SOFT(rawlog_frame(&h, &m, buf, sizeof buf) && m.type == IMDBW_SESSION);
+    imdbw_msg_free(&m);
+    imdbw_buf b;
+    imdbw_buf_init(&b);
+    imdbw_msg ls = {.type = IMDBW_SESSIONS};
+    imdbw_msg_put(&b, &ls, NULL);
+    SOFT(!b.err && write(h.fd, b.p, b.len) == (ssize_t)b.len);
+    imdbw_buf_free(&b);
+    /* a role's list: its own role's sessions alone (this one), never admin's: a superuser's would hold both */
+    SOFT(rawlog_frame(&h, &m, buf, sizeof buf) && m.type == IMDBW_SESSIONS_LIST && m.nsess == 1);
+    imdbw_msg_free(&m);
+    close(h.fd);
+    imdbc_close(a);
+    unserve(db, s);
+}
 /* The SESSION frame (§4): every login's first frame is the session's own id. Three logins: ids distinct and in their
  * order, each the id SESSIONS lists it by (a superuser's list all three, a role's its own role's alone); a login refused
  * after its verdict gets no SESSION, its ERROR first (connect reports it: refused_after_login); a login while a group
@@ -5292,6 +5493,7 @@ const test_case server_tests[] = {
     {"server_closed_reason", t_server_closed_reason},
     {"server_session_frame", t_server_session_frame},
     {"server_client_session", t_client_session},
+    {"server_login_current", t_server_login_current},
     {"server_tcp_closed_reason", t_server_closed_reason_tcp},
     {"server_refused_slots", t_server_refused_slots},
     {"server_res_spill", t_server_res_spill},

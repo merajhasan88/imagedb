@@ -347,6 +347,10 @@ bool imdb_pin_name_valid(const char *name);
 /* objects/ of an open database, and one object read whole and checked against its name. */
 int imdb_lake_objects_open(imdb_db *db, imdb_err *e);
 int imdb_lake_read_object(int ofd, const uint8_t h[32], const char *ext, uint8_t **out, size_t *len, imdb_err *e);
+/* Read and authenticate every chunk, then decode once using that same footer and buffer.
+ * The result owns its image. On failure *out is NULL; optional file_len is zero. */
+int imdb_lake_read_segment(int ofd, const uint8_t h[32], const imdb_schema_hist *hist, imdb_segment **out,
+                           size_t *file_len, imdb_err *e);
 
 /* ---- operations (primary) ------------------------------------------------- */
 /* Flush every memtable into segments and publish a manifest (CHECKPOINT op). */

@@ -240,6 +240,11 @@ static int authenticate(imdbc *c, uint8_t endpoint, uint8_t cb, const uint8_t bi
 static _Thread_local bool g_no_session; /* tests: connect returns at the verdict, the first frame left to the caller (a
                                           * refused login held open); this thread's alone */
 void imdbc_test_no_session(bool on) { g_no_session = on; }
+/* the 11-24 review: the login's reads (the challenge, the verdict, SESSION) bounded when the caller set no timeout, which it
+ * cannot before connect returns: 30 s, as the TLS handshake's */
+static _Thread_local uint32_t g_login_ms;
+void imdbc_test_login_ms(uint32_t ms) { g_login_ms = ms; }
+static uint32_t login_ms(void) { return g_login_ms ? g_login_ms : 30000u; }
 
 static int take_session(imdbc *c, imdb_err *e)
 {
@@ -300,8 +305,10 @@ int imdbc_connect(const char *path, const char *user, const char *pw, size_t pwl
     }
     uint8_t zero[IMDBW_KEY] = {0};
     int rc = nonblocking(c->fd, e);
+    c->timeout_ms = login_ms(); /* the login's bound (a new handle has none) */
     if (!rc) rc = authenticate(c, IMDBW_EP_UNIX, IMDBW_CB_NONE, zero, user, ulen, pw, pwlen, e);
     if (!rc) rc = take_session(c, e);
+    c->timeout_ms = 0; /* the handle's default: none (imdbc_set_timeout) */
     if (rc) {
         imdbc_close(c);
         return rc;
@@ -344,20 +351,20 @@ int imdbc_connect_tcp(const char *host, const char *port, const imdbc_tls *tls, 
     if (!rc) rc = imdbt_client_ctx(tls->ca_file, tls->pin, &c->tctx, e);
     if (!rc) rc = imdbt_new(c->tctx, c->fd, host, &c->tls, e);
     uint32_t keep = c ? c->timeout_ms : 0;
-    if (c && !c->timeout_ms) c->timeout_ms = 30000; /* the handshake's bound when the caller set none */
+    if (c && !c->timeout_ms) c->timeout_ms = login_ms(); /* the handshake's and the login's bound when the caller set none */
     while (!rc) { /* the handshake, the pin checked in it: before the hello (it names the role) leaves */
         int r = imdbt_handshake(c->tls, e);
         if (r == IMDB_OK) break;
         if (r != IMDBT_WANT_READ && r != IMDBT_WANT_WRITE) rc = r;
         else rc = c_wait(c, r, false, e);
     }
-    if (c) c->timeout_ms = keep;
     /* §8f: the exporter alone, the strongest binding, which OpenSSL always computes (tls-server-end-point is for drivers
      * whose platform's TLS lacks the exporter) */
     uint8_t binding[IMDBW_KEY];
     if (!rc && imdbt_binding(c->tls, binding)) rc = imdb_fail(e, IMDB_ERR_STATE, "TLS: the exporter");
     if (!rc) rc = authenticate(c, IMDBW_EP_TCP, IMDBW_CB_EXPORTER, binding, user, ulen, pw, pwlen, e);
     if (!rc) rc = take_session(c, e);
+    if (c) c->timeout_ms = keep;
     imdb_wipe(binding, sizeof binding);
     if (rc) {
         imdbc_close(c);

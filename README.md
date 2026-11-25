@@ -91,7 +91,9 @@ CHECKPOINT, COMPACT ... PURGE and ERASE are never refused, and an open always
 succeeds. `SHOW MEMORY` shows what it holds by kind. A replica (apply, follow) is never refused a commit its primary
 took: it checks the budget between commits and stops before the next one once past it, consistent (reopen it with a
 larger budget); the commit it takes is read whole before that check and may carry it past the budget, so the budget
-holds a replica to within one commit of it, not to a hard ceiling (the 2026-11-18 review).
+holds a replica to within one commit of it, not to a hard ceiling (the 2026-11-18 review). The budget is what the
+engine charges (its kinds in SHOW MEMORY), not the process's RSS: the allocator's slack, thread stacks and the
+server's own buffers are outside it (the 2026-11-24 review).
 
 A query (SELECT, joins included, and SHOW) has a hard memory limit: everything
 it allocates, its result, sort keys, groups and join pairs alike, is counted
@@ -1383,8 +1385,9 @@ SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'orders'
 - information_schema's tables, columns, views, table_constraints, key_column_usage, check_constraints,
   referential_constraints and sequences, and pg_catalog.pg_indexes, each with the columns tools read, named and meant as
   PostgreSQL 14's; in FROM and JOIN (a SELECT's, a nested one's, WITH's), by its last part (`tables.table_name`) or AS;
-  AS OF reads the catalog at that commit (a table in its last shape, as every read; a dropped view's name alone, its
-  text gone with its drop). Every table and view is in schema `public` (table_catalog `imagedb`): `public.t` names t
+  AS OF reads the catalog at that commit (a table that existed then, in its last shape, as every read: its columns and
+  indexes as they are now, never as they were at that commit; a dropped view's name alone, its text gone with its
+  drop). Every table and view is in schema `public` (table_catalog `imagedb`): `public.t` names t
   in a read and as the target of INSERT, UPDATE, DELETE and COPY (not yet in DDL). FROM takes an alias without AS
   (`FROM t x`). A view's query keeps format 1's grammar: its tables unqualified, its aliases with AS (the auditor and
   a format-1 binary re-bind every view's text), and no catalog view.

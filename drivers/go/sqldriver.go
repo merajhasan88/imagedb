@@ -260,13 +260,15 @@ func (s *sqlConn) Ping(ctx context.Context) error {
 }
 
 func (s *sqlConn) ResetSession(ctx context.Context) error {
-	if s.c.failed() != nil {
+	if !s.IsValid() {
 		return driver.ErrBadConn
 	}
 	return nil
 }
 
-func (s *sqlConn) IsValid() bool { return s.c.failed() == nil }
+// Raw SQL can leave a transaction open outside database/sql's Tx tracking.
+// Closing its connection rolls it back; it must never be lent to a new borrower.
+func (s *sqlConn) IsValid() bool { return s.c.failed() == nil && s.c.TxState() == wire.Idle }
 
 // CheckNamedValue takes every parameter ToValue takes (typed NULLs, Decimal, UUID, Date, ...), converted here once.
 func (s *sqlConn) CheckNamedValue(nv *driver.NamedValue) error {

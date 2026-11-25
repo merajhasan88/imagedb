@@ -338,18 +338,20 @@ static void logins_publish(imdbs *s, bool force)
 {
     if (!force && s->db->role_gen == s->role_gen) return;
     logins *l = logins_make(s->db, s->db->mem_limit != 0); /* NULL: none may log in until the next change (fail closed) */
+    /* Publish and update admitted sessions as one operation with respect to admit_current.
+     * Readers which only copy a snapshot take lmu alone. No network I/O under either lock. */
+    pthread_mutex_lock(&s->mu);
     pthread_mutex_lock(&s->lmu);
     logins *old = s->lg;
     s->lg = l;
     s->role_gen = s->db->role_gen;
     pthread_mutex_unlock(&s->lmu);
-    logins_put(s, old);
-    pthread_mutex_lock(&s->mu);
     s->n.logins_made++;
     for (conn *c = s->conns; c; c = c->next) /* N1e stage two: the shares follow a role's attributes now (this thread
                                                * owns the catalog) */
         if (c->role) c->super = imdb_role_superuser(&s->db->rc, c->role);
     pthread_mutex_unlock(&s->mu);
+    logins_put(s, old);
 }
 
 /* ---- a role's tally (N1e stage two; under mu) ---- */
@@ -1658,9 +1660,26 @@ static bool handshake(conn *c, uint64_t deadline)
 /* a login whose proof is good, admitted (under the lock it takes): a role's connections at once and the slots kept for
  * superusers (N1e stage two: past either, refused after its verdict: c->refuse), its role's tally, the role its session
  * acts as. Before its verdict is written (2b-2b), so whatever the client does on reading it finds the session listed */
-static void admit(imdbs *s, conn *c, uint32_t rid, bool super)
+static bool admit_current(imdbs *s, conn *c, uint32_t rid, const char *name,
+                          const uint8_t stored[IMDBW_KEY], const uint8_t server_key[IMDBW_KEY])
 {
     pthread_mutex_lock(&s->mu);
+    /* The proof used a previous snapshot. Revalidate just this login, not an unrelated
+     * role's change. logins_make preserves the role catalog's ascending id order. */
+    const logins *l = s->lg; /* cannot be replaced while mu is held */
+    uint32_t lo = 0, hi = l ? l->n : 0;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (l->e[mid].id < rid) lo = mid + 1;
+        else hi = mid;
+    }
+    if (!l || lo == l->n || l->e[lo].id != rid || strcmp(l->e[lo].name, name) ||
+        !imdb_ct_eq(l->e[lo].v.stored, stored, IMDBW_KEY) ||
+        !imdb_ct_eq(l->e[lo].v.server, server_key, IMDBW_KEY)) {
+        pthread_mutex_unlock(&s->mu);
+        return false; /* the ordinary auth refusal; never enter a role tally */
+    }
+    bool super = l->e[lo].super;
     if (!super) {
         uint32_t mine = 0, cap = s->o.role_conns == IMDBS_NONE ? UINT32_MAX : s->o.role_conns ? s->o.role_conns : 32;
         uint32_t maxc = s->o.max_conns ? s->o.max_conns : 256;
@@ -1681,6 +1700,26 @@ static void admit(imdbs *s, conn *c, uint32_t rid, bool super)
         c->login_ns = imdb_mono_ns(); /* N1e stage two: SESSIONS' age */
     }
     pthread_mutex_unlock(&s->mu);
+    return true; /* a correct, current login; a capacity refusal is still reported separately */
+}
+
+/* tests (the 11-24 review's checks/admission.c, in the suite): admit_current on a connection of the test's own (never in
+ * the list) against the server's logins as they stand: 1 admitted (its superuser flag in *super), 2 proven but refused for
+ * capacity, 0 the refusal; its tally left at once (under mu, as reap leaves it) */
+int imdbs_test_admit(imdbs *s, uint32_t rid, const char *name, const uint8_t stored[IMDBW_KEY],
+                     const uint8_t server_key[IMDBW_KEY], bool *super)
+{
+    conn *c = imdbw_alloc(1, sizeof *c);
+    if (!c) return -1;
+    c->s = s, c->fd = -1, c->wake[0] = c->wake[1] = -1;
+    bool ok = admit_current(s, c, rid, name, stored, server_key);
+    int rc = !ok ? 0 : c->refuse ? 2 : 1;
+    if (super) *super = c->super;
+    pthread_mutex_lock(&s->mu);
+    if (c->tal) tal_leave(c);
+    pthread_mutex_unlock(&s->mu);
+    imdbw_free(c);
+    return rc;
 }
 
 /* §3, §4: the hello's head (a later version answered with ours, then closed), the hello, the challenge (a known role's
@@ -1740,7 +1779,6 @@ static bool authenticate(conn *c)
         memset(server_key, 0xa5, sizeof server_key);
     }
     uint32_t rid = lo ? lo->id : 0;
-    bool super = lo && lo->super;
     logins_put(s, l); /* the keys are copied: the snapshot may go */
     bool ok = !imdb_random(ch.nonce, sizeof ch.nonce, &e) && !imdbw_challenge_put(&ch, chb) &&
               !write_full(c, chb, sizeof chb, deadline) && !read_full(c, proof, sizeof proof, deadline);
@@ -1748,8 +1786,7 @@ static bool authenticate(conn *c)
     if (ok) {
         imdbw_auth_message(c->tls ? IMDBW_EP_TCP : IMDBW_EP_UNIX, hello, chb, binding, am);
         bool proven = imdbw_scram_server(stored, server_key, am, proof, sig);
-        ok = proven && lo && !cb_refused;
-        if (ok) admit(s, c, rid, super); /* 2b-2b: before its verdict leaves (a client that reads it, then lists, sees itself) */
+        ok = proven && rid != 0 && !cb_refused && admit_current(s, c, rid, h.user, stored, server_key);
         pthread_mutex_lock(&s->mu);
         if (ok) {
             s->n.logins++;

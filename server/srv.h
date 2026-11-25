@@ -179,6 +179,10 @@ uint64_t imdbs_fds_needed(const imdbs_opts *o);
 int imdbs_cert_days(const imdbs *s);
 /* N1d, tests: each COPY TO write of a statement but its first waits ms first (0: none): output that comes slowly */
 void imdbs_test_copy_hold(uint32_t ms);
+/* tests (the 11-24 review): admit_current on a connection of the test's own against the logins as they stand: 1 admitted (its
+ * superuser flag in *super), 2 proven but refused for capacity, 0 the refusal; its tally left at once */
+int imdbs_test_admit(imdbs *s, uint32_t rid, const char *name, const uint8_t stored[IMDBW_KEY], const uint8_t server_key[IMDBW_KEY],
+                     bool *super);
 /* tests: a connection's thread sleeps ms after a wake, then polls again (0: none): the KILL race made deterministic */
 void imdbs_test_wake_hold(uint32_t ms);
 /* tests: once, the thread of connection conn (a SESSIONS id; 0: none, and any hold released) holds as it takes its next

@@ -1635,23 +1635,7 @@ static void lake_item(void *ctx, size_t i)
     const vtab *vt = &L->x->t[it->table];
     const vsnap_tab *st = &L->x->at_s.t[it->table];
     uint64_t S = L->m->seq;
-    uint8_t *sb;
-    size_t sl;
-    if ((it->rc = imdb_lake_read_object(L->ofd, mt->seg[it->k].seg, ".seg", &sb, &sl, e))) return;
-    uint8_t *al = imdb_alloc_aligned(1, sl, e);
-    if (!al) {
-        imdb_free(sb);
-        it->rc = e->code;
-        return;
-    }
-    memcpy(al, sb, sl);
-    imdb_free(sb);
-    /* F5b: imdb_lake_read_object authenticated it (its tail against its name, its frame, each chunk against
-     * imagedb.chunks), as every load does */
-    if ((it->rc = imdb_segment_parse_h(&vt->hist, al, sl, mt->seg[it->k].seg, &it->g, e))) { /* read by its name */
-        imdb_free(al);
-        return;
-    }
+    if ((it->rc = imdb_lake_read_segment(L->ofd, mt->seg[it->k].seg, &vt->hist, &it->g, NULL, e))) return;
     imdb_segment *g = it->g;
     imdb_segimg *gi = imdb_seg_pin(NULL, g, e); /* VERIFY's own parse: apart from any table, resident */
     if (!gi) {
@@ -2295,25 +2279,17 @@ static int verify_seed(imdb_db *db, vctx *x, imdb_err *e)
         }
     }
     x->boundary = fm.boundary;
-    uint8_t *mb = NULL, *sb = NULL;
-    size_t ml = 0, sl = 0;
+    uint8_t *mb = NULL;
+    size_t ml = 0;
     int ofd = rc ? -1 : imdb_open_dir_at(db->dirfd, "objects", e);
     if (!rc && ofd < 0) rc = e->code;
     if (!rc && !(rc = imdb_lake_read_object(ofd, db->lake_manifest, ".man", &mb, &ml, e))) rc = imdb_manifest_parse(mb, ml, &m, e);
     for (uint32_t ti = 0; !rc && ti < m.nt && ti < fm.nt; ti++) { /* a table made past F holds no row begun by F */
         vtab *t = &x->t[ti];
         for (uint32_t k = 0; !rc && k < m.t[ti].nseg; k++) {
-            if ((rc = imdb_lake_read_object(ofd, m.t[ti].seg[k].seg, ".seg", &sb, &sl, e))) break;
-            uint8_t *al = imdb_alloc_aligned(1, sl, e);
             imdb_segment *g = NULL;
-            if (!al) rc = e->code;
-            else memcpy(al, sb, sl);
-            imdb_free(sb);
-            sb = NULL;
-            /* F1: by the current manifest's history, which holds every version its segments name (F's history and
-             * any ALTER since; the positions are F's own): the model at F has F's alone */
-            /* F5b: authenticated by imdb_lake_read_object (above) */
-            if (!rc && (rc = imdb_segment_parse_h(&m.t[ti].hist, al, sl, m.t[ti].seg[k].seg, &g, e))) imdb_free(al);
+            /* Use the current manifest's full schema history, including changes since F. */
+            if ((rc = imdb_lake_read_segment(ofd, m.t[ti].seg[k].seg, &m.t[ti].hist, &g, NULL, e))) break;
             imdb_segimg *gi = rc ? NULL : imdb_seg_pin(NULL, g, e); /* its own parse: apart from any table, resident */
             /* the ends its deletion vector records at or before F: a seed's floor is its snapshot, whose lake still
              * holds history (a RETIRE's has dropped all of it); later ends are the replay's */

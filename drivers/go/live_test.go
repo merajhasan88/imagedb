@@ -984,3 +984,60 @@ func TestLiveSQLCancel(t *testing.T) {
 		t.Fatalf("%d connections: the cancelled one was dropped", s.OpenConnections)
 	}
 }
+
+// TestLiveSQLPool (the 11-24 review): a borrower's raw BEGIN on a dedicated connection never reaches the next borrower.
+// database/sql asks IsValid when the connection comes back and ResetSession before it lends one; both say no for a READY
+// that is not idle, so the pool discards it (its transaction rolled back with its session) and the next borrower has a
+// session of its own, idle. An idle connection is kept: lent again, the same session.
+func TestLiveSQLPool(t *testing.T) {
+	live(t)
+	db, err := sql.Open("imagedb", fmt.Sprintf("imagedb://%s?user=%s&password=%s", env(t, "IMDB_A_SOCK"), env(t, "IMDB_USER"),
+		env(t, "IMDB_PASSWORD")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	ctx := context.Background()
+	state := func(c *sql.Conn) (uint64, int) {
+		var id uint64
+		var st int
+		if err := c.Raw(func(dc any) error {
+			x := dc.(*sqlConn).c
+			id, st = x.SessionID(), x.TxState()
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return id, st
+	}
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1, _ := state(c1)
+	if _, err := c1.ExecContext(ctx, "BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	if _, st := state(c1); st != wire.InTxn {
+		t.Fatalf("after a raw BEGIN: READY %d", st)
+	}
+	c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, st2 := state(c2)
+	if id2 == id1 || st2 != wire.Idle {
+		t.Fatalf("the next borrower: session %d (the first %d), READY %d: a transaction lent on", id2, id1, st2)
+	}
+	c2.Close()
+	c3, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id3, _ := state(c3); id3 != id2 {
+		t.Fatalf("an idle connection was not kept: session %d, then %d", id2, id3)
+	}
+	c3.Close()
+}

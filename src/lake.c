@@ -709,15 +709,14 @@ int imdb_segment_parse(const imdb_sver *v, uint8_t *b, size_t len, const uint8_t
     return seg_parse(v, b, len, &ft, known, out, e);
 }
 
-int imdb_segment_parse_h(const imdb_schema_hist *h, uint8_t *b, size_t len, const uint8_t known[32], imdb_segment **out,
-                         imdb_err *e)
+static int seg_parse_history_footer(const imdb_schema_hist *h, uint8_t *b, size_t len, const pq_footer *ft,
+                                    const uint8_t known[32], imdb_segment **out, imdb_err *e)
 {
     *out = NULL;
-    pq_footer ft;
-    int rc = seg_old_format(b, len, e);
-    if (rc || (rc = imdb_pq_footer(b, len, &ft, e)) || (rc = seg_old_pq(&ft, e))) return rc;
+    int rc = seg_old_pq(ft, e);
+    if (rc) return rc;
     uint32_t sl;
-    const uint8_t *sx = imdb_pq_kv(&ft, "imagedb.schema", &sl);
+    const uint8_t *sx = imdb_pq_kv(ft, "imagedb.schema", &sl);
     uint8_t want[32];
     if (!sx || sl != 64 || !unhex32(sx, want)) return imdb_fail(e, IMDB_ERR_CORRUPT, "segment: no schema version in its footer");
     uint32_t v = h->nvers;
@@ -727,7 +726,7 @@ int imdb_segment_parse_h(const imdb_schema_hist *h, uint8_t *b, size_t len, cons
             break;
         }
     if (v == h->nvers) return imdb_fail(e, IMDB_ERR_CORRUPT, "segment: schema hash mismatch");
-    rc = seg_parse(&h->vers[v], b, len, &ft, known, out, e);
+    rc = seg_parse(&h->vers[v], b, len, ft, known, out, e);
     if (rc) return rc;
     imdb_segment *g = *out;
     /* F1 stage 4: no row with values of a later version than its segment, or of a position it does not hold (a DROP
@@ -757,6 +756,16 @@ int imdb_segment_parse_h(const imdb_schema_hist *h, uint8_t *b, size_t len, cons
     g->img_->gver = g->img_->laid = v;
     if (v + 1 < h->nvers) seg_relayout(h, g->img_);
     return IMDB_OK;
+}
+
+int imdb_segment_parse_h(const imdb_schema_hist *h, uint8_t *b, size_t len, const uint8_t known[32], imdb_segment **out,
+                         imdb_err *e)
+{
+    *out = NULL;
+    pq_footer ft;
+    int rc = seg_old_format(b, len, e);
+    if (rc || (rc = imdb_pq_footer(b, len, &ft, e))) return rc;
+    return seg_parse_history_footer(h, b, len, &ft, known, out, e);
 }
 
 static void segcol_get(const imdb_column *col, const imdb_segcol *sc, uint32_t row, imdb_value *v)
@@ -3506,25 +3515,45 @@ void imdb_seg_set_end(imdb_table *t, const imdb_version *v, uint64_t end)
 
 /* ---- verification of the on-disk lake ------------------------------------------- */
 
-static int read_obj(int ofd, const uint8_t h[32], const char *ext, uint8_t **out, size_t *len, imdb_err *e)
+/* Keep the authenticated footer together with the aligned buffer it borrows. */
+static int read_seg_bytes(int ofd, const uint8_t h[32], uint8_t **out, size_t *len, pq_footer *ft, imdb_err *e)
 {
     char name[80];
-    obj_name(h, ext, name);
-    /* A segment parser takes ownership of this buffer. Read directly into its
-     * final aligned allocation, avoiding a second full segment, copy and wipe. */
-    int rc = !strcmp(ext, ".seg") ? imdb_read_file_aligned_at(ofd, name, out, len, IMDB_MAX_OBJECT, e)
-                                 : imdb_read_file_at(ofd, name, out, len, IMDB_MAX_OBJECT, e);
+    obj_name(h, ".seg", name);
+    int rc = imdb_read_file_aligned_at(ofd, name, out, len, IMDB_MAX_OBJECT, e);
     if (rc) return rc;
-    if (!strcmp(ext, ".seg")) { /* F5b: its tail hashed before its footer is parsed, its frame, each chunk on the pool */
-        pq_footer ft;
-        imdb_err ea = {0};
-        if ((rc = imdb_pq_authenticate(*out, *len, h, &ft, &ea))) {
-            imdb_free(*out);
-            *out = NULL;
-            return imdb_fail(e, rc, "lake: segment %s: %s", name, ea.msg);
-        }
-        return IMDB_OK;
+    imdb_err ea = {0};
+    if ((rc = imdb_pq_authenticate(*out, *len, h, ft, &ea))) {
+        imdb_free(*out);
+        *out = NULL;
+        return imdb_fail(e, rc, "lake: segment %s: %s", name, ea.msg);
     }
+    return IMDB_OK;
+}
+
+int imdb_lake_read_segment(int ofd, const uint8_t h[32], const imdb_schema_hist *hist, imdb_segment **out,
+                           size_t *file_len, imdb_err *e)
+{
+    uint8_t *b = NULL;
+    size_t n = 0;
+    pq_footer ft;
+    *out = NULL;
+    int rc = read_seg_bytes(ofd, h, &b, &n, &ft, e);
+    if (!rc && (rc = seg_parse_history_footer(hist, b, n, &ft, h, out, e))) imdb_free(b);
+    if (file_len) *file_len = rc ? 0 : n;
+    return rc;
+}
+
+static int read_obj(int ofd, const uint8_t h[32], const char *ext, uint8_t **out, size_t *len, imdb_err *e)
+{
+    if (!strcmp(ext, ".seg")) {
+        pq_footer ft;
+        return read_seg_bytes(ofd, h, out, len, &ft, e);
+    }
+    char name[80];
+    obj_name(h, ext, name);
+    int rc = imdb_read_file_at(ofd, name, out, len, IMDB_MAX_OBJECT, e);
+    if (rc) return rc;
     uint8_t got[32];
     imdb_sha256(*out, *len, got);
     if (memcmp(got, h, 32) != 0) {
@@ -3570,11 +3599,9 @@ static int seg_load_body(imdb_segcache *c, const imdb_table *t, imdb_segment *g,
         return imdb_fail(e, IMDB_ERR_STATE, "lake: a segment's image left memory before its objects were written");
     int ofd = open_objects(c->db, e);
     if (ofd < 0) return e->code;
-    uint8_t *sb = NULL;
     size_t sl = 0;
     imdb_segment *tmp = NULL;
-    int rc = read_obj(ofd, g->hash, ".seg", &sb, &sl, e);
-    if (!rc && (rc = imdb_segment_parse_h(&t->hist, sb, sl, g->hash, &tmp, e))) imdb_free(sb); /* read_obj checked it */
+    int rc = imdb_lake_read_segment(ofd, g->hash, &t->hist, &tmp, &sl, e);
     if (!rc && (tmp->nrows != g->nrows || tmp->table != g->table || tmp->vid_first != g->vid_first ||
                 tmp->vid_last != g->vid_last))
         rc = imdb_fail(e, IMDB_ERR_STATE, "lake: a segment read again differs from its descriptor");
@@ -3967,14 +3994,8 @@ static int load_table(imdb_db *db, int ofd, const imdb_manifest_tab *mt, uint32_
         t->capseg = mt->nseg;
     }
     for (uint32_t k = 0; k < mt->nseg; k++) {
-        uint8_t *sb;
-        size_t sl;
-        if (read_obj(ofd, mt->seg[k].seg, ".seg", &sb, &sl, e)) return e->code;
         imdb_segment *g;
-        if (imdb_segment_parse_h(&t->hist, sb, sl, mt->seg[k].seg, &g, e)) { /* read_obj checked the name */
-            imdb_free(sb);
-            return e->code;
-        }
+        if (imdb_lake_read_segment(ofd, mt->seg[k].seg, &t->hist, &g, NULL, e)) return e->code;
         g->pos = t->nseg; /* its place in the list (plan_install keeps it) */
         t->seg[t->nseg++] = g;
         seg_charge(t->segcache, g); /* the snapshot's images: the open's end trims them to the budget */

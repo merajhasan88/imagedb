@@ -380,19 +380,14 @@ static int dead_rows(imdb_db *db, imdb_table *t, const imdb_manifest_seg *ms, in
         imdb_op_leave(db);
         if (!gi) rc = e->code;
     } else if (!g) { /* a segment of the older generation alone: its own parse, apart from the table */
-        uint8_t *sb = NULL;
-        size_t sl = 0;
         imdb_segment *x = NULL;
-        if (!(rc = imdb_lake_read_object(ofd, ms->seg, ".seg", &sb, &sl, e)) &&
-            !(rc = imdb_segment_parse_h(&t->hist, sb, sl, ms->seg, &x, e))) {
+        if (!(rc = imdb_lake_read_segment(ofd, ms->seg, &t->hist, &x, NULL, e))) {
             db->ice_reads++;
             const imdb_segimg *xi = imdb_seg_pin(NULL, x, e);
             if (!xi) rc = e->code;
             for (uint32_t i = 0; xi && i < x->nrows; i++)
                 if (xi->flags[i]) p[k++] = i;
             imdb_segment_free(x); /* it owns the bytes now */
-        } else {
-            imdb_free(sb);
         }
     }
     if (rc) {

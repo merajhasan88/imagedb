@@ -24,7 +24,9 @@ typedef struct imdbc_stmt {
 
 /* the server's socket, a role's name and password (the caller's bytes: never a file this library reads); IMDB_ERR_AUTH
  * for a refusal (an unknown name and a wrong password alike), IMDB_ERR_UNSUPPORTED when the server speaks a later
- * version only */
+ * version only; each of the login's waits (the hello to its SESSION, both transports) is bounded by 30 s,
+ * an IMDB_ERR_IO past it (a server stalled mid-login, or one older than SESSION, never hangs a caller who cannot yet set
+ * a timeout) */
 int imdbc_connect(const char *socket_path, const char *user, const char *password, size_t pwlen, imdbc **out, imdb_err *e);
 /* N1c: TCP with TLS 1.3 (ALPN imdbwir1): tls names the CA file (the host checked against the certificate's
  * subjectAltName: a name, or an address literal) or a pin (the server key's SPKI SHA-256, imagedb-server cert prints
@@ -70,6 +72,8 @@ uint64_t imdbc_session_id(const imdbc *c);
 /* tests: connect returns at the verdict, leaving the first frame (SESSION, or a refused login's ERROR) to imdbc_next;
  * the calling thread's connects alone */
 void imdbc_test_no_session(bool on);
+/* tests: the login's bound in milliseconds (0: the 30 s default); the calling thread's connects alone */
+void imdbc_test_login_ms(uint32_t ms);
 /* a bound on each wait for a reply's bytes (0: none, the default): past it imdbc_next fails with IMDB_ERR_IO, the
  * connection then unusable (a frame may be part read) */
 void imdbc_set_timeout(imdbc *c, uint32_t ms);
