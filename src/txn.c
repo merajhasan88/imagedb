@@ -252,7 +252,7 @@ static void close_txn(imdb_db *db, imdb_txn *x)
     x->sps = NULL;
     x->nsps = x->capsps = 0;
     unlink_txn(db, x);
-    x->open = x->started = x->doomed = false;
+    x->open = x->started = x->doomed = x->err_abort = false;
 }
 
 void imdb_txn_rollback(imdb_db *db, imdb_txn *x)
@@ -502,7 +502,7 @@ int imdb_txn_savepoint(imdb_db *db, imdb_txn *x, const char *name, imdb_err *e)
 
 int imdb_txn_rollback_to(imdb_db *db, imdb_txn *x, const char *name, imdb_err *e)
 {
-    if (live_txn(x, e)) return e->code;
+    if (live_txn(x, e)) return e->code; /* a doomed one stays doomed: an aborted block (err_abort, apart) recovered below */
     int k = find_sp(x, name, e);
     if (k < 0) return e->code;
     uint32_t pos = x->sps[k].pos;
@@ -521,6 +521,7 @@ int imdb_txn_rollback_to(imdb_db *db, imdb_txn *x, const char *name, imdb_err *e
         if (!x->nops) release_ops(x); /* an empty list holds no array: entering then skips swap_in */
     }
     x->nsps = (uint32_t)k + 1; /* later savepoints go; this one stays */
+    x->err_abort = false; /* N2a slice 1: PostgreSQL's aborted block, recovered (its failed statement was undone alone) */
     return IMDB_OK;
 }
 

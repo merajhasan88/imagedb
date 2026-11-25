@@ -1,0 +1,531 @@
+/* N2a slice 1: server/pgfe.c, the PostgreSQL protocol's pieces apart from the server: each type's text output against
+ * PostgreSQL 14's (the libpq smoke in build/oracle holds them to a running PostgreSQL), the OIDs and tags, the startup's
+ * every rule, SCRAM against RFC 7677's exchange, and both streams fed in pieces of every size. */
+#include <string.h>
+
+#include "../../server/pgfe.h"
+#include "../../src/scram.h"
+#include "../../src/sql.h"
+#include "../../src/sql_internal.h"
+#include "test.h"
+
+static void text_is(const imdbw_value *v, const char *want, int line)
+{
+    imdbw_buf b;
+    imdbw_buf_init(&b);
+    pgfe_text(v, &b);
+    if (b.err || b.len != strlen(want) || memcmp(b.p, want, b.len)) {
+        char m[300];
+        snprintf(m, sizeof m, "line %d: %.*s, want %s", line, (int)b.len, b.p ? (const char *)b.p : "", want);
+        test_fail(__FILE__, line, m);
+    }
+    imdbw_buf_free(&b);
+}
+#define TXT(v, w) text_is(&(v), (w), __LINE__)
+
+static imdbw_value iv(uint8_t t) { return (imdbw_value){.type = t}; }
+
+static void t_pgfe_text(void)
+{
+    imdbw_value v = iv(IMDBW_T_INT64);
+    v.i = INT64_MIN, TXT(v, "-9223372036854775808");
+    v.i = 42, TXT(v, "42");
+    v = iv(IMDBW_T_BOOL), v.i = 1, TXT(v, "t");
+    v.i = 0, TXT(v, "f");
+    static const struct { double d; const char *t; } fl[] = {
+        {1.5, "1.5"}, {0.1, "0.1"}, {-0.5, "-0.5"}, {100, "100"}, {1e15, "1e+15"}, {123456789012345.0, "123456789012345"},
+        {1e-5, "1e-05"}, {0.0001, "0.0001"}, {1e300, "1e+300"}, {0, "0"}, {1.0 / 3, "0.3333333333333333"}, {2.5e-310, "2.5e-310"},
+        {-1e100, "-1e+100"}, {12345.678, "12345.678"},
+    };
+    for (size_t i = 0; i < sizeof fl / sizeof *fl; i++) {
+        v = iv(IMDBW_T_FLOAT64);
+        memcpy(&v.f, &fl[i].d, 8);
+        TXT(v, fl[i].t);
+    }
+    v = iv(IMDBW_T_DECIMAL), v.scale = 2, v.d = 150, TXT(v, "1.50");
+    v.d = -7, TXT(v, "-0.07");
+    v.d = 0, TXT(v, "0.00");
+    v.scale = 0, v.d = (__int128)1 << 100, TXT(v, "1267650600228229401496703205376");
+    v.scale = 37, v.d = 5, TXT(v, "0.0000000000000000000000000000000000005");
+    v = iv(IMDBW_T_TIMESTAMP), v.i = 1764000000000000LL, TXT(v, "2025-11-24 16:00:00");
+    v.i = 500000, TXT(v, "1970-01-01 00:00:00.5");
+    v.i = -1, TXT(v, "1969-12-31 23:59:59.999999");
+    v.i = -62135596800000000LL, TXT(v, "0001-01-01 00:00:00");
+    v = iv(IMDBW_T_TIMESTAMPTZ), v.i = 1764000000123000LL, TXT(v, "2025-11-24 16:00:00.123+00");
+    v = iv(IMDBW_T_DATE), v.day = 0, TXT(v, "1970-01-01");
+    v.day = 11016, TXT(v, "2000-02-29");
+    v.day = -719162, TXT(v, "0001-01-01");
+    v.day = 2932896, TXT(v, "9999-12-31");
+    v = iv(IMDBW_T_TIME), v.i = 0, TXT(v, "00:00:00");
+    v.i = 86399999999LL, TXT(v, "23:59:59.999999");
+    v.i = 3723000000LL, TXT(v, "01:02:03");
+    static const uint8_t u16[16] = {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0, 1, 2, 3, 4, 5, 6, 7};
+    v = iv(IMDBW_T_UUID), v.s = u16, v.len = 16, TXT(v, "12345678-9abc-def0-0001-020304050607");
+    v = iv(IMDBW_T_BYTEA), v.s = (const uint8_t *)"\x00\xff", v.len = 2, TXT(v, "\\x00ff");
+    v.len = 0, TXT(v, "\\x");
+    v = iv(IMDBW_T_TEXT), v.s = (const uint8_t *)"h\xc3\xa9", v.len = 3, TXT(v, "h\xc3\xa9");
+    static const struct { int32_t mon, day; int64_t us; const char *t; } ivs[] = {
+        {0, 1, 0, "1 day"}, {0, -1, 7200000000LL, "-1 days +02:00:00"}, {1, 0, 0, "1 mon"}, {2, 0, 0, "2 mons"},
+        {0, 0, 0, "00:00:00"}, {-14, 0, 0, "-1 years -2 mons"}, {11, 0, 0, "11 mons"}, {0, 0, -14706000000LL, "-04:05:06"},
+        {0, 1, -14706000000LL, "1 day -04:05:06"}, {0, -1, 14706000000LL, "-1 days +04:05:06"}, {0, 0, 90000000000LL, "25:00:00"},
+        {0, 0, 1500000, "00:00:01.5"}, {14, 3, 14706000000LL, "1 year 2 mons 3 days 04:05:06"}, {-1, 1, 0, "-1 mons +1 day"},
+    };
+    for (size_t i = 0; i < sizeof ivs / sizeof *ivs; i++) {
+        v = iv(IMDBW_T_INTERVAL), v.mon = ivs[i].mon, v.day = ivs[i].day, v.i = ivs[i].us;
+        TXT(v, ivs[i].t);
+    }
+}
+
+static void t_pgfe_oids_tags(void)
+{
+    static const struct { uint8_t type; uint16_t prec, scale; uint32_t oid; int16_t size; int32_t typmod; } k[] = {
+        {IMDBW_T_INT64, 0, 0, 20, 8, -1},    {IMDBW_T_INT64, 16, 0, 21, 2, -1},  {IMDBW_T_INT64, 32, 0, 23, 4, -1},
+        {IMDBW_T_FLOAT64, 0, 0, 701, 8, -1}, {IMDBW_T_BOOL, 0, 0, 16, 1, -1},    {IMDBW_T_TEXT, 0, 0, 25, -1, -1},
+        {IMDBW_T_TEXT, 8, 0, 1043, -1, 12},  {IMDBW_T_DECIMAL, 10, 2, 1700, -1, (10 << 16 | 2) + 4},
+        {IMDBW_T_DECIMAL, 0, 0, 1700, -1, -1}, {IMDBW_T_TIMESTAMP, 0, 0, 1114, 8, -1}, {IMDBW_T_TIMESTAMPTZ, 0, 0, 1184, 8, -1},
+        {IMDBW_T_DATE, 0, 0, 1082, 4, -1},   {IMDBW_T_TIME, 0, 0, 1083, 8, -1},  {IMDBW_T_UUID, 0, 0, 2950, 16, -1},
+        {IMDBW_T_BYTEA, 0, 0, 17, -1, -1},   {IMDBW_T_INTERVAL, 0, 0, 1186, 16, -1}, {IMDBW_T_ENUM, 0, 0, 25, -1, -1},
+        {IMDBW_T_NONE, 0, 0, 25, -1, -1},
+    };
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
+        imdbw_col c;
+        memset(&c, 0, sizeof c);
+        c.type = k[i].type, c.precision = k[i].prec, c.scale = k[i].scale;
+        int16_t size;
+        int32_t typmod;
+        CHECK(pgfe_oid(&c, &size, &typmod) == k[i].oid && size == k[i].size && typmod == k[i].typmod);
+    }
+    static const struct { const char *verb; uint64_t n; const char *tag; } t[] = {
+        {"SELECT", 3, "SELECT 3"}, {"INSERT", 1, "INSERT 0 1"}, {"UPDATE", 0, "UPDATE 0"}, {"DELETE", 7, "DELETE 7"},
+        {"COPY", 12, "COPY 12"}, {"CREATE TABLE", 0, "CREATE TABLE"}, {"BEGIN", 0, "BEGIN"}, {"", 0, ""},
+    };
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        char out[64];
+        pgfe_tag(t[i].verb, t[i].n, out, sizeof out);
+        CHECK(!strcmp(out, t[i].tag));
+    }
+    for (int kind = 1; kind < ST__END; kind++) { /* every statement kind has its verb, an empty one an empty statement's alone */
+        const char *vb = imdb_stmt_verb(kind);
+        CHECK(vb && (!!vb[0] || kind == ST_EMPTY));
+    }
+    CHECK(!imdb_stmt_verb(0) && !imdb_stmt_verb(ST__END));
+}
+
+/* a startup packet's bytes after its length word */
+static size_t startup(uint8_t *p, uint32_t code, const char *const *kv, size_t n)
+{
+    size_t o = 0;
+    p[o++] = (uint8_t)(code >> 24), p[o++] = (uint8_t)(code >> 16), p[o++] = (uint8_t)(code >> 8), p[o++] = (uint8_t)code;
+    for (size_t i = 0; i < n; i++) {
+        memcpy(p + o, kv[i], strlen(kv[i]) + 1);
+        o += strlen(kv[i]) + 1;
+    }
+    p[o++] = 0;
+    return o;
+}
+
+static void t_pgfe_startup(void)
+{
+    uint8_t p[512];
+    pgfe_startup st;
+    imdb_err e = {0};
+    static const char *const ok[] = {"user", "alice", "database", "imagedb", "application_name", "psql", "client_encoding", "UTF8",
+                                     "DateStyle", "ISO"};
+    size_t n = startup(p, PGFE_PROTO_30, ok, 10);
+    CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e) == 0 && !strcmp(st.user, "alice") && !strcmp(st.database, "imagedb") &&
+          !strcmp(st.application_name, "psql"));
+    uint8_t q[16] = {0x04, 0xd2, 0x16, 0x2f};
+    CHECK(pgfe_startup_get(q, 4, &st, &e) == 0 && st.code == PGFE_SSL_REQUEST);
+    uint8_t c[12] = {0x04, 0xd2, 0x16, 0x2e, 0, 0, 0, 7, 0xde, 0xad, 0xbe, 0xef};
+    CHECK(pgfe_startup_get(c, 12, &st, &e) == 0 && st.code == PGFE_CANCEL_REQUEST && st.cancel_pid == 7 && st.cancel_key == 0xdeadbeefu);
+    static const char *const bad[][4] = {
+        {"database", "x", NULL, NULL},          /* no user */
+        {"user", "", NULL, NULL},               /* an empty user */
+        {"user", "a", "user", "b"},             /* a name twice */
+        {"user", "a", "client_encoding", "LATIN1"}, {"user", "a", "options", "-c x=1"}, {"user", "a", "replication", "true"},
+        {"user", "a", "_pq_.x", "1"},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        size_t k = bad[i][2] ? 4 : 2;
+        n = startup(p, PGFE_PROTO_30, bad[i], k);
+        imdb_err eb = {0};
+        CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &eb) != 0);
+    }
+    n = startup(p, PGFE_PROTO_30, ok, 2);
+    imdb_err eb = {0};
+    CHECK(pgfe_startup_get(p, (uint32_t)n - 1, &st, &eb) != 0); /* not ended by its NUL */
+    p[n] = 'x';
+    CHECK(pgfe_startup_get(p, (uint32_t)n + 1, &st, &eb) != 0); /* a byte past its end */
+    n = startup(p, 0x00020000, ok, 2);
+    CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &eb) == IMDB_ERR_UNSUPPORTED); /* protocol 2 */
+    CHECK(pgfe_startup_get(q, 8, &st, &eb) != 0);                               /* a request with trailing bytes */
+    CHECK(pgfe_startup_get(p, PGFE_STARTUP_MAX, &st, &eb) != 0);                 /* past the bound */
+}
+
+/* a SASLInitialResponse's body: the mechanism, its NUL, the message's length, the message */
+static size_t sasl_init(uint8_t *out, const char *mech, const char *msg)
+{
+    size_t o = strlen(mech) + 1, n = strlen(msg);
+    memcpy(out, mech, o);
+    out[o] = (uint8_t)(n >> 24), out[o + 1] = (uint8_t)(n >> 16), out[o + 2] = (uint8_t)(n >> 8), out[o + 3] = (uint8_t)n;
+    memcpy(out + o + 4, msg, n);
+    return o + 4 + n;
+}
+
+/* RFC 7677 §3's exchange: user "user", password "pencil", the client's nonce and the server's, salt and 4096 iterations */
+static void t_pgfe_scram(void)
+{
+    imdb_err e = {0};
+    imdb_scram v;
+    uint8_t salt[16];
+    static const uint8_t salt_b[] = {0x5b, 0x6d, 0x99, 0x68, 0x9d, 0x12, 0x35, 0x8e, 0xec, 0xa0, 0x4b, 0x14, 0x12, 0x36, 0xfa, 0x81};
+    memcpy(salt, salt_b, 16); /* W22ZaJ0SNY7soEsUEjb6gQ== */
+    CHECK(imdb_scram_make("pencil", 6, 4096, salt, 16, &v, &e) == 0);
+    uint8_t first[256];
+    size_t fn = sasl_init(first, "SCRAM-SHA-256", "n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
+    pgfe_scram st;
+    CHECK(pgfe_scram_first(&st, first, fn, salt, 16, 4096, &e) == 0);
+    /* the RFC's server nonce in this exchange's place (the server's own is fresh) */
+    snprintf(st.nonce, sizeof st.nonce, "%s", "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0");
+    st.flen = (size_t)snprintf(st.first, sizeof st.first, "r=%s,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", st.nonce);
+    static const char fin[] = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+    bool proven = false;
+    char sfinal[64];
+    CHECK(pgfe_scram_final(&st, (const uint8_t *)fin, sizeof fin - 1, v.stored, v.server, &proven, sfinal, &e) == 0 && proven);
+    CHECK(!strcmp(sfinal, "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="));
+    /* a wrong proof (one character): parsed, not proven */
+    char bad[sizeof fin];
+    memcpy(bad, fin, sizeof fin);
+    bad[sizeof fin - 3] = bad[sizeof fin - 3] == 'Q' ? 'A' : 'Q';
+    imdb_err e2 = {0};
+    int rc = pgfe_scram_final(&st, (const uint8_t *)bad, sizeof fin - 1, v.stored, v.server, &proven, sfinal, &e2);
+    CHECK(rc != 0 || !proven); /* a changed last character may break the canonical encoding: refused either way */
+    /* the gs2 header's every refusal; the nonce's; trailing attributes */
+    static const char *const refused[][2] = {{"SCRAM-SHA-256", "p=tls-server-end-point,,n=,r=x"}, {"SCRAM-SHA-256", "n,a=x,n=,r=x"},
+                                             {"SCRAM-SHA-1", "n,,n=,r=abc"}, {"SCRAM-SHA-256", "n,,n=user,r=abc,m=xy"},
+                                             {"SCRAM-SHA-256", "n,,r=abc"}, {"SCRAM-SHA-256", "n,,n=user,r="}};
+    for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
+        imdb_err er = {0};
+        uint8_t m[256];
+        size_t mn = sasl_init(m, refused[i][0], refused[i][1]);
+        CHECK(pgfe_scram_first(&st, m, mn, salt, 16, 4096, &er) != 0);
+    }
+}
+
+/* both streams: a v3 Q and X in pieces of every size become one QUERY frame (its statements the splitter's) and a
+ * TERMINATE; IMDBWIR1 replies in pieces of every size become the v3 messages, the same bytes whatever the cut */
+static size_t v3_msg(uint8_t *p, char type, const void *body, uint32_t n)
+{
+    p[0] = (uint8_t)type;
+    uint32_t len = n + 4;
+    p[1] = (uint8_t)(len >> 24), p[2] = (uint8_t)(len >> 16), p[3] = (uint8_t)(len >> 8), p[4] = (uint8_t)len;
+    memcpy(p + 5, body, n);
+    return 5 + n;
+}
+
+static void t_pgfe_streams(void)
+{
+    static const char q[] = "SELECT 1; SELECT 'a;b' AS c -- x;\n; INSERT INTO t VALUES (1)";
+    uint8_t in[256];
+    size_t n = v3_msg(in, 'Q', q, sizeof q);
+    n += v3_msg(in + n, 'X', "", 0);
+    for (size_t piece = 1; piece <= n; piece++) {
+        pgfe *f = pgfe_new(7, 9, "alice", "t", false);
+        CHECK(f != NULL);
+        if (!f) return;
+        uint8_t got[4096];
+        size_t gl = 0;
+        for (size_t at = 0; at < n; at += piece) {
+            size_t k = piece < n - at ? piece : n - at;
+            while (k && !pgfe_in_room(f) && pgfe_in_pending(f)) gl += pgfe_in_take(f, got + gl, sizeof got - gl);
+            pgfe_in_feed(f, in + at, k);
+        }
+        while (pgfe_in_pending(f)) gl += pgfe_in_take(f, got + gl, sizeof got - gl);
+        CHECK(pgfe_in_closed(f) && !pgfe_failed(f));
+        /* the IMDBWIR1 frames: a QUERY of three statements (the splitter keeps a ; inside a literal and in a comment), a TERMINATE */
+        size_t at = 0;
+        int frames = 0;
+        while (at + IMDBW_HEAD <= gl) {
+            uint32_t len;
+            uint8_t type;
+            imdb_err e = {0};
+            CHECK(imdbw_head_get(got + at, false, &len, &type, &e) == 0);
+            imdbw_msg m;
+            memset(&m, 0, sizeof m);
+            CHECK(imdbw_msg_get(type, got + at + IMDBW_HEAD, len - 1, NULL, &m, &e) == 0);
+            if (frames == 0) CHECK(type == IMDBW_QUERY && m.ntexts == 3 && m.texts[1].len == 26); /* the -- x; a comment */
+            if (frames == 1) CHECK(type == IMDBW_TERMINATE);
+            imdbw_msg_free(&m);
+            at += IMDBW_HEAD + len - 1;
+            frames++;
+        }
+        CHECK(frames == 2 && at == gl);
+        pgfe_free(f);
+    }
+    /* outbound: SESSION, COLUMNS, ROWS, DONE, READY; then ERROR, READY */
+    imdbw_buf w;
+    imdbw_buf_init(&w);
+    imdbw_msg ses = {.type = IMDBW_SESSION, .sid = 7};
+    imdbw_msg_put(&w, &ses, NULL);
+    imdbw_col cols[2];
+    memset(cols, 0, sizeof cols);
+    snprintf(cols[0].name, sizeof cols[0].name, "id"), cols[0].type = IMDBW_T_INT64;
+    snprintf(cols[1].name, sizeof cols[1].name, "s"), cols[1].type = IMDBW_T_TEXT;
+    imdbw_msg cm = {.type = IMDBW_COLUMNS, .cols = cols, .ncols = 2};
+    imdbw_msg_put(&w, &cm, NULL);
+    imdbw_rows rw;
+    imdbw_rows_begin(&rw, &w, &cm);
+    imdbw_value a = {.type = IMDBW_T_INT64, .i = 5}, s = {.type = IMDBW_T_TEXT, .s = (const uint8_t *)"x", .len = 1};
+    imdbw_value nl = {.type = IMDBW_T_TEXT, .null = true};
+    imdbw_rows_value(&rw, &a), imdbw_rows_value(&rw, &s), imdbw_rows_value(&rw, &a), imdbw_rows_value(&rw, &nl);
+    imdbw_rows_end(&rw);
+    imdbw_msg dn = {.type = IMDBW_DONE, .status = {(const uint8_t *)"SELECT 2", 8}, .count = 2};
+    imdbw_msg_put(&w, &dn, NULL);
+    imdbw_msg rd = {.type = IMDBW_READY, .state = IMDBW_IN_TXN};
+    imdbw_msg_put(&w, &rd, NULL);
+    imdbw_text et = {(const uint8_t *)"no table zz", 11};
+    imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_NOTFOUND, .texts = &et, .ntexts = 1};
+    imdbw_msg_put(&w, &er, NULL);
+    imdbw_msg_put(&w, &rd, NULL);
+    CHECK(!w.err);
+    imdbw_buf want;
+    imdbw_buf_init(&want);
+    for (size_t piece = 1; piece <= w.len; piece++) {
+        pgfe *f = pgfe_new(7, 9, "alice", "t", false);
+        if (!f) break;
+        imdbw_buf out;
+        imdbw_buf_init(&out);
+        size_t at = 0;
+        while (at < w.len) {
+            size_t k = piece < w.len - at ? piece : w.len - at;
+            at += pgfe_out_feed(f, w.p + at, k);
+            size_t on;
+            const uint8_t *op = pgfe_out_peek(f, &on);
+            imdbw_put(&out, op, on);
+            pgfe_out_drop(f, on);
+        }
+        CHECK(!pgfe_failed(f) && !pgfe_out_pending(f));
+        if (piece == 1) {
+            imdbw_put(&want, out.p, out.len);
+        } else if (out.len != want.len || memcmp(out.p, want.p, out.len)) {
+            test_fail(__FILE__, __LINE__, "the v3 bytes depend on how the frames were cut");
+            piece = w.len;
+        }
+        imdbw_buf_free(&out);
+        pgfe_free(f);
+    }
+    /* the v3 messages, in order: 13 S (PostgreSQL 14's set), K, Z I, T, D, D, C "SELECT 2", Z T, E (C 42704), Z T */
+    static const char order[] = "SSSSSSSSSSSSSKZTDDCZEZ";
+    size_t at = 0, k = 0;
+    bool fine = true;
+    while (at + 5 <= want.len && k < sizeof order - 1) {
+        uint32_t len = (uint32_t)want.p[at + 1] << 24 | (uint32_t)want.p[at + 2] << 16 | (uint32_t)want.p[at + 3] << 8 | want.p[at + 4];
+        fine = fine && want.p[at] == (uint8_t)order[k];
+        if (want.p[at] == 'C') fine = fine && len == 13 && !memcmp(want.p + at + 5, "SELECT 2", 9);
+        if (want.p[at] == 'D' && k == 17) fine = fine && len == 4 + 2 + 4 + 1 + 4; /* 5, then NULL as -1 */
+        if (want.p[at] == 'E') fine = fine && memmem(want.p + at, len + 1, "C42704", 7) != NULL;
+        if (want.p[at] == 'Z') fine = fine && want.p[at + 5] == (k == 14 ? 'I' : 'T');
+        at += 1 + len, k++;
+    }
+    CHECK(fine && k == sizeof order - 1 && at == want.len);
+    imdbw_buf_free(&want);
+    imdbw_buf_free(&w);
+}
+
+
+/* slice 2b: the binary forms. PostgreSQL 14's own send bytes (pgx/pqbin's reference run: numeric_send, timestamp_send,
+ * date_send, time_send, interval_send, float8send, int2/4/8send, uuid_send, bytea and text) decoded to their values, and
+ * those values encoded back to the same bytes; every DECIMAL edge round-tripped; every refusal by its rule */
+static uint32_t unhex(const char *h, uint8_t *o)
+{
+    uint32_t n = 0;
+    for (; h[0] && h[1]; h += 2) {
+        unsigned v;
+        sscanf(h, "%2x", &v);
+        o[n++] = (uint8_t)v;
+    }
+    return n;
+}
+
+/* decoded as oid, then encoded back by a column of wire type wt (precision prec): the same bytes */
+static void bin_back(uint32_t oid, const char *hex, uint8_t wt, uint16_t prec, imdb_value *got, int line)
+{
+    uint8_t in[64];
+    uint32_t n = unhex(hex, in);
+    imdb_err e = {0};
+    char m[300];
+    if (pgfe_bin_param(oid, in, n, got, &e)) {
+        snprintf(m, sizeof m, "line %d: OID %u %s refused: %s", line, oid, hex, e.msg);
+        test_fail(__FILE__, line, m);
+        return;
+    }
+    imdbw_value w;
+    memset(&w, 0, sizeof w);
+    w.type = wt;
+    switch (got->type) {
+    case IMDB_T_DECIMAL: w.d = imdb_dec_value(got), w.scale = got->scale; break;
+    case IMDB_T_DATE: w.day = (int32_t)got->i; break;
+    case IMDB_T_INTERVAL: w.i = got->i, w.day = got->iv.day, w.mon = got->iv.mon; break;
+    case IMDB_T_UUID: case IMDB_T_BYTEA: case IMDB_T_TEXT: w.s = got->s, w.len = got->len; break;
+    case IMDB_T_FLOAT64: { /* the double's bits (the engine holds its key) */
+        uint64_t u;
+        u = (uint64_t)in[0] << 56 | (uint64_t)in[1] << 48 | (uint64_t)in[2] << 40 | (uint64_t)in[3] << 32 | (uint64_t)in[4] << 24 |
+            (uint64_t)in[5] << 16 | (uint64_t)in[6] << 8 | in[7];
+        w.f = u;
+        break;
+    }
+    default: w.i = got->i; break;
+    }
+    imdbw_col col;
+    memset(&col, 0, sizeof col);
+    col.type = wt, col.precision = prec;
+    imdbw_buf b;
+    imdbw_buf_init(&b);
+    pgfe_bin(&w, &col, &b);
+    if (b.err || b.len != n || memcmp(b.p, in, n)) {
+        snprintf(m, sizeof m, "line %d: OID %u %s encoded back as %u bytes otherwise", line, oid, hex, (unsigned)b.len);
+        test_fail(__FILE__, line, m);
+    }
+    imdbw_buf_free(&b);
+}
+#define BACK(oid, hex, wt, prec, v) bin_back((oid), (hex), (wt), (prec), &(v), __LINE__)
+
+static void bin_refused(uint32_t oid, const char *hex, int want, int line)
+{
+    uint8_t in[96];
+    uint32_t n = unhex(hex, in);
+    imdb_value v;
+    imdb_err e = {0};
+    int rc = pgfe_bin_param(oid, in, n, &v, &e);
+    if (rc != want) {
+        char m[200];
+        snprintf(m, sizeof m, "line %d: OID %u %s gave %d, want %d", line, oid, hex, rc, want);
+        test_fail(__FILE__, line, m);
+    }
+}
+#define REFUSED(oid, hex) bin_refused((oid), (hex), IMDB_ERR_INVALID, __LINE__)
+
+static void t_pgfe_binary(void)
+{
+    imdb_value v;
+    /* PostgreSQL 14's bytes (pgx/pgb.out), each its value */
+    BACK(1700, "000800064000000a04d2162e23340d801ed204d2162e2328", IMDBW_T_DECIMAL, 38, v);
+    __int128 big = (__int128)1234567890123456789LL * 10000000000000000000ULL + 123456789000000000LL;
+    CHECK(v.type == IMDB_T_DECIMAL && v.scale == 10 && imdb_dec_value(&v) == -big); /* -1234567890123456789012345678.9000000000 */
+    BACK(1700, "0001ffff000000021388", IMDBW_T_DECIMAL, 10, v);
+    CHECK(v.scale == 2 && imdb_dec_value(&v) == 50); /* 0.50 */
+    BACK(1700, "0002000040000002000101f4", IMDBW_T_DECIMAL, 10, v);
+    CHECK(v.scale == 2 && imdb_dec_value(&v) == -105); /* -1.05 */
+    BACK(1700, "000000000000000a", IMDBW_T_DECIMAL, 38, v);
+    CHECK(v.scale == 10 && imdb_dec_value(&v) == 0);
+    BACK(1114, "fffca2fec4c82000", IMDBW_T_TIMESTAMP, 0, v);
+    CHECK(v.type == IMDB_T_TIMESTAMP && v.i == 0); /* 1970-01-01 */
+    BACK(1184, "0002e790e1a08c40", IMDBW_T_TIMESTAMPTZ, 0, v);
+    CHECK(v.type == IMDB_T_TIMESTAMPTZ && v.i == 817559400123456LL + 946684800000000LL);
+    BACK(1082, "fff4dbf9", IMDBW_T_DATE, 0, v);
+    CHECK(v.type == IMDB_T_DATE && v.i == IMDB_DATE_MIN);
+    BACK(1082, "002c95d3", IMDBW_T_DATE, 0, v);
+    CHECK(v.i == IMDB_DATE_MAX);
+    BACK(1083, "000000141dd75fff", IMDBW_T_TIME, 0, v);
+    CHECK(v.type == IMDB_T_TIME && v.i == IMDB_TIME_MAX);
+    BACK(1186, "ffffffff2217873ffffffffb0000000e", IMDBW_T_INTERVAL, 0, v);
+    CHECK(v.type == IMDB_T_INTERVAL && v.i == -3723000001LL && v.iv.day == -5 && v.iv.mon == 14);
+    BACK(701, "81b01297d23ab683", IMDBW_T_FLOAT64, 0, v);
+    CHECK(v.type == IMDB_T_FLOAT64 && v.i == imdb_f64_key(-1.5e-300));
+    BACK(701, "3fb999999999999a", IMDBW_T_FLOAT64, 0, v);
+    CHECK(v.i == imdb_f64_key(0.1));
+    BACK(21, "8000", IMDBW_T_INT64, 16, v);
+    CHECK(v.type == IMDB_T_INT64 && v.i == -32768);
+    BACK(23, "7fffffff", IMDBW_T_INT64, 32, v);
+    CHECK(v.i == 2147483647);
+    BACK(20, "8000000000000000", IMDBW_T_INT64, 0, v);
+    CHECK(v.i == INT64_MIN);
+    BACK(16, "01", IMDBW_T_BOOL, 0, v);
+    CHECK(v.type == IMDB_T_BOOL && v.i == 1);
+    BACK(2950, "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf", IMDBW_T_UUID, 0, v);
+    CHECK(v.type == IMDB_T_UUID && v.len == 16 && v.s[0] == 0xa0 && v.s[15] == 0xaf);
+    BACK(17, "0001ff", IMDBW_T_BYTEA, 0, v);
+    CHECK(v.type == IMDB_T_BYTEA && v.len == 3 && !v.s[0] && v.s[2] == 0xff);
+    BACK(25, "68c3a96c6c6f", IMDBW_T_TEXT, 0, v);
+    CHECK(v.type == IMDB_T_TEXT && v.len == 6);
+    /* float4 widened exactly */
+    uint8_t f4[4] = {0x3f, 0xc0, 0, 0}; /* 1.5f */
+    imdb_err e = {0};
+    CHECK(pgfe_bin_param(700, f4, 4, &v, &e) == 0 && v.type == IMDB_T_FLOAT64 && v.i == imdb_f64_key(1.5));
+    /* every DECIMAL edge: encoded, then decoded, the same value and scale */
+    const __int128 p38 = imdb_pow10_128(38);
+    static const struct {
+        int sign, scale;
+        int pow; /* the magnitude 10^pow - 1 (pow 0: the value 1 below) */
+    } dk[] = {{1, 0, 38}, {-1, 0, 38}, {1, 38, 38}, {-1, 38, 38}, {1, 38, 0}, {1, 4, 9}, {-1, 3, 37}, {1, 1, 0}, {-1, 2, 0},
+              {1, 19, 19}, {1, 18, 18}, {-1, 17, 21}};
+    for (size_t i = 0; i < sizeof dk / sizeof *dk; i++) {
+        __int128 x = dk[i].pow ? imdb_pow10_128(dk[i].pow) - 1 : 1;
+        x *= dk[i].sign;
+        CHECK(x < p38 && x > -p38);
+        imdbw_value w;
+        memset(&w, 0, sizeof w);
+        w.type = IMDBW_T_DECIMAL, w.d = x, w.scale = (uint8_t)dk[i].scale;
+        imdbw_col col;
+        memset(&col, 0, sizeof col);
+        col.type = IMDBW_T_DECIMAL, col.precision = 38, col.scale = (uint8_t)dk[i].scale;
+        imdbw_buf b;
+        imdbw_buf_init(&b);
+        pgfe_bin(&w, &col, &b);
+        imdb_err e2 = {0};
+        CHECK(!b.err && pgfe_bin_param(1700, b.p, (uint32_t)b.len, &v, &e2) == 0 && v.scale == dk[i].scale && imdb_dec_value(&v) == x);
+        imdbw_buf_free(&b);
+    }
+    /* refusals */
+    REFUSED(1700, "0000000000c0000000");   /* (a byte too many) */
+    REFUSED(1700, "00000000c0000000");     /* NaN */
+    REFUSED(1700, "00000000d0000000");     /* +Infinity */
+    REFUSED(1700, "00000000f0000000");     /* -Infinity */
+    REFUSED(1700, "0000000012340000");     /* a sign of none of these */
+    REFUSED(1700, "0000000000000027");     /* dscale 39 */
+    REFUSED(1700, "0001000000000000" "2710"); /* a digit of 10000 */
+    REFUSED(1700, "0002000000000000" "00011388"); /* 1.5 at dscale 0: a digit its scale hides */
+    REFUSED(1700, "0001000a000000000001"); /* weight 10: 10^40, past 38 digits */
+    REFUSED(1700, "000100");               /* a short header */
+    REFUSED(1700, "00020000000000000001"); /* two digits declared, one given */
+    REFUSED(20, "00000000000000");         /* int8 of 7 bytes */
+    REFUSED(21, "000000");
+    REFUSED(16, "02");                     /* bool: 0 or 1 alone */
+    REFUSED(701, "7ff8000000000000");      /* NaN */
+    REFUSED(701, "7ff0000000000000");      /* +Infinity */
+    REFUSED(700, "7f800000");              /* float4 +Infinity */
+    REFUSED(1114, "7fffffffffffffff");     /* timestamp infinity */
+    REFUSED(1184, "8000000000000000");     /* -infinity */
+    REFUSED(1082, "7fffffff");             /* date infinity */
+    REFUSED(2950, "a0a1a2a3a4a5a6a7a8a9aaabacadae"); /* 15 bytes */
+    REFUSED(25, "6100");                   /* a NUL */
+    REFUSED(25, "ff");                     /* not UTF-8 */
+    bin_refused(114, "7b7d", IMDB_ERR_UNSUPPORTED, __LINE__); /* json: no binary form here */
+    /* a frame's extreme values encode without an overflow (fuzz_pgfe's finding: UBSan traps the unfixed subtraction) */
+    {
+        imdbw_value xv;
+        memset(&xv, 0, sizeof xv);
+        imdbw_col xc;
+        memset(&xc, 0, sizeof xc);
+        imdbw_buf xb;
+        imdbw_buf_init(&xb);
+        xv.type = xc.type = IMDBW_T_DATE, xv.day = INT32_MIN;
+        pgfe_bin(&xv, &xc, &xb);
+        uint32_t want = (uint32_t)((int64_t)INT32_MIN - 10957);
+        CHECK(!xb.err && xb.len == 4 && (uint32_t)xb.p[0] << 24 == (want & 0xff000000u));
+        xb.len = 0;
+        xv.type = xc.type = IMDBW_T_TIMESTAMP, xv.i = INT64_MIN;
+        pgfe_bin(&xv, &xc, &xb);
+        CHECK(!xb.err && xb.len == 8);
+        imdbw_buf_free(&xb);
+    }
+}
+const test_case pgfe_tests[] = {
+    {"pgfe_text", t_pgfe_text},
+    {"pgfe_oids_tags", t_pgfe_oids_tags},
+    {"pgfe_startup", t_pgfe_startup},
+    {"pgfe_scram", t_pgfe_scram},
+    {"pgfe_streams", t_pgfe_streams},
+    {"pgfe_binary", t_pgfe_binary},
+};
+const size_t pgfe_ntests = sizeof pgfe_tests / sizeof *pgfe_tests;

@@ -287,6 +287,24 @@ IMDBWIR1 is not yet frozen: until the first release of a driver, a change to the
 the server, the C client and all six drivers (the head's version stays 1), so a driver from an older commit may refuse
 a newer server; after that release, any change is a version step.
 
+### PostgreSQL clients
+
+imagedb-server also speaks PostgreSQL's protocol 3.0 on a Unix-domain socket of its own (`--pg-socket-dir DIR`:
+`DIR/.s.PGSQL.PORT`, the name libpq looks for), so `psql "host=DIR user=ROLE dbname=imagedb"` and libpq-based
+clients log in with SCRAM-SHA-256 and run the simple query protocol and the extended one (Parse, Bind, Describe,
+Execute, Close, Sync) in text and binary formats, a portal fetched in parts by an Execute's row count (its rows held
+between Executes, at most 16 MiB a connection). Verified with psql 14 and libpq programs; no JDBC or .NET driver
+connects yet (below: TCP, the session statements a pool runs, type loading). Values are PostgreSQL 14's text and
+binary forms (held byte for byte to a PostgreSQL 14 through libpq), with its CommandComplete tags, its SQLSTATE
+classes and its transaction-block rule (an error aborts the block: 25P02 until ROLLBACK). Not yet: TCP and TLS
+(pgjdbc connects over TCP by default), CancelRequest, COPY FROM (COPY TO sends imagedb's CSV, not PostgreSQL's
+text format), `SHOW` of a parameter, `SHOW TRANSACTION ISOLATION LEVEL` and `SET SESSION CHARACTERISTICS`
+(a JDBC pool runs them at its setup), the SQLSTATE sub-codes (23505 where the class says 23000), npgsql's type
+loading (`pg_type`), SMALLINT and INTEGER results as int2 and int4 (they go as int8). A session prepares at most
+512 statements, and a role's session at most its prepared bytes (`--role-prepared-bytes`, by default 64 MiB over
+`--role-conns`: about 45 statements at 32 connections), so a client caching server-prepared statements (pgjdbc's
+`preparedStatementCacheQueries`, 256 by default) needs that cap raised or its cache lowered.
+
 ## Durability and recovery
 
 - The writer keeps a **durable watermark** (`DURABLE`): the last commit whose
@@ -722,6 +740,8 @@ Command-line options (`imagedb` with no arguments prints the commands):
 | `--socket PATH` | imagedb-server, imagedb-client | the server's Unix-domain socket (made 0600; its directory is yours to keep 0700) | required (the server) |
 | `--server-dir SDIR` | imagedb-server | the server's directory: its secret (made once, 0600), `tls/` (`cert`) and `spool/` | required |
 | `--tcp ADDR:PORT` | imagedb-server | TLS 1.3 on TCP beside the socket (`[::1]:5544` for IPv6; port 0: any, printed) | none |
+| `--pg-socket-dir DIR` | imagedb-server | PostgreSQL's protocol 3.0 on a Unix socket DIR/.s.PGSQL.PORT, the name libpq looks for (`psql "host=DIR port=PORT user=ROLE"`): SCRAM-SHA-256, the simple query protocol (slice 1: no TLS, no extended protocol, no COPY FROM yet) | none |
+| `--pg-port N` | imagedb-server | the port in the v3 socket's name (no TCP: libpq's naming) | 5432 |
 | `--max-conns N` | imagedb-server | connections at once; one past it is closed unread. Each may hold 8 file descriptors (its socket, a wake pipe, up to 4 reply spools and a COPY's), so the server needs about 8 N + 448 of them: it raises its soft `RLIMIT_NOFILE` to the hard limit, and refuses to start when the hard limit is lower (the default 256 needs 2,496: a unit's `LimitNOFILE=`) | 256 |
 | `--spool-dir DIR` | imagedb-server | where COPY's spool files go (0700; unnamed files) | SDIR/spool |
 | `--copy-spool BYTES` | imagedb-server | every spool's bytes at once (K, M or G), each file by its size until freed: COPY FROM's data, COPY TO's rings and the results spooled past their connection's room; a COPY FROM's data past it fails at once, a read's result past it fails by name, a write's never | 4G |
@@ -1523,9 +1543,11 @@ DEALLOCATE by_id;
   statement memory, timeout, statistics and slow-statement event (which names
   the prepared statement and gives the prepared text's shape) are the
   statement's own.
-- At most 256 prepared statements a session, and 64 MiB of their texts and
-  parses together, counted against the memory budget; they last until
-  DEALLOCATE or the session's end, never only a transaction (SHOW MEMORY's
+- At most 512 prepared statements a session (past pgjdbc's default cache of 256;
+  a role's session at most its prepared bytes: PostgreSQL clients, above), and
+  64 MiB of their texts and parses together, counted against the memory
+  budget; they last until DEALLOCATE or the session's end, never only a
+  transaction (SHOW MEMORY's
   `prepared` row: every session's). The C API has the
   same: `imdb_prepare`, `imdb_execute` (parameters as `imdb_value`s; an
   EXECUTE without values takes the API's as given),

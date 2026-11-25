@@ -3705,6 +3705,10 @@ static long g_explained, g_explain_bad;
  * top-level SUM's width) the run's, and never refused where the run is taken, but by its named rules (a join's write, ROUND's
  * places as a parameter); a describe taken where the run fails agrees (a row's or a value's error is the run's) */
 static long g_described, g_describe_bad, g_describe_named, g_describe_unknown;
+static struct {
+    char msg[96];
+    long n;
+} g_desc_why[8]; /* the named refusals' messages (the first eight distinct, cut at 95 bytes) and their counts, read once */
 static imdb_result g_desc;
 static bool g_desc_on;
 static void desc_check(const imdb_result *ir, const char *sql)
@@ -4517,6 +4521,17 @@ static void exec_prepared(eng *e, sb *text, bool rows, const int *ty, int nty, r
         if (drc && !unk && !r->err) { /* refused where the run was taken: a mismatch, but by its named rules */
             if (strstr(de.msg, "a describe of ") || strstr(de.msg, "ROUND's places as a parameter")) {
                 g_describe_named++;
+                for (int w = 0; w < 8; w++) {
+                    if (!g_desc_why[w].n) { /* its first 95 bytes, cut on purpose */
+                        size_t l = strnlen(de.msg, sizeof g_desc_why[w].msg - 1);
+                        memcpy(g_desc_why[w].msg, de.msg, l);
+                        g_desc_why[w].msg[l] = 0;
+                    }
+                    if (!strncmp(g_desc_why[w].msg, de.msg, sizeof g_desc_why[w].msg - 1)) {
+                        g_desc_why[w].n++;
+                        break;
+                    }
+                }
             } else {
                 g_describe_bad++;
                 printf("DESCRIBE MISMATCH: %s\n  refused (%s), the run taken\n", x.p, de.msg);
@@ -6866,6 +6881,7 @@ int main(int argc, char **argv)
     printf("oracle: %ld prepared statements described against their runs, %ld disagreements, %ld refused by a named rule, %ld "
            "not compared (an undecided $n, which a describe answers as TEXT, passed another type)\n",
            g_described, g_describe_bad, g_describe_named, g_describe_unknown);
+    for (int w = 0; w < 8 && g_desc_why[w].n; w++) printf("oracle:   %ld refused by a named rule: %s\n", g_desc_why[w].n, g_desc_why[w].msg);
     bool servers = g_eng[D_PG].on || g_eng[D_MY].on || g_eng[D_MA].on || g_eng[D_MS].on;
     printf("oracle: %ld comparisons of P2 S2's grouped form (several keys and trees, DISTINCT, FILTER)\n", g_grp_compared);
     printf("oracle: %ld comparisons of P2 S6's window functions\n", g_win_compared);

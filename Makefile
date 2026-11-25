@@ -52,7 +52,7 @@ CLIENTLIB = $(BUILD)/libimagedb-client.a
 
 TSRC    = $(wildcard tests/unit/*.c)
 TOBJ    = $(TSRC:tests/unit/%.c=$(BUILD)/tobj/%.o) $(BUILD)/tobj/acrypto.o $(BUILD)/tobj/afsum.o $(BUILD)/tobj/abind.o \
-          $(BUILD)/tobj/apq.o $(BUILD)/tobj/aice.o $(BUILD)/tobj/wire.o $(BUILD)/tobj/conv.o $(BUILD)/tobj/srv.o \
+          $(BUILD)/tobj/apq.o $(BUILD)/tobj/aice.o $(BUILD)/tobj/wire.o $(BUILD)/tobj/conv.o $(BUILD)/tobj/pgfe.o $(BUILD)/tobj/srv.o \
           $(BUILD)/tobj/client.o $(BUILD)/tobj/tls.o $(BUILD)/tobj/spool.o $(BUILD)/tobj/netres.o
 TBIN    = $(BUILD)/test_unit
 
@@ -160,12 +160,16 @@ $(BUILD)/tobj/aice.o: tools/audit/aice.c tools/audit/aice.h | $(BUILD)/tobj
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # N1a: the server's protocol (server/wire.c, outside src/: the engine's library links no network code)
+# N2a: PostgreSQL's protocol 3.0 (server/pgfe.c)
+$(BUILD)/tobj/pgfe.o: server/pgfe.c server/pgfe.h server/wire.h $(HDR) | $(BUILD)/tobj
+	$(CC) $(CFLAGS) -c $< -o $@
+
 # N1b: the engine's results and parameters to and from the wire (server/conv.c)
 $(BUILD)/tobj/conv.o: server/conv.c server/conv.h server/wire.h $(HDR) | $(BUILD)/tobj
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # N1b: the server (server/srv.c: the engine thread, connections, authentication) and the C client (client/)
-$(BUILD)/tobj/srv.o: server/srv.c server/srv.h server/conv.h server/wire.h server/tls.h server/spool.h $(HDR) | $(BUILD)/tobj
+$(BUILD)/tobj/srv.o: server/srv.c server/srv.h server/conv.h server/wire.h server/tls.h server/spool.h server/pgfe.h $(HDR) | $(BUILD)/tobj
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/tobj/client.o: client/client.c client/imagedb_client.h server/wire.h server/tls.h $(HDR) | $(BUILD)/tobj
@@ -179,8 +183,8 @@ $(BUILD)/tobj/spool.o: server/spool.c server/spool.h server/wire.h $(HDR) | $(BU
 $(BUILD)/tobj/tls.o: server/tls.c server/tls.h server/wire.h $(HDR) | $(BUILD)/tobj
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(SERVER): server/main.c server/srv.h server/tls.h server/wire.h cli/size.h $(HDR) $(BUILD)/tobj/srv.o $(BUILD)/tobj/conv.o $(BUILD)/tobj/wire.o $(BUILD)/tobj/tls.o $(BUILD)/tobj/spool.o $(LIB)
-	$(CC) $(CFLAGS) server/main.c $(BUILD)/tobj/srv.o $(BUILD)/tobj/conv.o $(BUILD)/tobj/wire.o $(BUILD)/tobj/tls.o $(BUILD)/tobj/spool.o $(LIB) -o $@ \
+$(SERVER): server/main.c server/srv.h server/tls.h server/wire.h cli/size.h $(HDR) $(BUILD)/tobj/srv.o $(BUILD)/tobj/conv.o $(BUILD)/tobj/pgfe.o $(BUILD)/tobj/wire.o $(BUILD)/tobj/tls.o $(BUILD)/tobj/spool.o $(LIB)
+	$(CC) $(CFLAGS) server/main.c $(BUILD)/tobj/srv.o $(BUILD)/tobj/conv.o $(BUILD)/tobj/pgfe.o $(BUILD)/tobj/wire.o $(BUILD)/tobj/tls.o $(BUILD)/tobj/spool.o $(LIB) -o $@ \
 	  $(LDFLAGS) -lssl -lcrypto
 
 # The 2026-11-18 review's close probes: build/imagedb and build/imagedb-server again with every imdb_close their main.c
@@ -196,9 +200,9 @@ $(BUILD)/probe/close_eio.o: tests/integration/close_eio.c $(HDR) | $(BUILD)/prob
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 $(PROBECLI): src/main.c cli/run.h cli/size.h $(HDR) $(BUILD)/probe/close_eio.o $(BUILD)/obj/cli_run.o $(LIB) | $(BUILD)/probe
 	$(CC) $(CFLAGS) -Dimdb_close=review_close src/main.c $(BUILD)/probe/close_eio.o $(BUILD)/obj/cli_run.o $(LIB) -o $@ $(LDFLAGS)
-$(PROBESRV): server/main.c server/srv.h server/tls.h server/wire.h cli/size.h $(HDR) $(BUILD)/probe/close_eio.o $(BUILD)/tobj/srv.o $(BUILD)/tobj/conv.o \
+$(PROBESRV): server/main.c server/srv.h server/tls.h server/wire.h cli/size.h $(HDR) $(BUILD)/probe/close_eio.o $(BUILD)/tobj/srv.o $(BUILD)/tobj/conv.o $(BUILD)/tobj/pgfe.o \
              $(BUILD)/tobj/wire.o $(BUILD)/tobj/tls.o $(BUILD)/tobj/spool.o $(LIB) | $(BUILD)/probe
-	$(CC) $(CFLAGS) -Dimdb_close=review_close server/main.c $(BUILD)/probe/close_eio.o $(BUILD)/tobj/srv.o $(BUILD)/tobj/conv.o \
+	$(CC) $(CFLAGS) -Dimdb_close=review_close server/main.c $(BUILD)/probe/close_eio.o $(BUILD)/tobj/srv.o $(BUILD)/tobj/conv.o $(BUILD)/tobj/pgfe.o \
 	  $(BUILD)/tobj/wire.o $(BUILD)/tobj/tls.o $(BUILD)/tobj/spool.o $(LIB) -o $@ $(LDFLAGS) -lssl -lcrypto
 
 # N1d-2: the C client's library (client/imagedb_client.h): the client, the codec, TLS and what they take of the engine's
@@ -347,6 +351,11 @@ build-fuzz/fuzz_apq: fuzz/fuzz_apq.c fuzz/fuzz_common.h tools/audit/apq.c tools/
 build-fuzz/fuzz_aice: fuzz/fuzz_aice.c fuzz/fuzz_common.h tools/audit/aice.c tools/audit/aice.h $(SRC) $(HDR) $(FUZZ_ASM)
 	@mkdir -p build-fuzz
 	clang $(FUZZ_FLAGS) fuzz/fuzz_aice.c tools/audit/aice.c $(SRC) $(FUZZ_ASM) -o $@ -pthread
+
+# N2a slice 1: PostgreSQL's protocol (server/pgfe.c) on any bytes: its streams' frames and messages whole
+build-fuzz/fuzz_pgfe: fuzz/fuzz_pgfe.c fuzz/fuzz_common.h server/pgfe.c server/pgfe.h server/wire.c server/wire.h $(SRC) $(HDR) $(FUZZ_ASM)
+	@mkdir -p build-fuzz
+	clang $(FUZZ_FLAGS) fuzz/fuzz_pgfe.c server/pgfe.c server/wire.c $(SRC) $(FUZZ_ASM) -o $@ -pthread
 
 # N1a: the server's protocol (server/wire.c) on any bytes: what a decoder takes is its one encoding
 build-fuzz/fuzz_wire: fuzz/fuzz_wire.c fuzz/fuzz_common.h server/wire.c server/wire.h $(SRC) $(HDR) $(FUZZ_ASM)
@@ -502,9 +511,9 @@ TSAN_FLAGS = -std=c11 -D_GNU_SOURCE -g -O1 -ffp-contract=off -fsanitize=thread -
 tsan:
 	mkdir -p build-tsan
 	clang $(TSAN_FLAGS) $(filter-out src/main.c,$(wildcard src/*.c)) $(wildcard src/vendor/monocypher/*.c) \
-	  $(TSRC) tools/audit/acrypto.c tools/audit/afsum.c tools/audit/abind.c tools/audit/apq.c tools/audit/aice.c server/wire.c server/conv.c server/srv.c server/tls.c server/spool.c cli/netres.c client/client.c -o build-tsan/test_unit -lssl -lcrypto
+	  $(TSRC) tools/audit/acrypto.c tools/audit/afsum.c tools/audit/abind.c tools/audit/apq.c tools/audit/aice.c server/wire.c server/conv.c server/pgfe.c server/srv.c server/tls.c server/spool.c cli/netres.c client/client.c -o build-tsan/test_unit -lssl -lcrypto
 	clang $(TSAN_FLAGS) $(filter-out src/main.c,$(wildcard src/*.c)) $(wildcard src/vendor/monocypher/*.c) \
-	  server/main.c server/srv.c server/conv.c server/wire.c server/tls.c server/spool.c -o build-tsan/imagedb-server -lssl -lcrypto # N1b: t_server runs it
+	  server/main.c server/srv.c server/conv.c server/pgfe.c server/wire.c server/tls.c server/spool.c -o build-tsan/imagedb-server -lssl -lcrypto # N1b: t_server runs it
 	clang $(TSAN_FLAGS) tests/unit/t_pool.c tests/tsan/pool_main.c src/pool.c $(KERNEL_SRC) \
 	  src/util.c src/fsio.c -o build-tsan/pool_test
 	$(SANRUN) build-tsan/pool_test

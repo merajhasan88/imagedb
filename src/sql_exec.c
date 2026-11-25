@@ -5826,6 +5826,11 @@ static void x_doom(const xctx *x, imdb_txn *tx, const char *why)
     if (!x->dpar) imdb_txn_doom(tx, why);
 }
 
+/* N2a: the snapshot a SERIALIZABLE transaction's catalog rules hold a read to: its own, or for a describe before the
+ * transaction's first statement (no snapshot yet: snap 0) the one that statement's run would take, the newest commit
+ * (imdb_txn_enter's), so a Parse right after BEGIN is not refused for every table that exists (found 11-25 by pqser) */
+static uint64_t ser_snap(const xctx *x, const imdb_txn *tx) { return x->dpar && !tx->started ? x->db->seq : tx->snap; }
+
 /* The session's snapshot and its own pending versions (db.h, session
  * transactions); AS OF asks for a committed state, so it sees no pending ones. */
 static void read_view(const xctx *x, uint64_t *snap, uint64_t *pend)
@@ -5856,19 +5861,19 @@ static int check_view(xctx *x, const imdb_table *t, uint64_t snap, bool asof, im
             tx->rd[t->s.id / 32] |= 1u << (t->s.id % 32);
             tx->rd_any = true;
         }
-        if (t->hist.nvers > 1 && t->hist.vers[t->hist.nvers - 1].since > tx->snap) {
+        if (t->hist.nvers > 1 && t->hist.vers[t->hist.nvers - 1].since > ser_snap(x, tx)) {
             /* altered after its snapshot: a read takes the table's last shape (an ADD's value in older rows, a rename, a
              * column gone), never one its snapshot held */
             x_doom(x, tx, "a table this SERIALIZABLE transaction reads was altered after its snapshot");
             return imdb_fail(e, IMDB_ERR_CONFLICT, "table %s was altered after this SERIALIZABLE transaction's snapshot; "
                              "retry the transaction", t->s.name);
         }
-        if (t->created_at > tx->snap) { /* made after its snapshot (read_table's live one): its catalog has no such table */
+        if (t->created_at > ser_snap(x, tx)) { /* made after its snapshot (read_table's live one): its catalog has no such table */
             x_doom(x, tx, "a table this SERIALIZABLE transaction reads was created after its snapshot");
             return imdb_fail(e, IMDB_ERR_CONFLICT, "table %s was created after this SERIALIZABLE transaction's snapshot; "
                              "retry the transaction", t->s.name);
         }
-        if (t->last_erase > tx->snap) { /* erased from after its snapshot: what it would read never was a state */
+        if (t->last_erase > ser_snap(x, tx)) { /* erased from after its snapshot: what it would read never was a state */
             x_doom(x, tx, "a table this SERIALIZABLE transaction reads was erased from after its snapshot");
             return imdb_fail(e, IMDB_ERR_CONFLICT, "table %s was erased from after this SERIALIZABLE transaction's "
                              "snapshot; retry the transaction", t->s.name);
@@ -6318,7 +6323,7 @@ static int read_catalog(xctx *x, const sql_stmt *st, const char *name, imdb_tabl
     uint64_t snap, pend;
     if (snapshot_of(x, st, &snap, &pend, e)) return e->code;
     imdb_txn *tx = &x->ss->txn;
-    if ((!x->probe || x->dpar) && !st->has_asof && tx->open && tx->iso == IMDB_ISO_SERIALIZABLE && x->db->last_ddl > tx->snap) {
+    if ((!x->probe || x->dpar) && !st->has_asof && tx->open && tx->iso == IMDB_ISO_SERIALIZABLE && x->db->last_ddl > ser_snap(x, tx)) {
         x_doom(x, tx, "the catalog changed after this SERIALIZABLE transaction's snapshot");
         return imdb_fail(e, IMDB_ERR_CONFLICT, "the catalog changed after this SERIALIZABLE transaction's snapshot (%s); "
                          "retry the transaction", name);
@@ -6364,7 +6369,7 @@ static int read_table(xctx *x, const sql_stmt *st, const char *name, imdb_table 
     imdb_view *v = t ? NULL : imdb_view_at(x->db, name, snap);
     if (!t && !v && !(t = imdb_table_by_name(x->db, name))) v = imdb_view_by_name(x->db, name);
     imdb_txn *tx = &x->ss->txn;
-    if (v && (!x->probe || x->dpar) && !st->has_asof && tx->open && tx->iso == IMDB_ISO_SERIALIZABLE && v->created_at > tx->snap) {
+    if (v && (!x->probe || x->dpar) && !st->has_asof && tx->open && tx->iso == IMDB_ISO_SERIALIZABLE && v->created_at > ser_snap(x, tx)) {
         /* E3: a SERIALIZABLE transaction reads its snapshot's catalog: a view made after it (the live one) is not there */
         x_doom(x, tx, "a view this SERIALIZABLE transaction reads was created after its snapshot");
         return imdb_fail(e, IMDB_ERR_CONFLICT, "view %s was created after this SERIALIZABLE transaction's snapshot; retry "
@@ -10672,6 +10677,57 @@ static int copy_value(const imdb_column *col, const char *s, uint32_t n, bool qu
     return IMDB_OK;
 }
 
+/* N2a slice 2: PostgreSQL's boolin forms (t, true, y, yes, on, 1 and their opposites, any case, a prefix of true, false,
+ * yes, no, at least two letters of on and off; surrounding blanks taken off) */
+static int pg_bool(const char *s, uint32_t n, int64_t *x)
+{
+    while (n && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')) s++, n--;
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
+    if (!n || n > 5) return -1;
+    char l[6];
+    for (uint32_t i = 0; i < n; i++) l[i] = (char)(s[i] >= 'A' && s[i] <= 'Z' ? s[i] + 32 : s[i]);
+    if (!strncmp(l, "true", n) || !strncmp(l, "yes", n) || (n >= 2 && !strncmp(l, "on", n)) || (n == 1 && l[0] == '1')) *x = 1;
+    else if (!strncmp(l, "false", n) || !strncmp(l, "no", n) || (n >= 2 && !strncmp(l, "off", n)) || (n == 1 && l[0] == '0')) *x = 0;
+    else return -1;
+    return 0;
+}
+
+int imdb_param_from_text(imdb_session *s, const imdb_param_desc *d, const char *txt, uint32_t n, uint8_t *buf, imdb_value *v,
+                         imdb_err *e)
+{
+    imdb_column c;
+    memset(&c, 0, sizeof c);
+    c.type = d->type ? d->type : IMDB_T_TEXT; /* an undecided $n: TEXT (the describe answered for it so) */
+    c.scale = c.type == IMDB_T_DECIMAL ? d->scale : 0;
+    c.precision = c.type == IMDB_T_DECIMAL ? IMDB_DEC_MAX_DIGITS : c.type == IMDB_T_INT64 ? d->width : 0;
+    c.eid = c.type == IMDB_T_ENUM ? d->eid : 0;
+    c.flags = IMDB_COL_NULLABLE;
+    memset(v, 0, sizeof *v);
+    v->type = c.type;
+    v->scale = c.scale;
+    if (c.type == IMDB_T_BOOL) {
+        int64_t x;
+        if (pg_bool(txt, n, &x)) return imdb_fail(e, IMDB_ERR_INVALID, "a BOOL parameter's text is not one of PostgreSQL's forms");
+        v->i = x;
+        return IMDB_OK;
+    }
+    if (c.type == IMDB_T_UUID || c.type == IMDB_T_BYTEA) { /* into the caller's buf (n bytes at least) */
+        size_t got = IMDB_UUID_LEN;
+        if (c.type == IMDB_T_UUID ? imdb_parse_uuid(txt, n, buf, e) : imdb_parse_bytea(txt, n, buf, n, &got, e)) return e->code;
+        v->s = buf;
+        v->len = (uint32_t)got;
+        return IMDB_OK;
+    }
+    if (!n && c.type != IMDB_T_TEXT && c.type != IMDB_T_ENUM) /* copy_value's empty field is NULL: a text "" is no number */
+        return imdb_fail(e, IMDB_ERR_INVALID, "an empty text for a %s parameter", imdb_type_name(c.type));
+    imdb_xenv env;
+    memset(&env, 0, sizeof env);
+    env.zone = s->zone;
+    env.edb = s->db;
+    env.enum_snap = s->txn.open && s->txn.started ? s->txn.stmt_snap : s->db->seq; /* the read point its run binds at */
+    return copy_value(&c, txt, n, true, &env, v, e);
+}
+
 /* HEADER: the first record names the columns, in order (never used to reorder them) */
 static int copy_header(imdb_table *t, const imdb_csv *c, const int *map, uint16_t width, imdb_err *e)
 {
@@ -11042,8 +11098,7 @@ static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r
 {
     /* upd: an UPDATE's (st->kind is EXPLAIN's under EXPLAIN) */
     const char *what = upd ? "UPDATE ... FROM" : "DELETE ... USING";
-    if (xp && x->dpar) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a describe of %s: a later step (its join runs whole)", what); /* N2a */
-    if (xp) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "EXPLAIN of %s: a later step", what);
+    if (xp && !x->dpar) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "EXPLAIN of %s: a later step", what);
     imdb_table *t = imdb_table_by_name(x->db, st->table), *u = imdb_table_by_name(x->db, st->table2);
     if (!t) return no_table(x, st->table, e); /* P2 S7: a view says so */
     if (!u && imdb_view_by_name(x->db, st->table2)) /* P2 S7: its rows bound as a table's here */
@@ -11073,6 +11128,14 @@ static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r
         }
     }
     if (st->returning && ret_prepare(x, st, t, u, r, e)) return e->code;
+    if (xp) { /* N2a: a describe: SET's values and RETURNING bound above, the join typed by the probe (its WHERE's $n by their
+               * uses there), never run: no pair made, no row read */
+        imdb_result pq;
+        imdb_result_init(&pq);
+        int rc = run_nested(x, st->src, &pq, NEST_TPROBE, NULL, NULL, NULL, NULL, e);
+        imdb_result_free(&pq);
+        return rc;
+    }
     imdb_result q;
     imdb_result_init(&q);
     pkrow *pr = NULL;
@@ -12113,6 +12176,7 @@ static void prep_all_free(imdb_session *ss)
 {
     if (!ss->prep) return;
     while (ss->prep->n) prep_drop(ss, (uint16_t)(ss->prep->n - 1));
+    ss->db->prep_bytes -= sizeof *ss->prep; /* the set itself (N2a: ~60 KiB at 512; SHOW MEMORY's prepared, the budget) */
     imdb_free(ss->prep);
     ss->prep = NULL;
 }
@@ -12125,7 +12189,11 @@ static int prep_add(imdb_session *ss, const char *name, const char *sql, size_t 
 {
     if (prep_find(ss, name))
         return imdb_fail(e, IMDB_ERR_INVALID, "a statement named %s is prepared already: DEALLOCATE it first", name);
-    if (!ss->prep && !(ss->prep = imdb_alloc(sizeof *ss->prep, e))) return e->code;
+    if (!ss->prep) { /* the set: in the database's prepared total (SHOW MEMORY, the budget), never in a role's cap (a cap as low
+                     * as 64 KiB would hold almost nothing beside it) */
+        if (!(ss->prep = imdb_alloc(sizeof *ss->prep, e))) return e->code;
+        ss->db->prep_bytes += sizeof *ss->prep;
+    }
     if (ss->prep->n >= IMDB_MAX_PREPARED)
         return imdb_fail(e, IMDB_ERR_LIMIT, "a session prepares at most %u statements: DEALLOCATE one", IMDB_MAX_PREPARED);
     /* N1e stage two: a role's session holds at most its cap (the server's --role-prepared-bytes: a role's share) */
@@ -12190,6 +12258,7 @@ static int exec_deallocate(imdb_session *ss, const sql_stmt *st, imdb_result *r,
         prep_drop(ss, (uint16_t)(p - ss->prep->e));
     }
     snprintf(r->status, sizeof r->status, "DEALLOCATE%s", st->prep_all ? " ALL" : "");
+    if (st->prep_all) snprintf(r->verb, sizeof r->verb, "DEALLOCATE ALL"); /* N2a: PostgreSQL's tag */
     return IMDB_OK;
 }
 
@@ -12270,10 +12339,64 @@ static bool group_neutral(int kind)
     }
 }
 
+/* N2a: a statement kind's command tag, as SQL (and PostgreSQL's CommandComplete) names it: every kind below ST__END one
+ * (t_pgfe walks them) */
+const char *imdb_stmt_verb(int kind)
+{
+    switch (kind) {
+    case ST_CREATE: return "CREATE TABLE";
+    case ST_INSERT: return "INSERT";
+    case ST_UPDATE: return "UPDATE";
+    case ST_DELETE: return "DELETE";
+    case ST_SELECT: return "SELECT";
+    case ST_BEGIN: return "BEGIN";
+    case ST_COMMIT: return "COMMIT";
+    case ST_ROLLBACK: case ST_ROLLBACK_TO: return "ROLLBACK";
+    case ST_CHECKPOINT: return "CHECKPOINT";
+    case ST_COMPACT: return "COMPACT";
+    case ST_ERASE_SUBJECT: case ST_ERASE_WHERE: case ST_ERASE_ROLE: return "ERASE";
+    case ST_VERIFY: return "VERIFY";
+    case ST_SHOW_TABLES: case ST_SHOW_DIGEST: case ST_SHOW_HISTORY: case ST_SHOW_LOG: case ST_SHOW_LAKE: case ST_SHOW_IDENTITY:
+    case ST_SHOW_REPLICAS: case ST_SHOW_REPLICATION: case ST_SHOW_ERASURE: case ST_SHOW_MEMORY: case ST_SHOW_INDEXES:
+    case ST_SHOW_RETENTION: case ST_SHOW_STATS: case ST_SHOW_TRANSACTIONS: case ST_SHOW_PREPARED: case ST_SHOW_VIEWS:
+    case ST_SHOW_TIMEZONE: case ST_SHOW_ROLES: case ST_SHOW_GRANTS: return "SHOW";
+    case ST_SET: case ST_SET_TXN: return "SET";
+    case ST_EMPTY: return "";
+    case ST_SAVEPOINT: return "SAVEPOINT";
+    case ST_RELEASE: return "RELEASE";
+    case ST_CREATE_INDEX: return "CREATE INDEX";
+    case ST_DROP_INDEX: return "DROP INDEX";
+    case ST_DROP_TABLE: return "DROP TABLE";
+    case ST_ALTER_RETENTION: case ST_ALTER_TABLE: return "ALTER TABLE";
+    case ST_EXPLAIN: return "EXPLAIN";
+    case ST_PREPARE: return "PREPARE";
+    case ST_EXECUTE: return "EXECUTE"; /* a run reports its prepared statement's own */
+    case ST_DEALLOCATE: return "DEALLOCATE";
+    case ST_COPY_FROM: case ST_COPY_TO: return "COPY";
+    case ST_CREATE_VIEW: return "CREATE VIEW";
+    case ST_DROP_VIEW: return "DROP VIEW";
+    case ST_CREATE_SEQUENCE: return "CREATE SEQUENCE";
+    case ST_DROP_SEQUENCE: return "DROP SEQUENCE";
+    case ST_CREATE_TYPE: return "CREATE TYPE";
+    case ST_ALTER_TYPE: return "ALTER TYPE";
+    case ST_DROP_TYPE: return "DROP TYPE";
+    case ST_CREATE_ROLE: return "CREATE ROLE";
+    case ST_ALTER_ROLE: return "ALTER ROLE";
+    case ST_DROP_ROLE: return "DROP ROLE";
+    case ST_GRANT: return "GRANT";
+    case ST_REVOKE: return "REVOKE";
+    default: return NULL;
+    }
+}
+
 static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char *sql, size_t len, const imdb_value *params,
                           uint32_t nparams, const char *pname, imdb_result *r, imdb_err *e)
 {
     int rc = IMDB_OK;
+    { /* N2a: its command tag */
+        const char *v = imdb_stmt_verb(st->kind);
+        snprintf(r->verb, sizeof r->verb, "%s", v ? v : "");
+    }
     if (nparams > IMDB_MAX_PARAMS) {
         stmt_drop(st, owned);
         return imdb_fail(e, IMDB_ERR_LIMIT, "too many parameters");
@@ -12347,6 +12470,12 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
             if (ends) return imdb_fail(e, IMDB_ERR_CANCELLED, "%s; the transaction rolled back", why);
             return imdb_fail(e, IMDB_ERR_CANCELLED, "%s; roll back", why);
         }
+    }
+    /* N2a slice 1: a PostgreSQL-protocol block aborted by an error (err_abort, apart from doomed): every statement but the ones
+     * that end or recover it refused, in PostgreSQL's words */
+    if (txn && ss->txn.err_abort && st->kind != ST_ROLLBACK && st->kind != ST_ROLLBACK_TO && st->kind != ST_COMMIT) {
+        stmt_drop(st, owned);
+        return imdb_fail(e, IMDB_ERR_STATE, "current transaction is aborted, commands ignored until end of transaction block");
     }
     imdb_txn_timeouts(db, now_ns, &ss->txn);
     db->stmt_start_ns = now_ns; /* P1 M1: long-running work, as the export shows it */
@@ -12766,6 +12895,12 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
             rc = imdb_fail(e, IMDB_ERR_STATE, "no transaction is open");
             break;
         }
+        if (ss->txn.err_abort) { /* N2a slice 1: an aborted block's COMMIT is its ROLLBACK (its client saw its error), as PostgreSQL's */
+            imdb_txn_rollback(db, &ss->txn);
+            snprintf(r->status, sizeof r->status, "ROLLBACK");
+            snprintf(r->verb, sizeof r->verb, "ROLLBACK");
+            break;
+        }
         rc = imdb_txn_commit(db, &ss->txn, e);
         if (!rc) snprintf(r->status, sizeof r->status, "COMMIT (commit %llu)", (unsigned long long)db->seq);
         break;
@@ -13073,7 +13208,12 @@ done:
     db->stmt_start_ns = 0;
     imdb_stats_tick(db, said_running || (db->failed && !db->stats_said_failed));
     if (!rc) res_zone(r, &x.env); /* P2 */
-    if (rc) imdb_result_free(r);
+    if (rc) { /* N2a slice 1: its verb kept (the statement's, run or not: a COMMIT of an aborted block is answered ROLLBACK) */
+        char vb[sizeof r->verb];
+        memcpy(vb, r->verb, sizeof vb);
+        imdb_result_free(r);
+        memcpy(r->verb, vb, sizeof vb);
+    }
     xfree(&x);
     stmt_drop(st, owned);
     return rc;
@@ -13198,10 +13338,34 @@ int imdb_prepare(imdb_session *s, const char *name, const char *sql, size_t len,
 
 /* N2a: PREPARE's declared types from the API (the extended protocol's Parse): the same registry and rules, a type 0 a
  * parameter left to its uses; strict, one form a type: a field another type's refused */
+
+int imdb_stmt_probe(const char *sql, size_t len, int *klass, uint16_t *nparam, bool *txexit, imdb_err *e)
+{
+    sql_stmt *st = imdb_alloc(sizeof *st, e);
+    if (!st) return e->code;
+    int rc = imdb_sql_parse(sql, len, st, e);
+    if (!rc) {
+        int k = st->kind;
+        *nparam = st->nparam;
+        *txexit = k == ST_COMMIT || k == ST_ROLLBACK || k == ST_ROLLBACK_TO;
+        *klass = k == ST_SELECT || k == ST_INSERT || k == ST_UPDATE || k == ST_DELETE ? IMDB_STMT_PREPARABLE
+                 : k == ST_EXPLAIN || k == ST_VERIFY || k == ST_COPY_TO || k == ST_COPY_FROM || k == ST_EXECUTE ||
+                         (imdb_stmt_verb(k) && !strcmp(imdb_stmt_verb(k), "SHOW"))
+                     ? IMDB_STMT_ROWS
+                     : IMDB_STMT_PLAIN;
+        imdb_sql_stmt_free(st);
+    }
+    imdb_free(st);
+    return rc;
+}
+
+bool imdb_prepared_has(const imdb_session *s, const char *name) { return prep_find(s, name) != NULL; }
 int imdb_prepare_ex(imdb_session *s, const char *name, const char *sql, size_t len, const imdb_param_desc *types,
                     uint16_t ntypes, imdb_err *e)
 {
-    if (prep_name_ok(name, e)) return e->code;
+    /* a name SQL cannot spell ($ then an identifier): the front end's own, never a PREPARE's or EXECUTE's */
+    if (name[0] == '$' ? !imdb_ident_valid(name + 1, strlen(name + 1)) && imdb_fail(e, IMDB_ERR_INVALID, "invalid prepared statement name") : prep_name_ok(name, e))
+        return e->code;
     if (ntypes > IMDB_MAX_PARAMS) return imdb_fail(e, IMDB_ERR_LIMIT, "more than %u declared parameter types", IMDB_MAX_PARAMS);
     if (ntypes && !types) return imdb_fail(e, IMDB_ERR_INVALID, "declared parameter types: none given");
     sql_ptype pt[IMDB_MAX_PARAMS];

@@ -195,7 +195,7 @@ static void t_describe_rules(void)
     }
     /* refusals leave the session as it was: the statement memory ceiling (process-wide, a write sets it) back to its value */
     uint64_t c0 = imdb_heap_ceiling();
-    static const char *const refused[] = {"UPDATE u SET x = t.s FROM t WHERE t.id = u.tid", "SELECT * FROM gone_x"};
+    static const char *const refused[] = {"UPDATE t SET d = ROUND(d, $1) WHERE id = 1", "SELECT * FROM gone_x"};
     CHECK(run_d("CREATE TABLE gone_x (id INT64 PRIMARY KEY)") == 0);
     for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
         CHECK(imdb_prepare(&g_s, "w", refused[i], strlen(refused[i]), &e) == 0);
@@ -363,6 +363,12 @@ static const pcase k_writes[] = {
     {"INSERT INTO si DEFAULT VALUES RETURNING id, v", 0, {{0, 0, 0, 0}}},
     {"INSERT INTO si (v) VALUES ($1) RETURNING id, v", 1, {{IMDB_T_TEXT, 0, 0, 0}}},
     {"INSERT INTO si (id, v) OVERRIDING SYSTEM VALUE VALUES ($1, $2) RETURNING id", 2, {{IMDB_T_INT64, 0, 0, 0}, {IMDB_T_TEXT, 0, 0, 0}}},
+    /* UPDATE ... FROM and DELETE ... USING: SET's values, the join's WHERE and RETURNING (both tables' columns) typed by the probe */
+    {"UPDATE u SET x = $1 FROM t WHERE t.id = u.tid AND t.g > $2", 2, {{IMDB_T_TEXT, 0, 0, 0}, {IMDB_T_INT64, 0, 16, 0}}},
+    {"UPDATE u SET tid = t.n + $1 FROM t WHERE t.id = u.tid AND u.id = $2 RETURNING u.id, t.s", 2,
+     {{IMDB_T_INT64, 0, 32, 0}, {IMDB_T_INT64, 0, 0, 0}}},
+    {"DELETE FROM u USING t WHERE t.id = u.tid AND u.x = $1 RETURNING u.id, t.d", 1, {{IMDB_T_TEXT, 0, 0, 0}}},
+    {"DELETE FROM u USING t WHERE t.id = u.tid AND u.id = $1", 1, {{IMDB_T_INT64, 0, 0, 0}}},
 };
 
 static int64_t count_of(const char *sql)
@@ -481,13 +487,17 @@ static void t_describe_gates(void)
     imdb_err e = {0};
     imdb_result d;
     CHECK(run_d("CREATE ROLE r") == 0 && run_d("GRANT SELECT ON u TO r") == 0);
+    CHECK(run_d("GRANT UPDATE ON u TO r") == 0 && run_d("GRANT DELETE ON u TO r") == 0); /* a join write's target its own */
     imdb_session rs;
     imdb_session_init(&rs, db);
     rs.enforce = true;
     rs.role = imdb_role_by_name(db, "r")->id;
     static const char *const ok_r[] = {"SELECT id, x FROM u WHERE id = $1"};
     static const char *const no_r[] = {"SELECT id FROM t WHERE id = $1", "INSERT INTO u VALUES ($1, 1, 'x')",
-                                       "SELECT id FROM u WHERE tid IN (SELECT id FROM t)"};
+                                       "SELECT id FROM u WHERE tid IN (SELECT id FROM t)",
+                                       /* a join write's other table read by the probe: Gate B, its target's gate passed */
+                                       "UPDATE u SET x = t.s FROM t WHERE t.id = u.tid AND u.id = $1",
+                                       "DELETE FROM u USING t WHERE t.id = u.tid AND u.id = $1"};
     CHECK(imdb_prepare(&rs, "q", ok_r[0], strlen(ok_r[0]), &e) == 0 && imdb_describe(&rs, "q", &d, NULL, NULL, &e) == 0 && d.ncols == 2);
     imdb_result_free(&d);
     CHECK(imdb_deallocate(&rs, "q", &e) == 0);
@@ -864,6 +874,56 @@ static void t_describe_txn(void)
     imdb_result_free(&r);
     CHECK(run_d("INSERT INTO u (id, tid, x) VALUES (61, 1, 'a')") == 0);
     CHECK(count_of("SELECT COUNT(*) FROM u WHERE id IN (50, 51, 61)") == 3);
+    imdb_session_close(&b);
+    imdb_session_close(&g_s);
+    imdb_close(db);
+}
+
+/* the 11-25 finding (pgx/pqser.c): a describe before a SERIALIZABLE block's first statement had its catalog rules held to
+ * snapshot 0 (every table, view and catalog view refused, 40001). Now held to the snapshot its run takes: a table, a view
+ * and a catalog view described, the block left unstarted and undoomed, then run; once started, a table made after its
+ * snapshot is refused by the describe as by the run, the block still undoomed by the describe */
+static void t_describe_ser_unstarted(void)
+{
+    imdb_db *db = d_setup(0);
+    CHECK(db);
+    if (!db) return;
+    imdb_session b;
+    imdb_session_init(&b, db);
+    imdb_err e = {0};
+    imdb_result d, r;
+    static const char *const q[] = {"SELECT id, x FROM u", "SELECT id, s FROM v",
+                                    "SELECT table_name FROM information_schema.tables"};
+    for (size_t i = 0; i < sizeof q / sizeof *q; i++) {
+        CHECK(run_d("BEGIN ISOLATION LEVEL SERIALIZABLE") == 0);
+        CHECK(imdb_prepare(&g_s, "q", q[i], strlen(q[i]), &e) == 0);
+        txst s0 = txst_of(&g_s);
+        imdb_err ed = {0};
+        int drc = imdb_describe(&g_s, "q", &d, NULL, NULL, &ed);
+        if (drc) {
+            char m[300];
+            snprintf(m, sizeof m, "%s: %s", q[i], ed.msg);
+            test_fail(__FILE__, __LINE__, m);
+        } else {
+            CHECK(d.has_rows && d.ncols >= 1);
+            imdb_result_free(&d);
+        }
+        txst s1 = txst_of(&g_s);
+        CHECK(txst_eq(&s0, &s1) && !g_s.txn.started && !g_s.txn.doomed);
+        CHECK(imdb_execute(&g_s, "q", NULL, 0, &r, &e) == 0);
+        imdb_result_free(&r);
+        CHECK(run_d("COMMIT") == 0 && imdb_deallocate(&g_s, "q", &e) == 0);
+    }
+    /* started: a table made after its snapshot refused by the describe (the run's verdict), the block not doomed by it */
+    CHECK(run_d("BEGIN ISOLATION LEVEL SERIALIZABLE") == 0 && run_d("SELECT COUNT(*) FROM t") == 0);
+    imdb_err eb = {0};
+    CHECK(imdb_exec_one(&b, "CREATE TABLE late (id INT64 PRIMARY KEY)", 40, NULL, 0, &r, &eb) == 0);
+    imdb_result_free(&r);
+    CHECK(imdb_prepare(&g_s, "q", "SELECT id FROM late", 19, &e) == 0);
+    imdb_err ed = {0};
+    CHECK(imdb_describe(&g_s, "q", &d, NULL, NULL, &ed) == IMDB_ERR_CONFLICT);
+    CHECK(!g_s.txn.doomed);
+    CHECK(run_d("ROLLBACK") == 0 && imdb_deallocate(&g_s, "q", &e) == 0);
     imdb_session_close(&b);
     imdb_session_close(&g_s);
     imdb_close(db);
@@ -1457,6 +1517,70 @@ static void t_describe_unknown(void)
     imdb_session_close(&g_s);
     imdb_close(db);
 }
+
+/* N2a slice 2: a $n's text by its described type (imdb_param_desc: the front end's text-format parameters): each type's
+ * text forms, run against row 1 of t (each finds it, as its literal twin does), BOOL's PostgreSQL forms, an undecided $n
+ * TEXT, and the refusals (a digit past the scale, no BOOL, no number, an empty text for a number) */
+static void t_describe_text_params(void)
+{
+    imdb_db *db = d_setup(0);
+    CHECK(db);
+    if (!db) return;
+    static const struct { const char *q, *txt; bool ok; } k[] = {
+        {"SELECT id FROM t WHERE id = $1", "1", true},          {"SELECT id FROM t WHERE id = $1", " 1", false},
+        {"SELECT id FROM t WHERE g = $1", "1", true},           {"SELECT id FROM t WHERE n = $1", "10", true},
+        {"SELECT id FROM t WHERE d = $1", "1.50", true},        {"SELECT id FROM t WHERE d = $1", "1.5", true},
+        {"SELECT id FROM t WHERE d = $1", "1.505", false},      {"SELECT id FROM t WHERE w = $1", "123456789012345678901234567890.123456", true},
+        {"SELECT id FROM t WHERE f = $1", "1.5", true},         {"SELECT id FROM t WHERE b = $1", "t", true},
+        {"SELECT id FROM t WHERE b = $1", "TRUE", true},        {"SELECT id FROM t WHERE b = $1", "yes", true},
+        {"SELECT id FROM t WHERE b = $1", "on", true},          {"SELECT id FROM t WHERE b = $1", "1", true},
+        {"SELECT id FROM t WHERE b = $1", " tr ", true},        {"SELECT id FROM t WHERE b = $1", "maybe", false},
+        {"SELECT id FROM t WHERE b = $1", "o", false},          {"SELECT id FROM t WHERE ts = $1", "2026-11-24 10:00:00+00", true},
+        {"SELECT id FROM t WHERE tl = $1", "2026-11-24 10:00:00", true}, {"SELECT id FROM t WHERE dt = $1", "2026-11-24", true},
+        {"SELECT id FROM t WHERE tm = $1", "10:00:00", true},   {"SELECT id FROM t WHERE m = $1", "ok", true},
+        {"SELECT id FROM t WHERE m = $1", "meh", false},        {"SELECT id FROM t WHERE u = $1", "00000000-0000-0000-0000-000000000001", true},
+        {"SELECT id FROM t WHERE bb = $1", "\\x00ff", true},     {"SELECT id FROM t WHERE iv = $1", "1 day", true},
+        {"SELECT id FROM t WHERE s = $1", "one", true},         {"SELECT id FROM t WHERE id = $1", "x", false},
+        {"SELECT id FROM t WHERE id = $1", "", false},
+    };
+    char m[600];
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
+        imdb_err e = {0}, et = {0}, ex = {0};
+        imdb_result d, r;
+        imdb_result_init(&r);
+        imdb_param_desc pd[IMDB_MAX_PARAMS];
+        uint16_t n = 0;
+        CHECK(imdb_prepare(&g_s, "q", k[i].q, strlen(k[i].q), &e) == 0 && imdb_describe(&g_s, "q", &d, pd, &n, &e) == 0 && n == 1);
+        imdb_result_free(&d);
+        uint8_t buf[256];
+        imdb_value v;
+        int trc = imdb_param_from_text(&g_s, &pd[0], k[i].txt, (uint32_t)strlen(k[i].txt), buf, &v, &et);
+        int xrc = trc ? trc : imdb_execute(&g_s, "q", &v, 1, &r, &ex);
+        bool found = !xrc && r.nrows == 1 && r.cells[0].v.i == 1;
+        if (found != k[i].ok) {
+            snprintf(m, sizeof m, "%s with '%s': %s (%s%s), want %s", k[i].q, k[i].txt, found ? "found row 1" : "not", et.msg, ex.msg,
+                     k[i].ok ? "row 1" : "a refusal");
+            test_fail(__FILE__, __LINE__, m);
+        }
+        imdb_result_free(&r);
+        CHECK(imdb_deallocate(&g_s, "q", &e) == 0);
+    }
+    /* an undecided $n: TEXT */
+    imdb_err e = {0};
+    imdb_result d, r;
+    imdb_param_desc pd[IMDB_MAX_PARAMS];
+    uint16_t n = 0;
+    CHECK(imdb_prepare(&g_s, "q", "SELECT $1 AS c", 14, &e) == 0 && imdb_describe(&g_s, "q", &d, pd, &n, &e) == 0 && !pd[0].type);
+    imdb_result_free(&d);
+    imdb_value v;
+    uint8_t buf[8];
+    CHECK(imdb_param_from_text(&g_s, &pd[0], "42", 2, buf, &v, &e) == 0 && v.type == IMDB_T_TEXT);
+    CHECK(imdb_execute(&g_s, "q", &v, 1, &r, &e) == 0 && r.nrows == 1 && r.ctype[0] == IMDB_T_TEXT && r.cells[0].v.len == 2);
+    imdb_result_free(&r);
+    CHECK(imdb_deallocate(&g_s, "q", &e) == 0);
+    imdb_session_close(&g_s);
+    imdb_close(db);
+}
 const test_case describe_tests[] = {
     {"describe_corpus", t_describe_corpus},
     {"describe_lake", t_describe_lake},
@@ -1469,10 +1593,12 @@ const test_case describe_tests[] = {
     {"describe_positions_declared", t_describe_positions_declared},
     {"describe_declared", t_describe_declared},
     {"describe_txn", t_describe_txn},
+    {"describe_ser_unstarted", t_describe_ser_unstarted},
     {"describe_consts", t_describe_consts},
     {"describe_types", t_describe_types},
     {"describe_prepare_ex", t_describe_prepare_ex},
     {"describe_constraints", t_describe_constraints},
     {"describe_unknown", t_describe_unknown},
+    {"describe_text_params", t_describe_text_params},
 };
 const size_t describe_ntests = sizeof describe_tests / sizeof *describe_tests;

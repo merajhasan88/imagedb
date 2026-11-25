@@ -938,6 +938,10 @@ typedef struct imdb_caps {
 typedef struct imdb_txn {
     struct imdb_txn *next;     /* in db->txns */
     bool open, started, doomed;
+    bool err_abort;            /* N2a slice 1: a PostgreSQL-protocol session's block aborted by a statement's error, apart from doomed (a doom
+                                * meanwhile stays one): every statement but ROLLBACK, ROLLBACK TO and COMMIT refused, COMMIT its
+                                * rollback (its aborted transaction
+                                * block): ROLLBACK TO SAVEPOINT recovers it, as PostgreSQL's does */
     uint8_t iso;
     uint64_t snap;             /* the commit its first statement saw */
     uint64_t snap_us;          /* that commit's time: a table's expiry passes it once older than the retention */

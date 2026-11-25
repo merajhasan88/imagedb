@@ -1,0 +1,237 @@
+/* N2a slice 1: server/pgfe.c on any bytes. The first byte picks what the rest is: 0 a startup packet's bytes after its
+ * length, 1 a SASLInitialResponse's body then (past a 0xff byte) a SASLResponse's (the server's check against a fixed
+ * verifier: a drawn proof never proven), 2 a client's v3 stream fed in pieces of the second byte's size (each IMDBWIR1
+ * frame it makes decodes as a client's and encodes back to its bytes), 3 a server's IMDBWIR1 stream fed in pieces (the v3
+ * it makes is whole messages, each a type and a length at least 4, ending exactly); slice 2: 4 to 7, an extended message's
+ * body (Parse, Bind, Describe or Close, Execute) through its decoder: each name UTF-8 within its bound, every value inside the
+ * body, and a Parse, a Describe or an Execute taken encodes back to its bytes. 8 (slice 2b): a binary value by a drawn OID: whatever
+ * is taken encodes back (a fixed width to its bytes, a numeric to its value and scale, a string to its bytes). No block of the wire's is left
+ * (imdbw_live_blocks). A disagreement aborts. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../server/pgfe.h"
+#include "../src/codec.h"
+#include "../server/wire.h"
+#include "fuzz_common.h"
+
+/* a decoded name: NUL-terminated within 64 bytes, UTF-8 */
+static void name_ok(const char *s)
+{
+    size_t l = strnlen(s, 64);
+    if (l >= 64 || !imdb_utf8_valid((const uint8_t *)s, l, NULL)) abort();
+}
+static void be32(uint8_t *b, uint32_t v)
+{
+    b[0] = (uint8_t)(v >> 24), b[1] = (uint8_t)(v >> 16), b[2] = (uint8_t)(v >> 8), b[3] = (uint8_t)v;
+}
+
+static void v3_whole(const uint8_t *p, size_t n)
+{
+    size_t at = 0;
+    while (at < n) {
+        if (n - at < 5) abort();
+        uint32_t len = (uint32_t)p[at + 1] << 24 | (uint32_t)p[at + 2] << 16 | (uint32_t)p[at + 3] << 8 | p[at + 4];
+        if (len < 4 || len > n - at - 1) abort();
+        at += 1 + (size_t)len;
+    }
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (size < 2) return 0;
+    int64_t live = imdbw_live_blocks();
+    const uint8_t *p = data + 1;
+    size_t n = size - 1;
+    imdb_err e = {0};
+    switch (data[0] % 9) {
+    case 0: {
+        pgfe_startup st;
+        if (n <= PGFE_STARTUP_MAX && pgfe_startup_get(p, (uint32_t)n, &st, &e) == 0 && st.code == PGFE_PROTO_30 &&
+            (!st.user[0] || strnlen(st.user, sizeof st.user) == sizeof st.user))
+            abort(); /* a startup taken names a user, NUL-terminated */
+        break;
+    }
+    case 1: {
+        static const uint8_t salt[16] = {1, 2, 3}, stored[32] = {5}, server_key[32] = {6};
+        const uint8_t *cut = memchr(p, 0xff, n);
+        size_t fn = cut ? (size_t)(cut - p) : n;
+        pgfe_scram st;
+        if (pgfe_scram_first(&st, p, fn, salt, sizeof salt, 4096, &e) == 0) {
+            if (st.flen != strlen(st.first) || st.blen > PGFE_SASL_MAX) abort();
+            if (cut) {
+                bool proven = true;
+                char sfinal[64];
+                imdb_err e2 = {0};
+                if (pgfe_scram_final(&st, cut + 1, n - fn - 1, stored, server_key, &proven, sfinal, &e2) == 0 && proven)
+                    abort(); /* a drawn proof against a fixed StoredKey: never proven */
+            }
+        }
+        break;
+    }
+    case 2: {
+        size_t piece = n ? (size_t)p[0] % 64 + 1 : 1;
+        pgfe *f = pgfe_new(1, 2, "u", "a", false);
+        if (!f) break;
+        imdbw_buf got;
+        imdbw_buf_init(&got);
+        for (size_t at = 1; at < n; at += piece) {
+            size_t k = piece < n - at ? piece : n - at;
+            uint8_t tmp[4096];
+            while (pgfe_in_pending(f)) {
+                size_t t = pgfe_in_take(f, tmp, sizeof tmp);
+                imdbw_put(&got, tmp, t);
+            }
+            if (pgfe_in_room(f)) pgfe_in_feed(f, p + at, k);
+        }
+        uint8_t tmp[4096];
+        while (pgfe_in_pending(f)) {
+            size_t t = pgfe_in_take(f, tmp, sizeof tmp);
+            imdbw_put(&got, tmp, t);
+        }
+        size_t at = 0; /* every frame it made: a client's, decoded and encoded back the same */
+        while (!got.err && at < got.len) {
+            uint32_t len;
+            uint8_t type;
+            imdb_err e3 = {0};
+            if (got.len - at < IMDBW_HEAD) abort();
+            len = (uint32_t)got.p[at] | (uint32_t)got.p[at + 1] << 8 | (uint32_t)got.p[at + 2] << 16 | (uint32_t)got.p[at + 3] << 24;
+            type = got.p[at + 4];
+            if (!(type >= PGI_PARSE && type <= PGI_LAST) && imdbw_head_get(got.p + at, false, &len, &type, &e3)) abort();
+            if (!len || (size_t)len - 1 > got.len - at - IMDBW_HEAD) abort();
+            if (type >= PGI_PARSE && type <= PGI_LAST) { /* slice 2: an extended message whole (its v3 body) */
+                at += IMDBW_HEAD + len - 1;
+                continue;
+            }
+            imdbw_msg m;
+            memset(&m, 0, sizeof m);
+            if (imdbw_msg_get(type, got.p + at + IMDBW_HEAD, len - 1, NULL, &m, &e3)) abort();
+            imdbw_buf again;
+            imdbw_buf_init(&again);
+            imdbw_msg_put(&again, &m, NULL);
+            if (again.err || again.len != IMDBW_HEAD + len - 1 || memcmp(again.p, got.p + at, again.len)) abort();
+            imdbw_buf_free(&again);
+            imdbw_msg_free(&m);
+            at += IMDBW_HEAD + len - 1;
+        }
+        size_t on;
+        const uint8_t *op = pgfe_out_peek(f, &on);
+        v3_whole(op, on); /* its errors (the FATAL of a malformed stream) whole messages */
+        imdbw_buf_free(&got);
+        pgfe_free(f);
+        break;
+    }
+    case 4: {
+        static pgfe_parse pp;
+        if (n > UINT32_MAX || pgfe_parse_get(p, (uint32_t)n, &pp, &e)) break;
+        name_ok(pp.name);
+        size_t nl = strlen(pp.name);
+        if ((const uint8_t *)pp.query != p + nl + 1 || pp.ntypes > IMDB_MAX_PARAMS) abort();
+        uint8_t *b = malloc(n);
+        if (!b) break;
+        size_t o = 0;
+        memcpy(b, pp.name, nl + 1), o += nl + 1;
+        memcpy(b + o, pp.query, pp.qlen), o += pp.qlen, b[o++] = 0;
+        b[o++] = (uint8_t)(pp.ntypes >> 8), b[o++] = (uint8_t)pp.ntypes;
+        for (uint16_t i = 0; i < pp.ntypes; i++) be32(b + o, pp.oids[i]), o += 4;
+        if (o != n || memcmp(b, p, n)) abort();
+        free(b);
+        break;
+    }
+    case 5: {
+        static pgfe_bind bd;
+        if (n > UINT32_MAX || pgfe_bind_get(p, (uint32_t)n, &bd, &e)) break;
+        name_ok(bd.portal), name_ok(bd.stmt);
+        if (bd.nv > IMDB_MAX_PARAMS) abort();
+        for (uint16_t i = 0; i < bd.nv; i++) {
+            if (bd.len[i] < -1 || (bd.len[i] == -1) != !bd.val[i]) abort();
+            if (bd.val[i] && (bd.val[i] < p || (size_t)(bd.val[i] - p) + (size_t)bd.len[i] > n)) abort();
+        }
+        break;
+    }
+    case 6: {
+        char kind, name[64];
+        if (n > UINT32_MAX || pgfe_target_get(p, (uint32_t)n, &kind, name, &e)) break;
+        name_ok(name);
+        if ((kind != 'S' && kind != 'P') || n != strlen(name) + 2 || p[0] != (uint8_t)kind || memcmp(p + 1, name, n - 1)) abort();
+        break;
+    }
+    case 7: {
+        char name[64];
+        int32_t mx = 0;
+        if (n > UINT32_MAX || pgfe_execute_get(p, (uint32_t)n, name, &mx, &e)) break;
+        name_ok(name);
+        size_t nl = strlen(name);
+        uint8_t t[4];
+        be32(t, (uint32_t)mx);
+        if (n != nl + 5 || memcmp(p, name, nl + 1) || memcmp(p + nl + 1, t, 4)) abort();
+        break;
+    }
+    case 8: {
+        static const uint32_t oids[] = {16, 17, 20, 21, 23, 25, 700, 701, 1082, 1083, 1114, 1184, 1186, 1700, 2950, 0, 114};
+        static const uint8_t wt[] = {IMDBW_T_BOOL, IMDBW_T_BYTEA, IMDBW_T_INT64, IMDBW_T_INT64, IMDBW_T_INT64, IMDBW_T_TEXT,
+                                     IMDBW_T_FLOAT64, IMDBW_T_FLOAT64, IMDBW_T_DATE, IMDBW_T_TIME, IMDBW_T_TIMESTAMP,
+                                     IMDBW_T_TIMESTAMPTZ, IMDBW_T_INTERVAL, IMDBW_T_DECIMAL, IMDBW_T_UUID, IMDBW_T_TEXT, 0};
+        if (!n) break;
+        size_t k = p[0] % (sizeof oids / sizeof *oids);
+        const uint8_t *b = p + 1;
+        uint32_t bn = (uint32_t)(n - 1);
+        imdb_value v;
+        imdb_err e2 = {0};
+        if (pgfe_bin_param(oids[k], b, bn, &v, &e2)) break;
+        if (!wt[k]) abort(); /* an OID with no binary form taken */
+        imdbw_value w;
+        memset(&w, 0, sizeof w);
+        w.type = wt[k];
+        if (v.type == IMDB_T_DECIMAL) w.d = imdb_dec_value(&v), w.scale = v.scale;
+        else if (v.type == IMDB_T_DATE) w.day = (int32_t)v.i;
+        else if (v.type == IMDB_T_INTERVAL) w.i = v.i, w.day = v.iv.day, w.mon = v.iv.mon;
+        else if (v.type == IMDB_T_TEXT || v.type == IMDB_T_BYTEA || v.type == IMDB_T_UUID) w.s = v.s, w.len = v.len;
+        else if (v.type == IMDB_T_FLOAT64 && oids[k] == 701)
+            for (int j = 0; j < 8; j++) w.f = w.f << 8 | b[j];
+        else w.i = v.i;
+        if (v.type == IMDB_T_FLOAT64 && oids[k] == 700) break; /* widened: its own bytes are a float4's */
+        imdbw_col col;
+        memset(&col, 0, sizeof col);
+        col.type = wt[k], col.precision = oids[k] == 21 ? 16 : oids[k] == 23 ? 32 : 0;
+        imdbw_buf o;
+        imdbw_buf_init(&o);
+        pgfe_bin(&w, &col, &o);
+        if (o.err) abort();
+        if (v.type == IMDB_T_DECIMAL) { /* the value and scale again (an input may hold zero groups the encoding drops) */
+            imdb_value v2;
+            if (pgfe_bin_param(1700, o.p, (uint32_t)o.len, &v2, &e2) || v2.scale != v.scale || imdb_dec_value(&v2) != imdb_dec_value(&v))
+                abort();
+        } else if (o.len != bn || (bn && memcmp(o.p, b, bn))) {
+            abort();
+        }
+        imdbw_buf_free(&o);
+        break;
+    }
+    case 3: {
+        size_t piece = n ? (size_t)p[0] % 64 + 1 : 1;
+        pgfe *f = pgfe_new(1, 2, "u", "a", false);
+        if (!f) break;
+        imdbw_buf out;
+        imdbw_buf_init(&out);
+        size_t at = 1;
+        while (at < n && !pgfe_failed(f)) {
+            size_t k = piece < n - at ? piece : n - at;
+            size_t took = pgfe_out_feed(f, p + at, k);
+            size_t on;
+            const uint8_t *op = pgfe_out_peek(f, &on);
+            imdbw_put(&out, op, on);
+            pgfe_out_drop(f, on);
+            if (!took && !pgfe_failed(f)) abort(); /* the output drained: input is taken */
+            at += took;
+        }
+        if (!pgfe_failed(f)) v3_whole(out.p, out.len);
+        imdbw_buf_free(&out);
+        pgfe_free(f);
+        break;
+    }
+    }
+    if (imdbw_live_blocks() != live) abort(); /* a block of the wire's left */
+    return 0;
+}

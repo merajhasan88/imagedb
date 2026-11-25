@@ -118,6 +118,7 @@ TESTS(role) /* L: roles and grants */
 TESTS(e3) /* E3: SERIALIZABLE */
 TESTS(e4) /* E4: the catalog views */
 TESTS(describe) /* N2a: imdb_describe */
+TESTS(pgfe) /* N2a slice 1: PostgreSQL's protocol 3.0 (server/pgfe.c) */
 TESTS(pq) /* F5: the canonical Parquet subset's codec */
 TESTS(ice) /* F5c: the Iceberg v3 layer per copy */
 TESTS(tz) /* P2: time zones */

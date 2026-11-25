@@ -15,6 +15,8 @@
 
 typedef struct imdbs_opts {
     const char *socket_path;   /* the Unix socket, made 0600 (its directory is the operator's: 0700); one in use refused */
+    const char *pg_socket;     /* N2a slice 1: PostgreSQL's protocol 3.0 on a Unix socket of its own (its path as libpq names one:
+                                * DIR/.s.PGSQL.PORT, main.c's --pg-socket-dir and --pg-port), made 0600; NULL: none */
     uint8_t secret[IMDBW_KEY]; /* an unknown name's salt (§3): the server directory's secret, made once and kept, so the
                                 * salt never changes between attempts */
     uint32_t max_conns;        /* connections at once (0: 256); one past it is closed unread */
@@ -139,6 +141,7 @@ typedef struct imdbs_counts {
     uint64_t copy_idle;    /* connections ended for a COPY's data arriving at none past copy_idle_ms */
     uint64_t idle_closed;  /* 2b-2b: role sessions ended idle past --role-idle-session */
     uint64_t spool_held;   /* gauge: every spool's bytes held now */
+    uint64_t pg_portal_bytes; /* N2a slice 2, gauge: every v3 connection's portals' bytes held now (their values) */
     uint64_t ticks;        /* the engine thread's ticks run (timeouts, maintenance): on their clock under any load */
     uint64_t logins_endpoint; /* §8f: logins bound by tls-server-end-point (--channel-binding any), in logins too */
     uint64_t role_refused; /* N1e stage two: logins past --role-conns or into the superusers' reserve (in logins too) */

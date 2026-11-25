@@ -26,6 +26,7 @@
 #include "../../server/conv.h"
 #include "../../server/spool.h"
 #include "../../src/scram.h"
+#include "../../src/sha256.h"
 #include "../../server/srv.h"
 #include "../../server/tls.h"
 #include "../../src/db.h"
@@ -774,8 +775,12 @@ static void t_server_protocol(void)
         {1, 0, 0, 0, 6, 0},    /* COPY_DONE with no COPY */
         {0, 0, 0, 0, 1, 0},    /* a length of 0 */
         {2, 0, 0, 0, 9, 7},    /* PING with a body */
+        {1, 0, 0, 0, 40, 0},   /* N2a slice 2: a PostgreSQL connection's own Parse (a v3 body's frame) from an IMDBWIR1 client:
+                                * two guards refuse it, pull's frame head and take_frame's, each alone (a mutant of
+                                * either survives, of both fails here): the test holds the pair */
+        {1, 0, 0, 0, 46, 0},   /* and its Flush */
     };
-    static const size_t lens[] = {6, 5, 5, 5, 6};
+    static const size_t lens[] = {6, 5, 5, 5, 6, 5, 5};
     for (size_t i = 0; i < sizeof frames / sizeof *frames; i++) {
         imdbc *c = login("admin", "pw-admin");
         SOFT(c);
@@ -4793,8 +4798,8 @@ static void t_server_stats(void)
         SOFT(srv_row(r.text, "server.connections.ended.refused", &v) == 0);
         SOFT(srv_row(r.text, "server.disk.data_free_bytes", &v) == (headroom ? 0 : -1));
         int nr = srv_rows(r.text);
-        SOFT(nr == 45 + (headroom ? 4 : 0) + IMDBS_END_N); /* (49 rows less the four free-space ones, then the ends) */
-        if (nr != 45 + (headroom ? 4 : 0) + IMDBS_END_N) fprintf(stderr, "    headroom %d: %d server rows\n", headroom, nr);
+        SOFT(nr == 46 + (headroom ? 4 : 0) + IMDBS_END_N); /* (50 rows less the four free-space ones, then the ends; N2a: server.pg.portal_bytes) */
+        if (nr != 46 + (headroom ? 4 : 0) + IMDBS_END_N) fprintf(stderr, "    headroom %d: %d server rows\n", headroom, nr);
         SOFT(srv_row(r.text, "wakeups", &v) < 0 && !strstr(r.text, "server.ticks"));
         /* the export: the same rows, written at most once a second while statements run */
         bool found = false;
@@ -5471,7 +5476,1295 @@ static void t_server_group_scan(void)
     unserve(db, s);
 }
 
+
+/* ---- N2a slice 1: PostgreSQL's protocol 3.0 through the server (pg-slice1.md): a v3 client of the tests' own, as
+ * libpq speaks it (the oracle's libpq and psql hold the same to PostgreSQL's), strict on what it reads ---- */
+static char g_pgsock[220];
+typedef struct pgc {
+    int fd;
+    uint32_t pid, key;
+    char su[8]; /* the is_superuser ParameterStatus's value */
+} pgc;
+
+/* slice 2b: DataRow values in hex and RowDescription's format codes in the log */
+static bool g_pg_hex;
+/* the 11-24 review: called between the server's first SCRAM message and the client's proof (a role changed there) */
+static void (*g_pg_mid)(void *);
+static void *g_pg_mid_arg;
+
+static int pg_wr(int fd, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    while (n) {
+        ssize_t k = send(fd, b, n, MSG_NOSIGNAL);
+        if (k <= 0) return -1;
+        b += k, n -= (size_t)k;
+    }
+    return 0;
+}
+
+/* exactly n bytes within 20 s (0), the peer's close (1), else -1; slow: a reader of a few KiB a turn */
+static int pg_rd(int fd, void *p, size_t n, bool slow)
+{
+    uint8_t *b = p;
+    while (n) {
+        struct pollfd pf = {fd, POLLIN, 0};
+        if (poll(&pf, 1, 20000) <= 0) return -1;
+        size_t want = slow && n > 4096 ? 4096 : n;
+        ssize_t k = recv(fd, b, want, 0);
+        if (k == 0) return 1;
+        if (k < 0) return -1;
+        b += k, n -= (size_t)k;
+        if (slow) usleep(200);
+    }
+    return 0;
+}
+
+static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24), p[1] = (uint8_t)(v >> 16), p[2] = (uint8_t)(v >> 8), p[3] = (uint8_t)v; }
+
+/* a v3 message: its type and body (malloc'd, NUL-terminated past its length); 1 at the peer's close */
+static int pg_msg(int fd, char *type, uint8_t **body, uint32_t *n, bool slow)
+{
+    uint8_t h[5];
+    int r = pg_rd(fd, h, 5, slow);
+    if (r) return r;
+    uint32_t len = be32(h + 1);
+    if (len < 4 || len > (64u << 20)) return -1;
+    *type = (char)h[0], *n = len - 4;
+    *body = malloc(*n + 1);
+    if (!*body) return -1;
+    (*body)[*n] = 0;
+    if (pg_rd(fd, *body, *n, slow)) {
+        free(*body);
+        return -1;
+    }
+    return 0;
+}
+
+static void pg_send(int fd, char type, const void *body, uint32_t n)
+{
+    uint8_t h[5] = {(uint8_t)type};
+    put32(h + 1, n + 4);
+    (void)pg_wr(fd, h, 5);
+    if (n) (void)pg_wr(fd, body, n);
+}
+
+/* an ErrorResponse's field (its code letter's) into out */
+static void pg_field(const uint8_t *body, uint32_t n, char code, char *out, size_t cap)
+{
+    out[0] = 0;
+    for (uint32_t i = 0; i < n && body[i];) {
+        char c = (char)body[i++];
+        const char *v = (const char *)body + i;
+        size_t vl = strnlen(v, n - i);
+        if (c == code) snprintf(out, cap, "%.*s", (int)vl, v);
+        i += (uint32_t)vl + 1;
+    }
+}
+
+static const char B64T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static void b64e(const uint8_t *p, size_t n, char *out)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)p[i] << 16 | (i + 1 < n ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+        out[o++] = B64T[v >> 18 & 63], out[o++] = B64T[v >> 12 & 63];
+        out[o++] = i + 1 < n ? B64T[v >> 6 & 63] : '=', out[o++] = i + 2 < n ? B64T[v & 63] : '=';
+    }
+    out[o] = 0;
+}
+static size_t b64d(const char *s, size_t n, uint8_t *out)
+{
+    size_t o = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < n && s[i] != '='; i++) {
+        const char *q = strchr(B64T, s[i]);
+        if (!q) return 0;
+        acc = acc << 6 | (uint32_t)(q - B64T), bits += 6;
+        if (bits >= 8) bits -= 8, out[o++] = (uint8_t)(acc >> bits);
+    }
+    return o;
+}
+
+/* connect and log in: a startup (an SSLRequest first when ssl), SCRAM-SHA-256 by RFC 5802 from the password, then
+ * everything to the first ReadyForQuery; -1 with the server's message in err (its SQLSTATE in code) */
+static int pg_open(pgc *c, const char *user, const char *pw, bool ssl, char *err, size_t en, char *code)
+{
+    memset(c, 0, sizeof *c);
+    err[0] = code[0] = 0;
+    c->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", g_pgsock);
+    if (c->fd < 0 || connect(c->fd, (struct sockaddr *)&sa, sizeof sa)) return snprintf(err, en, "connect"), -1;
+    uint8_t p[512];
+    if (ssl) {
+        put32(p, 8), put32(p + 4, 80877103);
+        uint8_t a;
+        if (pg_wr(c->fd, p, 8) || pg_rd(c->fd, &a, 1, false) || a != 'N') return snprintf(err, en, "SSLRequest"), -1;
+    }
+    size_t o = 8;
+    put32(p + 4, 196608);
+    const char *kv[] = {"user", user, "database", "imagedb", "application_name", "t_server"};
+    for (int i = 0; i < 6; i++) memcpy(p + o, kv[i], strlen(kv[i]) + 1), o += strlen(kv[i]) + 1;
+    p[o++] = 0;
+    put32(p, (uint32_t)o);
+    if (pg_wr(c->fd, p, o)) return -1;
+    char t;
+    uint8_t *b = NULL;
+    uint32_t n;
+    char cn[] = "fyko+d2lbbFgONRv9qkxdawL", bare[128], first[256], am[512];
+    uint8_t sp[32], ck[32], sk[32], stored[32], cs[32], proof[32], salt[64];
+    int rc = -1;
+    if (pg_msg(c->fd, &t, &b, &n, false) || t != 'R' || n < 4 || be32(b) != 10 || !memmem(b, n, "SCRAM-SHA-256", 14)) goto fail;
+    free(b), b = NULL;
+    snprintf(bare, sizeof bare, "n=,r=%s", cn);
+    {
+        char msg[200];
+        int ml = snprintf(msg, sizeof msg, "n,,%s", bare);
+        uint8_t q[256];
+        size_t qo = 0;
+        memcpy(q, "SCRAM-SHA-256", 14), qo = 14;
+        put32(q + qo, (uint32_t)ml), qo += 4;
+        memcpy(q + qo, msg, (size_t)ml), qo += (size_t)ml;
+        pg_send(c->fd, 'p', q, (uint32_t)qo);
+    }
+    if (pg_msg(c->fd, &t, &b, &n, false) || t != 'R' || n < 4 || be32(b) != 11) goto fail;
+    snprintf(first, sizeof first, "%.*s", (int)(n - 4), (const char *)b + 4);
+    free(b), b = NULL;
+    const char *rn = strstr(first, "r="), *sn = strstr(first, ",s="), *in = strstr(first, ",i=");
+    if (!rn || !sn || !in || strncmp(rn + 2, cn, strlen(cn))) goto fail;
+    char nonce[200];
+    snprintf(nonce, sizeof nonce, "%.*s", (int)(sn - rn - 2), rn + 2);
+    size_t saltn = b64d(sn + 3, (size_t)(in - sn - 3), salt);
+    uint32_t iter = (uint32_t)atoi(in + 3);
+    imdb_pbkdf2_sha256((const uint8_t *)pw, strlen(pw), salt, saltn, iter, sp);
+    imdb_hmac_sha256(sp, 32, "Client Key", 10, ck);
+    imdb_hmac_sha256(sp, 32, "Server Key", 10, sk);
+    imdb_sha256(ck, 32, stored);
+    char fwp[300];
+    snprintf(fwp, sizeof fwp, "c=biws,r=%s", nonce);
+    snprintf(am, sizeof am, "%s,%s,%s", bare, first, fwp);
+    imdb_hmac_sha256(stored, 32, am, strlen(am), cs);
+    for (int i = 0; i < 32; i++) proof[i] = ck[i] ^ cs[i];
+    char pb[64], fin[400];
+    b64e(proof, 32, pb);
+    snprintf(fin, sizeof fin, "%s,p=%s", fwp, pb);
+    if (g_pg_mid) g_pg_mid(g_pg_mid_arg);
+    pg_send(c->fd, 'p', fin, (uint32_t)strlen(fin));
+    if (pg_msg(c->fd, &t, &b, &n, false)) goto fail;
+    if (t == 'E') {
+        pg_field(b, n, 'M', err, en), pg_field(b, n, 'C', code, 8);
+        goto fail;
+    }
+    uint8_t ss[32];
+    char sv[64];
+    imdb_hmac_sha256(sk, 32, am, strlen(am), ss);
+    b64e(ss, 32, sv);
+    if (t != 'R' || be32(b) != 12 || n != 4 + 2 + strlen(sv) || memcmp(b + 6, sv, strlen(sv))) goto fail; /* the server proven */
+    free(b), b = NULL;
+    for (;;) { /* AuthenticationOk, the ParameterStatus messages, BackendKeyData, then ReadyForQuery */
+        if (pg_msg(c->fd, &t, &b, &n, false)) goto fail;
+        if (t == 'E') {
+            pg_field(b, n, 'M', err, en), pg_field(b, n, 'C', code, 8);
+            goto fail;
+        }
+        if (t == 'K' && n == 8) c->pid = be32(b), c->key = be32(b + 4);
+        if (t == 'S' && n > 13 && !memcmp(b, "is_superuser", 13)) snprintf(c->su, sizeof c->su, "%.*s", (int)(n - 14), (const char *)b + 13);
+        if (t == 'Z') break;
+        free(b), b = NULL;
+    }
+    rc = 0;
+fail:
+    free(b);
+    if (rc) close(c->fd), c->fd = -1;
+    return rc;
+}
+
+/* one Q, its replies to its ReadyForQuery as a log: T[name:oid ...] D[v|v|~] C[tag] E[sqlstate] N I Z[state]; an end of
+ * the connection "EOF". slow: read a few KiB a turn (a reader behind its socket's buffer) */
+static void pg_q(pgc *c, const char *sql, char *log, size_t cap, bool slow, uint64_t *drows)
+{
+    size_t o = 0;
+    log[0] = 0;
+    if (drows) *drows = 0;
+    if (sql) pg_send(c->fd, 'Q', sql, (uint32_t)strlen(sql) + 1);
+    for (;;) {
+        char t;
+        uint8_t *b = NULL;
+        uint32_t n;
+        int r = pg_msg(c->fd, &t, &b, &n, slow);
+        if (r) {
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "%s", r == 1 ? "EOF" : "FAIL");
+            return;
+        }
+        char f[300];
+        if (t == 'T') {
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "T[");
+            uint16_t nc = (uint16_t)(b[0] << 8 | b[1]);
+            uint32_t i = 2;
+            for (uint16_t k = 0; k < nc && i < n; k++) {
+                const char *nm = (const char *)b + i;
+                i += (uint32_t)strlen(nm) + 1;
+                o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "%s%s:%u", k ? " " : "", nm, be32(b + i + 6));
+                if (g_pg_hex) o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "/%u", (unsigned)(b[i + 16] << 8 | b[i + 17])); /* its format */
+                i += 18;
+            }
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "] ");
+        } else if (t == 'D') {
+            if (drows) {
+                (*drows)++;
+            } else {
+                o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "D[");
+                uint16_t nc = (uint16_t)(b[0] << 8 | b[1]);
+                uint32_t i = 2;
+                for (uint16_t k = 0; k < nc && i + 4 <= n; k++) {
+                    uint32_t vl = be32(b + i);
+                    i += 4;
+                    if (vl == 0xffffffffu) o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "%s~", k ? "|" : "");
+                    else if (g_pg_hex) { /* slice 2b: each value as x and its bytes in hex */
+                        o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "%sx", k ? "|" : "");
+                        for (uint32_t j = 0; j < vl && i + j < n; j++) o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "%02x", b[i + j]);
+                        i += vl;
+                    }
+                    else o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "%s%.*s", k ? "|" : "", (int)vl, (const char *)b + i), i += vl;
+                }
+                o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "] ");
+            }
+        } else if (t == 'C') {
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "C[%s] ", (const char *)b);
+        } else if (t == 'E' || t == 'N') {
+            pg_field(b, n, 'C', f, sizeof f);
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "%c[%s] ", t, f);
+        } else if (t == 'I') {
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "I ");
+        } else if (t == 'Z') {
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "Z[%c]", n ? b[0] : '?');
+            free(b);
+            return;
+        } else if (t == 't' && g_pg_hex && n >= 2) { /* slice 2b: ParameterDescription's OIDs */
+            uint16_t np = (uint16_t)(b[0] << 8 | b[1]);
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "t[");
+            for (uint16_t k = 0; k < np && 2u + 4u * k + 4u <= n; k++)
+                o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "%s%u", k ? " " : "", be32(b + 2 + 4 * k));
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "] ");
+        } else {
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "%c ", t);
+        }
+        free(b);
+    }
+}
+
+#define PGQ(c, sql, want)                                                                                          \
+    do {                                                                                                           \
+        char lg_[4096];                                                                                            \
+        const char *sq_ = (sql);                                                                                   \
+        pg_q((c), sq_, lg_, sizeof lg_, false, NULL);                                                              \
+        if (strcmp(lg_, (want))) {                                                                                 \
+            char m_[4600];                                                                                         \
+            snprintf(m_, sizeof m_, "%s\n      want: %s\n      got:  %s", sq_ ? sq_ : "(reading)", (want), lg_);   \
+            test_fail(__FILE__, __LINE__, m_);                                                                     \
+        }                                                                                                          \
+    } while (0)
+
+/* a database served with the v3 socket beside the server's own */
+static imdb_db *serve_pg(imdbs **s, imdbs_opts *extra)
+{
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    if (extra) o = *extra;
+    snprintf(g_pgsock, sizeof g_pgsock, "%s/.s.PGSQL.5432", test_tmpdir());
+    o.pg_socket = g_pgsock;
+    return serve(s, &o);
+}
+
+/* the session: tags, OIDs and texts, NULLs, an error and its SQLSTATE, an empty query, a transaction block aborted by an
+ * error (25P02, COMMIT its ROLLBACK, nothing committed) and recovered by ROLLBACK TO SAVEPOINT; a wrong password and an
+ * unknown user one FATAL 28P01 in the same words; an SSLRequest answered N; the extended protocol refused, FATAL 0A000,
+ * then the close */
+static void t_server_pg_basic(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0 && c.pid > 0);
+    PGQ(&c, "CREATE TABLE pt (id INT64 PRIMARY KEY, s TEXT, d DECIMAL(10,2), g SMALLINT, b BOOL)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "INSERT INTO pt VALUES (1, 'a', 1.50, 7, TRUE), (2, NULL, -0.07, -1, FALSE)", "C[INSERT 0 2] Z[I]");
+    PGQ(&c, "SELECT id, s, d, g, b FROM pt ORDER BY id",
+        "T[id:20 s:25 d:1700 g:20 b:16] D[1|a|1.50|7|t] D[2|~|-0.07|-1|f] C[SELECT 2] Z[I]"); /* g SMALLINT: int8 (COLUMNS carries no width) */
+    PGQ(&c, "UPDATE pt SET s = 'z' WHERE id = 2", "C[UPDATE 1] Z[I]");
+    PGQ(&c, "SELECT * FROM nosuch", "E[42704] Z[I]");
+    PGQ(&c, "", "I Z[I]");
+    PGQ(&c, "SELECT 1 AS a; SELECT 2 AS b", "T[a:20] D[1] C[SELECT 1] T[b:20] D[2] C[SELECT 1] Z[I]");
+    PGQ(&c, "SELECT * FROM nosuch; INSERT INTO pt VALUES (9, 'n', 0, 0, TRUE)", "E[42704] Z[I]"); /* the batch stops */
+    PGQ(&c, "BEGIN; INSERT INTO pt VALUES (3, 'c', 0, 0, TRUE); SELECT * FROM nosuch", "C[BEGIN] C[INSERT 0 1] E[42704] Z[E]");
+    PGQ(&c, "SELECT 1", "E[25P02] Z[E]");
+    PGQ(&c, "COMMIT", "C[ROLLBACK] Z[I]");
+    PGQ(&c, "SELECT COUNT(*) AS n FROM pt", "T[n:20] D[2] C[SELECT 1] Z[I]");
+    PGQ(&c, "BEGIN; INSERT INTO pt VALUES (4, 'd', 0, 0, TRUE); SAVEPOINT s1; SELECT * FROM nosuch",
+        "C[BEGIN] C[INSERT 0 1] C[SAVEPOINT] E[42704] Z[E]");
+    PGQ(&c, "ROLLBACK TO SAVEPOINT s1", "C[ROLLBACK] Z[T]");
+    PGQ(&c, "INSERT INTO pt VALUES (5, 'e', 0, 0, TRUE); COMMIT", "C[INSERT 0 1] C[COMMIT] Z[I]");
+    PGQ(&c, "SELECT COUNT(*) AS n FROM pt", "T[n:20] D[4] C[SELECT 1] Z[I]");
+    pg_send(c.fd, 'X', NULL, 0);
+    close(c.fd);
+    char err2[300], code2[8];
+    CHECK(pg_open(&c, "admin", "wrong", false, err, sizeof err, code) != 0 && !strcmp(code, "28P01"));
+    CHECK(pg_open(&c, "nosuchrole", "wrong", false, err2, sizeof err2, code2) != 0 && !strcmp(code2, "28P01"));
+    CHECK(strstr(err, "password authentication failed for user \"admin\"") && strstr(err2, "for user \"nosuchrole\""));
+    CHECK(pg_open(&c, "admin", "pw-admin", true, err, sizeof err, code) == 0); /* an SSLRequest: N, then the startup */
+    pg_send(c.fd, 'F', "\0\0\0\0", 4); /* the function call protocol: refused, FATAL 0A000 */
+    char lg[512];
+    pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+    CHECK(!strcmp(lg, "E[0A000] EOF"));
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* the stream's cuts: two Qs in one write answered in order; a Q sent a byte at a time; a Q bigger than a read */
+static void t_server_pg_pieces(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    uint8_t two[64];
+    size_t o = 0;
+    const char *q1 = "SELECT 1 AS a", *q2 = "SELECT 2 AS b";
+    for (int i = 0; i < 2; i++) {
+        const char *q = i ? q2 : q1;
+        two[o] = 'Q', put32(two + o + 1, (uint32_t)strlen(q) + 5), memcpy(two + o + 5, q, strlen(q) + 1), o += strlen(q) + 6;
+    }
+    CHECK(pg_wr(c.fd, two, o) == 0);
+    PGQ(&c, NULL, "T[a:20] D[1] C[SELECT 1] Z[I]");
+    PGQ(&c, NULL, "T[b:20] D[2] C[SELECT 1] Z[I]");
+    const char *q3 = "SELECT 3 AS c";
+    uint8_t one[32];
+    one[0] = 'Q', put32(one + 1, (uint32_t)strlen(q3) + 5), memcpy(one + 5, q3, strlen(q3) + 1);
+    for (size_t i = 0; i < strlen(q3) + 6; i++) {
+        CHECK(pg_wr(c.fd, one + i, 1) == 0);
+        usleep(500);
+    }
+    PGQ(&c, NULL, "T[c:20] D[3] C[SELECT 1] Z[I]");
+    char *big = malloc(70000);
+    CHECK(big != NULL);
+    if (big) { /* past one 16 KiB read: the message gathered over several */
+        int k = snprintf(big, 70000, "SELECT LENGTH('");
+        for (int i = 0; i < 60000; i++) big[k++] = 'x';
+        snprintf(big + k, (size_t)(70000 - k), "') AS x");
+        PGQ(&c, big, "T[x:20] D[60000] C[SELECT 1] Z[I]");
+        free(big);
+    }
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* a result far past the socket's buffer to a reader of a few KiB a turn: every row, then its tag, then ReadyForQuery */
+static void t_server_pg_large(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    char lg[512];
+    uint64_t rows = 0;
+    pg_q(&c, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 20000) "
+             "SELECT n, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' AS pad FROM r",
+         lg, sizeof lg, true, &rows);
+    CHECK(rows == 20000 && !strcmp(lg, "T[n:20 pad:25] C[SELECT 20000] Z[I]"));
+    PGQ(&c, "SELECT 7 AS after", "T[after:20] D[7] C[SELECT 1] Z[I]");
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* a KILL from a superuser's IMDBWIR1 session: the v3 session's id its BackendKeyData's; terminated, it reads its error
+ * and the end */
+static void t_server_pg_kill(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    imdbc *a = login("admin", "pw-admin");
+    CHECK(a != NULL);
+    if (a) {
+        CHECK(kill_of(a, IMDBW_KILL_TERMINATE, c.pid, IMDBW_KILLED));
+        char lg[512];
+        pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+        CHECK(!strncmp(lg, "E[", 2) && strstr(lg, "EOF"));
+        imdbc_close(a);
+    }
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* a role past its connection cap: its v3 login answered, then refused by its FATAL (53300) */
+static void t_server_pg_refused(void)
+{
+    imdbs *s = NULL;
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.role_conns = 1;
+    imdb_db *db = serve_pg(&s, &o);
+    CHECK(db);
+    if (!db) return;
+    pgc c1, c2;
+    char err[300], code[8];
+    CHECK(pg_open(&c1, "plain", "pw", false, err, sizeof err, code) == 0);
+    CHECK(pg_open(&c2, "plain", "pw", false, err, sizeof err, code) != 0 && !strcmp(code, "53300"));
+    close(c1.fd);
+    unserve(db, s);
+}
+
+
+/* the 11-24 review's admission through the PostgreSQL front end (pg_login's admit_current): a v3 login whose role changes
+ * between the server's first SCRAM message and the client's proof is refused (28P01, no session listed); a superuser
+ * demoted there is admitted as it now stands (is_superuser off) */
+static imdbc *g_pg_mid_admin;
+static const char *g_pg_mid_sql;
+static void pg_mid_change(void *arg)
+{
+    (void)arg;
+    reply r = {0};
+    SOFT(q1(g_pg_mid_admin, g_pg_mid_sql, &r) == 0 && !r.nerr);
+}
+static void t_server_pg_login_current(void)
+{
+    imdbs *s = NULL;
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.role_conns = 1;
+    imdb_db *db = serve_pg(&s, &o);
+    CHECK(db);
+    if (!db) return;
+    imdbc *a = login("admin", "pw-admin");
+    CHECK(a);
+    reply r = {0};
+    SOFT(q1(a, "CREATE ROLE v1 LOGIN PASSWORD 'pw-v1'", &r) == 0 && !r.nerr);
+    SOFT(q1(a, "CREATE ROLE v2 LOGIN SUPERUSER PASSWORD 'pw-v2'", &r) == 0 && !r.nerr);
+    g_pg_mid_admin = a;
+    g_pg_mid = pg_mid_change;
+    pgc c;
+    char err[300], code[8];
+    g_pg_mid_sql = "ALTER ROLE v1 PASSWORD 'pw-v1b'";
+    SOFT(pg_open(&c, "v1", "pw-v1", false, err, sizeof err, code) != 0 && !strcmp(code, "28P01"));
+    SOFT(list_of(a, &r) && r.nsess == 1); /* admin alone: the refused login never listed */
+    g_pg_mid_sql = "ALTER ROLE v2 NOSUPERUSER";
+    SOFT(pg_open(&c, "v2", "pw-v2", false, err, sizeof err, code) == 0 && !strcmp(c.su, "off"));
+    g_pg_mid = NULL;
+    if (c.fd >= 0) close(c.fd);
+    pgc d; /* v1 as it now stands logs in (role_conns 1: the refused login holds no place) */
+    SOFT(pg_open(&d, "v1", "pw-v1b", false, err, sizeof err, code) == 0);
+    if (d.fd >= 0) close(d.fd);
+    imdbc_close(a);
+    unserve(db, s);
+}
+/* the server stopped under an open v3 session: the client reads the end, the stop never waits on it */
+static void t_server_pg_stop(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    unserve(db, s);
+    char lg[256];
+    pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+    CHECK(strstr(lg, "EOF") != NULL);
+    close(c.fd);
+}
+
+/* group commit: writes over v3 held to their group's durability, then answered (the server group's run under
+ * IMDB_SRV_GROUP=1 holds every test here so; this one asks for it) */
+static void t_server_pg_group(void)
+{
+    imdbs *s = NULL;
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.group_commit = true;
+    g_sync = 1;
+    imdb_db *db = serve_pg(&s, &o);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE gt (id INT64 PRIMARY KEY)", "C[CREATE TABLE] Z[I]");
+    for (int i = 0; i < 20; i++) {
+        char q[64];
+        snprintf(q, sizeof q, "INSERT INTO gt VALUES (%d)", i);
+        PGQ(&c, q, "C[INSERT 0 1] Z[I]");
+    }
+    PGQ(&c, "SELECT COUNT(*) AS n FROM gt", "T[n:20] D[20] C[SELECT 1] Z[I]");
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* an aborted block (err_abort) apart from a doom: another session's ALTER (or ERASE) dooms it while it is aborted, and
+ * ROLLBACK TO SAVEPOINT never undoes that doom (refused 40001), its COMMIT its ROLLBACK, nothing committed; a doom
+ * alone (no error the client saw) leaves COMMIT an error, 40001, never a silent ROLLBACK */
+static void t_server_pg_doom(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE dt (id INT64 PRIMARY KEY, u BIGINT SUBJECT, v INT64)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "INSERT INTO dt VALUES (1, 7, 0)", "C[INSERT 0 1] Z[I]");
+    imdbc *a = login("admin", "pw-admin");
+    CHECK(a != NULL);
+    if (!a) {
+        close(c.fd);
+        unserve(db, s);
+        return;
+    }
+    reply r = {0};
+    /* aborted, then doomed by an ALTER of the table it wrote */
+    PGQ(&c, "BEGIN; INSERT INTO dt VALUES (2, 8, 0); SAVEPOINT s1; SELECT * FROM nosuch",
+        "C[BEGIN] C[INSERT 0 1] C[SAVEPOINT] E[42704] Z[E]");
+    CHECK(q1(a, "ALTER TABLE dt ADD COLUMN z INT64", &r) == 0 && !r.err[0]);
+    PGQ(&c, "ROLLBACK TO SAVEPOINT s1", "E[40001] Z[E]");
+    PGQ(&c, "INSERT INTO dt (id, u, v) VALUES (3, 9, 0)", "E[25P02] Z[E]");
+    PGQ(&c, "COMMIT", "C[ROLLBACK] Z[I]");
+    PGQ(&c, "SELECT COUNT(*) AS n FROM dt", "T[n:20] D[1] C[SELECT 1] Z[I]");
+    /* a doom alone: its COMMIT an error (a retry's 40001), never a ROLLBACK the client did not see coming */
+    PGQ(&c, "BEGIN; INSERT INTO dt (id, u, v) VALUES (4, 10, 0)", "C[BEGIN] C[INSERT 0 1] Z[T]");
+    memset(&r, 0, sizeof r);
+    CHECK(q1(a, "ALTER TABLE dt ADD COLUMN y INT64", &r) == 0 && !r.err[0]);
+    PGQ(&c, "COMMIT", "E[40001] Z[I]");
+    PGQ(&c, "SELECT COUNT(*) AS n FROM dt", "T[n:20] D[1] C[SELECT 1] Z[I]");
+    /* aborted, then doomed by an ERASE of the row it updated */
+    PGQ(&c, "BEGIN; UPDATE dt SET v = 1 WHERE id = 1; SAVEPOINT s2; SELECT * FROM nosuch",
+        "C[BEGIN] C[UPDATE 1] C[SAVEPOINT] E[42704] Z[E]");
+    memset(&r, 0, sizeof r);
+    CHECK(q1(a, "ERASE SUBJECT 7", &r) == 0 && !r.err[0]);
+    PGQ(&c, "ROLLBACK TO SAVEPOINT s2", "E[40001] Z[E]");
+    PGQ(&c, "COMMIT", "C[ROLLBACK] Z[I]");
+    PGQ(&c, "SELECT COUNT(*) AS n FROM dt", "T[n:20] D[0] C[SELECT 1] Z[I]");
+    imdbc_close(a);
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* N2a slice 2: the extended query protocol by the tests' own v3 client: Parse, Bind, Describe, Execute, Sync pipelined;
+ * the unnamed statement and portal replaced; an error and the discard to Sync; Close; the refusals of slice 2 (binary
+ * values and results, a row count past 0); a block's portal gone at its end */
+static size_t px_cstr(uint8_t *p, const char *s)
+{
+    size_t n = strlen(s) + 1;
+    memcpy(p, s, n);
+    return n;
+}
+static void px_parse(int fd, const char *name, const char *q, int n, const uint32_t *oids)
+{
+    uint8_t b[1024];
+    size_t o = px_cstr(b, name);
+    o += px_cstr(b + o, q);
+    b[o++] = (uint8_t)(n >> 8), b[o++] = (uint8_t)n;
+    for (int i = 0; i < n; i++) put32(b + o, oids[i]), o += 4;
+    pg_send(fd, 'P', b, (uint32_t)o);
+}
+static void px_bind(int fd, const char *portal, const char *stmt, int n, const char *const *v, int16_t fmt, int16_t rfmt)
+{
+    uint8_t b[2048];
+    size_t o = px_cstr(b, portal);
+    o += px_cstr(b + o, stmt);
+    b[o++] = 0, b[o++] = (uint8_t)(fmt ? 1 : 0);
+    if (fmt) b[o++] = 0, b[o++] = (uint8_t)fmt;
+    b[o++] = (uint8_t)(n >> 8), b[o++] = (uint8_t)n;
+    for (int i = 0; i < n; i++) {
+        if (!v[i]) {
+            put32(b + o, 0xffffffffu), o += 4;
+            continue;
+        }
+        size_t l = strlen(v[i]);
+        put32(b + o, (uint32_t)l), o += 4;
+        memcpy(b + o, v[i], l), o += l;
+    }
+    b[o++] = 0, b[o++] = (uint8_t)(rfmt ? 1 : 0);
+    if (rfmt) b[o++] = 0, b[o++] = (uint8_t)rfmt;
+    pg_send(fd, 'B', b, (uint32_t)o);
+}
+static void px_named(int fd, char type, char kind, const char *name)
+{
+    uint8_t b[128];
+    b[0] = (uint8_t)kind;
+    size_t o = 1 + px_cstr(b + 1, name);
+    pg_send(fd, type, b, (uint32_t)o);
+}
+static void px_exec(int fd, const char *portal, uint32_t max)
+{
+    uint8_t b[128];
+    size_t o = px_cstr(b, portal);
+    put32(b + o, max), o += 4;
+    pg_send(fd, 'E', b, (uint32_t)o);
+}
+
+static void t_server_pg_ext(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE xt (id INT64 PRIMARY KEY, s TEXT, n DECIMAL(10,2))", "C[CREATE TABLE] Z[I]");
+    /* Parse (declared INT64, then holes), Bind, Describe the portal, Execute, Sync: one pipeline */
+    static const uint32_t oids[3] = {20, 0, 0};
+    px_parse(c.fd, "ins", "INSERT INTO xt VALUES ($1, $2, $3)", 3, oids);
+    const char *v1[3] = {"1", "one", "1.50"};
+    px_bind(c.fd, "", "ins", 3, v1, 0, 0);
+    px_named(c.fd, 'D', 'P', "");
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 n C[INSERT 0 1] Z[I]");
+    /* a statement described: its parameters' OIDs and its row; run twice with other values */
+    px_parse(c.fd, "sel", "SELECT id, s, n FROM xt WHERE id >= $1 ORDER BY id", 0, NULL);
+    px_named(c.fd, 'D', 'S', "sel");
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 t T[id:20 s:25 n:1700] Z[I]");
+    const char *v2[3] = {"2", NULL, "-0.07"};
+    px_bind(c.fd, "", "ins", 3, v2, 0, 0);
+    px_exec(c.fd, "", 0);
+    const char *lo[1] = {"1"};
+    px_bind(c.fd, "p1", "sel", 1, lo, 0, 0);
+    px_exec(c.fd, "p1", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 C[INSERT 0 1] 2 D[1|one|1.50] D[2|~|-0.07] C[SELECT 2] Z[I]");
+    /* p1 gone at the Sync (outside a block): its Execute refused, the rest discarded to the next Sync */
+    px_exec(c.fd, "p1", 0);
+    px_bind(c.fd, "", "sel", 1, lo, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[I]");
+    /* an error mid-pipeline (a value its type refuses): its ERROR, the rest discarded, then the Sync's ReadyForQuery */
+    const char *bad[1] = {"x"};
+    px_bind(c.fd, "", "sel", 1, bad, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[22000] Z[I]");
+    /* after the Sync all goes on */
+    px_bind(c.fd, "", "sel", 1, lo, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 D[1|one|1.50] D[2|~|-0.07] C[SELECT 2] Z[I]");
+    /* slice 2b: a binary value too short for its type refused (08P01, PostgreSQL's), one of its width taken; a binary
+     * result format taken (the bytes: pgx/pqbin against PostgreSQL 14); then slice 2's refusals: a row count, a name taken,
+     * a wrong count of values */
+    px_bind(c.fd, "", "sel", 1, lo, 1, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[08P01] Z[I]");
+    static const char *const wide[1] = {"\x7f\x01\x01\x01\x01\x01\x01\x01"}; /* an int8 past every id */
+    px_bind(c.fd, "", "sel", 1, wide, 1, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 C[SELECT 0] Z[I]");
+    px_bind(c.fd, "", "sel", 1, lo, 0, 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 Z[I]");
+    px_bind(c.fd, "", "sel", 1, lo, 0, 0);
+    px_exec(c.fd, "", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 D[1|one|1.50] s Z[I]"); /* slice 2b: a row count suspends the portal (server_pg_susp) */
+    px_parse(c.fd, "sel", "SELECT 1", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[42P05] Z[I]");
+    px_bind(c.fd, "", "sel", 0, NULL, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[08P01] Z[I]");
+    /* the portals' bytes charged to the server: held while a block keeps a portal, given back at its end */
+    imdbs_counts cn;
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_bind(c.fd, "held", "sel", 1, lo, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 Z[T]");
+    imdbs_counts_get(s, &cn);
+    CHECK(cn.pg_portal_bytes > 0);
+    PGQ(&c, "COMMIT", "C[COMMIT] Z[I]");
+    pg_send(c.fd, 'S', NULL, 0); /* the Sync that ends the block's portals (PostgreSQL's: a COMMIT by Query leaves them to it) */
+    PGQ(&c, NULL, "Z[I]");
+    imdbs_counts_get(s, &cn);
+    CHECK(cn.pg_portal_bytes == 0);
+    /* Close: the statement gone; closing one not there is no error (PostgreSQL's) */
+    px_named(c.fd, 'C', 'S', "sel");
+    px_named(c.fd, 'C', 'S', "nosuch");
+    px_named(c.fd, 'D', 'S', "sel");
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "3 3 E[26000] Z[I]");
+    /* the unnamed statement replaced: a portal bound to it runs its own statement (its engine statement kept, an orphan,
+     * until its last portal goes: PostgreSQL 14's), never the new text with its values */
+    px_parse(c.fd, "", "SELECT 1 AS a", 0, NULL);
+    px_bind(c.fd, "p2", "", 0, NULL, 0, 0);
+    px_parse(c.fd, "", "SELECT 2 AS a", 0, NULL);
+    px_exec(c.fd, "p2", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 1 D[1] C[SELECT 1] Z[I]"); /* the portal runs its own statement (PostgreSQL 14's) */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", "SELECT 1 AS a", 0, NULL);
+    px_bind(c.fd, "p2", "", 0, NULL, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 Z[T]");
+    px_parse(c.fd, "", "SELECT 2 AS a", 0, NULL); /* the portal outlives the Sync (a block) and its statement's replacement */
+    px_exec(c.fd, "p2", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 D[1] C[SELECT 1] Z[T]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* Close of a statement: its portals live on (PostgreSQL 14's; the protocol's docs say otherwise) */
+    px_parse(c.fd, "q", "SELECT 3 AS a", 0, NULL);
+    px_bind(c.fd, "p3", "q", 0, NULL, 0, 0);
+    px_named(c.fd, 'C', 'S', "q");
+    px_exec(c.fd, "p3", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 3 D[3] C[SELECT 1] Z[I]"); /* Close S leaves its portals (PostgreSQL 14's, whatever the docs say) */
+    /* DEALLOCATE ALL through a Query drops the protocol's statements too (PostgreSQL's): a Bind refused by the client's name */
+    px_parse(c.fd, "q", "SELECT 4 AS a", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 Z[I]");
+    PGQ(&c, "DEALLOCATE ALL", "C[DEALLOCATE ALL] Z[I]");
+    px_bind(c.fd, "", "q", 0, NULL, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[26000] Z[I]");
+    /* a PREPARE through a Query never meets the protocol's statements (theirs are named $pg<k>, which SQL cannot spell; in
+     * PostgreSQL the two share one name space: a deviation, pg-slice2.md) */
+    px_parse(c.fd, "q", "SELECT 5 AS a", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 Z[I]");
+    PGQ(&c, "PREPARE q AS SELECT 6 AS a", "C[PREPARE] Z[I]");
+    px_bind(c.fd, "", "q", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 D[5] C[SELECT 1] Z[I]");
+    PGQ(&c, "EXECUTE q", "T[a:20] D[6] C[SELECT 1] Z[I]");
+    /* names: one not UTF-8 refused as malformed (08P01), never echoed; one of 64 bytes past the bound */
+    px_parse(c.fd, "\xff", "SELECT 1", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[08P01] Z[I]");
+    px_parse(c.fd, "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", "SELECT 1", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[08P01] Z[I]");
+    /* kinds a prepared statement does not take, through Parse: run as written at their Execute */
+    px_parse(c.fd, "", "BEGIN", 0, NULL);
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_named(c.fd, 'D', 'P', "");
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 n C[BEGIN] Z[T]");
+    px_parse(c.fd, "", "COMMIT", 0, NULL);
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 C[COMMIT] Z[I]");
+    px_parse(c.fd, "", "", 0, NULL); /* an empty text: EmptyQueryResponse */
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 I Z[I]");
+    px_parse(c.fd, "", "SHOW TABLES", 0, NULL); /* rows, never prepared: refused for now */
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[0A000] Z[I]");
+    px_parse(c.fd, "ins", "INSERT INTO xt VALUES ($1, $2, $3)", 3, oids); /* (the DEALLOCATE ALL above took it) */
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 Z[I]");
+    /* inside a block: an error aborts it (25P02 after), as the simple protocol's */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_bind(c.fd, "", "ins", 3, v1, 0, 0); /* id 1 again: a duplicate key */
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 E[23000] Z[E]");
+    PGQ(&c, "SELECT 1", "E[25P02] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    PGQ(&c, "SELECT COUNT(*) AS n FROM xt", "T[n:20] D[2] C[SELECT 1] Z[I]");
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_bind(c.fd, "left", "ins", 3, v1, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 Z[T]");
+    close(c.fd);
+    for (int i = 0; i < 200; i++) { /* the session's end gives back what it held (a portal bound and left in a block) */
+        imdbs_counts_get(s, &cn);
+        if (!cn.pg_portal_bytes && !cn.live) break;
+        usleep(10000);
+    }
+    CHECK(cn.pg_portal_bytes == 0);
+    unserve(db, s);
+}
+
+/* the 11-25 finding (pgx/pqser.c): a SERIALIZABLE block's first statement through Parse. A describe before the block's first
+ * statement holds the catalog rules to the snapshot its run takes (it had held them to snapshot 0: every table, view and
+ * catalog view refused, 40001, at every Parse right after BEGIN); a table made after the run's snapshot still refused at
+ * the run; a describe never dooms the block */
+static void t_server_pg_serial(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c, d;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    CHECK(pg_open(&d, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE st (id INT64 PRIMARY KEY)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "INSERT INTO st VALUES (1), (2)", "C[INSERT 0 2] Z[I]");
+    PGQ(&c, "CREATE VIEW sv AS SELECT id FROM st", "C[CREATE VIEW] Z[I]");
+    static const char *const q[] = {"SELECT COUNT(*) AS n FROM st", "SELECT COUNT(*) AS n FROM sv",
+                                    "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_name = 'st'"};
+    static const char *const want[] = {"1 2 T[n:20] D[2] C[SELECT 1] Z[T]", "1 2 T[n:20] D[2] C[SELECT 1] Z[T]",
+                                     "1 2 T[n:20] D[1] C[SELECT 1] Z[T]"};
+    for (int i = 0; i < 3; i++) {
+        PGQ(&c, "BEGIN ISOLATION LEVEL SERIALIZABLE", "C[BEGIN] Z[T]");
+        px_parse(c.fd, "", q[i], 0, NULL);
+        px_bind(c.fd, "", "", 0, NULL, 0, 0);
+        px_named(c.fd, 'D', 'P', ""); /* libpq's PQexecParams' Describe (Bind takes a describe's refusal as none) */
+        px_exec(c.fd, "", 0);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, want[i]);
+        PGQ(&c, "COMMIT", "C[COMMIT] Z[I]");
+    }
+    /* a table made after the block's snapshot (its first statement took it): Parse and Bind pass (Bind takes a describe's
+     * refusal as no describe), the run refuses it as a simple Query's */
+    PGQ(&c, "BEGIN ISOLATION LEVEL SERIALIZABLE", "C[BEGIN] Z[T]");
+    PGQ(&c, "SELECT COUNT(*) AS n FROM st", "T[n:20] D[2] C[SELECT 1] Z[T]");
+    PGQ(&d, "CREATE TABLE st2 (id INT64 PRIMARY KEY)", "C[CREATE TABLE] Z[I]");
+    px_parse(c.fd, "", "SELECT COUNT(*) AS n FROM st2", 0, NULL);
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 E[40001] Z[E]"); /* Parse and Bind pass, the run refuses */
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    close(c.fd);
+    close(d.fd);
+    unserve(db, s);
+}
+
+
+/* slice 2b: a Bind of raw values (len UINT32_MAX: NULL) with its parameters' formats and its results' (each list as given) */
+static void px_bind_x(int fd, const char *portal, const char *stmt, uint16_t np, const uint8_t *const *v, const uint32_t *len,
+                      uint16_t npf, const uint16_t *pf, uint16_t nrf, const uint16_t *rf)
+{
+    uint8_t b[4096];
+    size_t o = px_cstr(b, portal);
+    o += px_cstr(b + o, stmt);
+    b[o++] = (uint8_t)(npf >> 8), b[o++] = (uint8_t)npf;
+    for (uint16_t i = 0; i < npf; i++) b[o++] = (uint8_t)(pf[i] >> 8), b[o++] = (uint8_t)pf[i];
+    b[o++] = (uint8_t)(np >> 8), b[o++] = (uint8_t)np;
+    for (uint16_t i = 0; i < np; i++) {
+        put32(b + o, len[i]), o += 4;
+        if (len[i] != UINT32_MAX) memcpy(b + o, v[i], len[i]), o += len[i];
+    }
+    b[o++] = (uint8_t)(nrf >> 8), b[o++] = (uint8_t)nrf;
+    for (uint16_t i = 0; i < nrf; i++) b[o++] = (uint8_t)(rf[i] >> 8), b[o++] = (uint8_t)rf[i];
+    pg_send(fd, 'B', b, (uint32_t)o);
+}
+
+/* slice 2b: binary through the extended protocol, in the server (the bytes: pgx/pqbin against PostgreSQL 14). Results: one
+ * code for every column, one a column mixed, a portal's Describe carrying its codes, another count refused (08P01).
+ * Parameters by the OIDs the ParameterDescription gave (no types declared): SMALLINT, DECIMAL, an ENUM, an undecided $n.
+ * Values PostgreSQL takes and imagedb's types do not (24:00:00, a date past 9999) refused by the Execute, the session
+ * going on. (SMALLINT and INTEGER results go as int8, 8 bytes, OID 20: the result's INT64 widths, a known gap) */
+static void t_server_pg_bin(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TYPE mood AS ENUM ('sad', 'ok')", "C[CREATE TYPE] Z[I]");
+    PGQ(&c, "CREATE TABLE bx (id INT64 PRIMARY KEY, s TEXT, d DECIMAL(10,2), i2 SMALLINT, m mood, t TIME)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "INSERT INTO bx VALUES (1, 'ab', 1.50, -2, 'ok', '10:00:00'), (2, NULL, -0.07, 7, 'sad', NULL)", "C[INSERT 0 2] Z[I]");
+    px_parse(c.fd, "q", "SELECT id, s, d FROM bx ORDER BY id", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 Z[I]");
+    g_pg_hex = true;
+    static const uint16_t one[1] = {1}, mixed[3] = {0, 1, 0}, two[2] = {1, 1};
+    px_bind_x(c.fd, "", "q", 0, NULL, NULL, 0, NULL, 1, one); /* every column binary */
+    px_named(c.fd, 'D', 'P', "");
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 T[id:20/1 s:25/1 d:1700/1] D[x0000000000000001|x6162|x000200000000000200011388] "
+                  "D[x0000000000000002|~|x0001ffff4000000202bc] C[SELECT 2] Z[I]");
+    px_bind_x(c.fd, "", "q", 0, NULL, NULL, 0, NULL, 3, mixed); /* one a column */
+    px_named(c.fd, 'D', 'P', "");
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 T[id:20/0 s:25/1 d:1700/0] D[x31|x6162|x312e3530] D[x32|~|x2d302e3037] C[SELECT 2] Z[I]");
+    px_bind_x(c.fd, "", "q", 0, NULL, NULL, 0, NULL, 2, two); /* two codes for three columns */
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[08P01] Z[I]");
+    g_pg_hex = false;
+    /* parameters by the described OIDs: Describe S first, then each binary as that OID's form */
+    px_parse(c.fd, "w", "SELECT id FROM bx WHERE i2 = $1 AND d > $2 AND m = $3", 0, NULL);
+    px_named(c.fd, 'D', 'S', "w");
+    pg_send(c.fd, 'S', NULL, 0);
+    g_pg_hex = true;
+    PGQ(&c, NULL, "1 t[21 1700 25] T[id:20/0] Z[I]"); /* SMALLINT int2, DECIMAL numeric, an ENUM text */
+    g_pg_hex = false;
+    char lg[512];
+    static const uint8_t i2b[2] = {0xff, 0xfe}, d1[10] = {0, 1, 0, 0, 0, 0, 0, 2, 0, 1}; /* -2; 1.00 */
+    static const uint8_t okb[2] = {'o', 'k'};
+    const uint8_t *pv[3] = {i2b, d1, okb};
+    static const uint32_t pl[3] = {2, 10, 2};
+    static const uint16_t pf1[1] = {1};
+    px_bind_x(c.fd, "", "w", 3, pv, pl, 1, pf1, 0, NULL);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 D[1] C[SELECT 1] Z[I]");
+    /* an undecided $n: described as text, its binary the text's bytes */
+    px_parse(c.fd, "u", "SELECT $1 AS x", 0, NULL);
+    static const uint8_t hi[2] = {'h', 'i'};
+    const uint8_t *uv[1] = {hi};
+    static const uint32_t ul[1] = {2};
+    px_bind_x(c.fd, "", "u", 1, uv, ul, 1, pf1, 0, NULL);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[hi] C[SELECT 1] Z[I]");
+    /* PostgreSQL's values past imagedb's types: 24:00:00 and a date past 9999, refused by the Execute; the session on */
+    static const uint32_t tdecl[1] = {1083}, ddecl[1] = {1082};
+    static const uint8_t t24[8] = {0, 0, 0, 0x14, 0x1d, 0xd7, 0x60, 0}; /* 86400000000 */
+    static const uint8_t dpast[4] = {0, 0x2c, 0x95, 0xd4};               /* 10000-01-01 */
+    const uint8_t *tv[1] = {t24}, *dv[1] = {dpast};
+    static const uint32_t tl[1] = {8}, dl[1] = {4};
+    px_parse(c.fd, "", "SELECT id FROM bx WHERE t = $1", 1, tdecl);
+    px_bind_x(c.fd, "", "", 1, tv, tl, 1, pf1, 0, NULL);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+    SOFT(!strncmp(lg, "1 ", 2) && strstr(lg, "E[") && strstr(lg, "Z[I]"));
+    px_parse(c.fd, "", "SELECT CAST($1 AS DATE) AS d", 1, ddecl);
+    px_bind_x(c.fd, "", "", 1, dv, dl, 1, pf1, 0, NULL);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+    SOFT(!strncmp(lg, "1 ", 2) && strstr(lg, "E[") && strstr(lg, "Z[I]"));
+    PGQ(&c, "SELECT COUNT(*) AS n FROM bx", "T[n:20] D[2] C[SELECT 1] Z[I]");
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* slice 2b: a portal fetched in parts (an Execute's row count), held to PostgreSQL 14's own answers (pgx/pgsusp-pg.out, a
+ * raw v3 client against a private postgres:14): each Execute's rows then PortalSuspended, the last its CommandComplete of
+ * its own rows, an Execute past the end SELECT 0; a portal gone at a Sync outside a block, kept across one inside, gone
+ * at COMMIT; 25P02 after an error in the block; another statement between two Executes of one portal; a portal run
+ * whole executed again (SELECT 0; an INSERT's 55000); a named portal across a Query in a block; the held rows' bytes
+ * charged while held and given back at the portal's end */
+static void t_server_pg_susp(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE su (id INT64 PRIMARY KEY)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "INSERT INTO su VALUES (1), (2), (3), (4), (5)", "C[INSERT 0 5] Z[I]");
+    static const char sel[] = "SELECT id FROM su ORDER BY id";
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    for (int i = 0; i < 4; i++) px_exec(c.fd, "p", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] D[2] s D[3] D[4] s D[5] C[SELECT 1] C[SELECT 0] Z[I]");
+    px_exec(c.fd, "p", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[I]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "p", 2);
+    px_exec(c.fd, "p", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] D[2] s D[3] D[4] D[5] C[SELECT 3] Z[I]");
+    /* a block: across a Sync, gone at COMMIT; the held rows charged meanwhile */
+    imdbs_counts cn;
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "q", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "q", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] D[2] s Z[T]");
+    imdbs_counts_get(s, &cn);
+    uint64_t held = cn.pg_portal_bytes;
+    px_exec(c.fd, "q", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[3] D[4] s Z[T]");
+    PGQ(&c, "COMMIT", "C[COMMIT] Z[I]");
+    px_exec(c.fd, "q", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[I]");
+    imdbs_counts_get(s, &cn);
+    SOFT(held > 0 && cn.pg_portal_bytes == 0); /* the held rows charged, given back at the block's end */
+    /* an error in the block after a suspension: the portal refused with the block (25P02) */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "r", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "r", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+    char lg[512];
+    pg_q(&c, "SELECT 1 / 0 AS x", lg, sizeof lg, false, NULL);
+    SOFT(!strncmp(lg, "E[", 2) && strstr(lg, "Z[E]"));
+    px_exec(c.fd, "r", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[25P02] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* another statement between two Executes of one portal */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "a", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "a", 2);
+    px_parse(c.fd, "", "SELECT 42 AS x", 0, NULL);
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    px_exec(c.fd, "a", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] D[2] s 1 2 D[42] C[SELECT 1] D[3] D[4] s Z[T]");
+    PGQ(&c, "COMMIT", "C[COMMIT] Z[I]");
+    /* a portal run whole, executed again: SELECT 0; an INSERT's: 55000 */
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "w", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "w", 0);
+    px_exec(c.fd, "w", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] D[2] D[3] D[4] D[5] C[SELECT 5] C[SELECT 0] Z[I]");
+    px_parse(c.fd, "", "INSERT INTO su VALUES (6)", 0, NULL);
+    px_bind(c.fd, "i", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "i", 0);
+    px_exec(c.fd, "i", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 C[INSERT 0 1] E[55000] Z[I]");
+    /* a named portal across a Query in a block; the named statement across COMMIT */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "n", sel, 0, NULL);
+    px_bind(c.fd, "b", "n", 0, NULL, 0, 0);
+    px_exec(c.fd, "b", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+    PGQ(&c, "SELECT 7 AS x", "T[x:20] D[7] C[SELECT 1] Z[T]");
+    px_exec(c.fd, "b", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[2] s Z[T]");
+    PGQ(&c, "COMMIT", "C[COMMIT] Z[I]");
+    px_bind(c.fd, "c", "n", 0, NULL, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 Z[I]");
+    /* a portal bound outside a block, BEGIN executed in the same pipeline, then the portal: it lives on (PostgreSQL 14's:
+     * 1 2 1 2 C[BEGIN] D[1] s Z[T]) */
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "tb", "", 0, NULL, 0, 0);
+    px_parse(c.fd, "bg", "BEGIN", 0, NULL);
+    px_bind(c.fd, "", "bg", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    px_exec(c.fd, "tb", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 1 2 C[BEGIN] D[1] s Z[T]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* held rows at a close: given back by the session's end */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_bind(c.fd, "h", "n", 0, NULL, 0, 0);
+    px_exec(c.fd, "h", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 D[1] s Z[T]");
+    close(c.fd);
+    for (int w = 0; w < 300; w++) {
+        imdbs_counts_get(s, &cn);
+        if (!cn.pg_portal_bytes) break;
+        usleep(10000);
+    }
+    SOFT(cn.pg_portal_bytes == 0);
+    unserve(db, s);
+}
+
+/* slice 2b, the advisor's 15:4x review: a portal's lifetime and the statements' table. (1) the table full and the unnamed
+ * statement replaced while a portal holds it (an orphan frees no slot): refused (54000), never written past its end, the
+ * session on; (2) a block the engine ends itself (idle_in_transaction_timeout), a block begun since: the old portal is
+ * gone (34000), never the dead transaction's rows; (3) Parse and Bind in an aborted block refused (25P02) but ROLLBACK's
+ * (PostgreSQL 14's, pgx/pgsusp-pg.out); (4) 600 replacements of a held unnamed statement: each orphan released with its
+ * last portal (without the release its engine statements fill the session's 512) */
+static void t_server_pg_lifetimes(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8], lg[1024];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE lt (id INT64 PRIMARY KEY)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "INSERT INTO lt VALUES (1), (2), (3)", "C[INSERT 0 3] Z[I]");
+    static const char sel[] = "SELECT id FROM lt ORDER BY id";
+    /* (4) first, while the table is empty: 600 replacements, each portal held */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    bool all = true;
+    for (int i = 0; i < 600 && all; i++) {
+        px_parse(c.fd, "", sel, 0, NULL);
+        px_bind(c.fd, "", "", 0, NULL, 0, 0);
+        px_exec(c.fd, "", 1);
+        pg_send(c.fd, 'S', NULL, 0);
+        pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+        all = !strcmp(lg, "1 2 D[1] s Z[T]");
+        if (!all) fprintf(stderr, "    replacement %d: %s\n", i, lg);
+    }
+    SOFT(all);
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* (4b) 600 blocks, each ending with an orphan whose portal the block's end drops (pgx_portal_drop's release) */
+    for (int i = 0; i < 600 && all; i++) {
+        pg_q(&c, "BEGIN", lg, sizeof lg, false, NULL);
+        all = !strcmp(lg, "C[BEGIN] Z[T]");
+        px_parse(c.fd, "", sel, 0, NULL);
+        px_bind(c.fd, "o", "", 0, NULL, 0, 0);
+        px_exec(c.fd, "o", 1);
+        px_parse(c.fd, "", "SELECT 8 AS y", 0, NULL); /* the held one an orphan */
+        pg_send(c.fd, 'S', NULL, 0);
+        pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+        all = all && !strcmp(lg, "1 2 D[1] s 1 Z[T]");
+        if (!all) fprintf(stderr, "    block %d: %s\n", i, lg);
+        pg_q(&c, "ROLLBACK", lg, sizeof lg, false, NULL);
+        all = all && !strcmp(lg, "C[ROLLBACK] Z[I]");
+    }
+    SOFT(all);
+    /* (1) the table full: 511 named statements of no engine slot and the unnamed one; a portal holds the unnamed */
+    for (int i = 0; i < 511; i++) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "s%d", i);
+        px_parse(c.fd, nm, "SET statement_timeout = 0", 0, NULL);
+    }
+    pg_send(c.fd, 'S', NULL, 0);
+    pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+    SOFT(!strstr(lg, "E["));
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "h", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "h", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+    px_parse(c.fd, "", "SELECT 9 AS x", 0, NULL); /* would orphan the held one: no slot for the new */
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[54000] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    for (int i = 0; i < 511; i++) { /* the named ones closed: room again */
+        char nm[16];
+        snprintf(nm, sizeof nm, "s%d", i);
+        px_named(c.fd, 'C', 'S', nm);
+    }
+    pg_send(c.fd, 'S', NULL, 0);
+    pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+    SOFT(!strstr(lg, "E["));
+    /* (2) a block the engine ends itself, then another: the old portal gone */
+    PGQ(&c, "SET idle_in_transaction_timeout = 200", "C[SET] Z[I]");
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "old", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "old", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+    usleep(800000); /* past the timeout: the tick ends the block (nothing the server is sent meanwhile) */
+    px_exec(c.fd, "old", 1); /* the next message the old portal's: its transaction gone, never its rows */
+    pg_send(c.fd, 'S', NULL, 0);
+    pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+    fprintf(stderr, "    after the timeout: %s\n", lg);
+    SOFT(!strcmp(lg, "E[25P02] Z[E]")); /* doomed by the timeout: its held rows refused as the engine refuses it */
+    pg_q(&c, "ROLLBACK", lg, sizeof lg, false, NULL);
+    PGQ(&c, "SET idle_in_transaction_timeout = 0", "C[SET] Z[I]");
+    /* (3) Parse and Bind in an aborted block refused, ROLLBACK's taken */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    pg_q(&c, "SELECT 1 / 0 AS x", lg, sizeof lg, false, NULL);
+    SOFT(strstr(lg, "Z[E]") != NULL);
+    px_parse(c.fd, "ab", "SELECT 1", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[25P02] Z[E]");
+    px_parse(c.fd, "", "ROLLBACK", 0, NULL);
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 C[ROLLBACK] Z[I]");
+    PGQ(&c, "SELECT COUNT(*) AS n FROM lt", "T[n:20] D[3] C[SELECT 1] Z[I]");
+    close(c.fd);
+    unserve(db, s);
+}
+/* a KILL against the extended protocol (the advisor's 11-25 backlog): an Execute running is cancelled (57014; the
+ * messages after it to the Sync skipped, ReadyForQuery idle) and its session goes on; a terminate mid-Execute is its ERROR
+ * then the close. (A KILL marks the session's head request: a Parse or a Bind there takes it with no effect, as
+ * PostgreSQL's cancel with no query running does nothing.) */
+static void t_server_pg_ext_kill(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    imdbc *a = login("admin", "pw-admin");
+    CHECK(a);
+    if (!a) {
+        unserve(db, s);
+        return;
+    }
+    load_rows(a, 400);
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "SET statement_timeout = 30000", "C[SET] Z[I]");
+    static const char slow[] = "SELECT COUNT(*) AS n FROM big2 AS a, big2 AS b WHERE a.v + b.v = 99"; /* minutes */
+    for (int round = 0; round < 2; round++) { /* 0: cancel, 1: terminate */
+        uint64_t before = started_now(s);
+        px_parse(c.fd, "", slow, 0, NULL);
+        px_bind(c.fd, "", "", 0, NULL, 0, 0);
+        px_exec(c.fd, "", 0);
+        px_parse(c.fd, "", "SELECT 1 AS one", 0, NULL); /* skipped: after the Execute's error, to the Sync */
+        px_bind(c.fd, "", "", 0, NULL, 0, 0);
+        px_exec(c.fd, "", 0);
+        pg_send(c.fd, 'S', NULL, 0);
+        wait_started(s, before);
+        uint64_t t0 = imdb_mono_ns();
+        SOFT(kill_of(a, round ? IMDBW_KILL_TERMINATE : IMDBW_KILL_CANCEL, c.pid, IMDBW_KILLED));
+        char lg[512];
+        if (!round) {
+            PGQ(&c, NULL, "1 2 E[57014] Z[I]");
+            SOFT((imdb_mono_ns() - t0) / 1000000u < 20000);
+            PGQ(&c, "SELECT 2 AS two", "T[two:20] D[2] C[SELECT 1] Z[I]"); /* the session goes on */
+        } else {
+            pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+            SOFT(strstr(lg, "E[") && strstr(lg, "EOF"));
+        }
+    }
+    close(c.fd);
+    imdbc_close(a);
+    unserve(db, s);
+}
 const test_case server_tests[] = {
+    {"server_pg_basic", t_server_pg_basic},
+    {"server_pg_pieces", t_server_pg_pieces},
+    {"server_pg_large", t_server_pg_large},
+    {"server_pg_kill", t_server_pg_kill},
+    {"server_pg_refused", t_server_pg_refused},
+    {"server_pg_login_current", t_server_pg_login_current},
+    {"server_pg_stop", t_server_pg_stop},
+    {"server_pg_group", t_server_pg_group},
+    {"server_pg_doom", t_server_pg_doom},
+    {"server_pg_ext", t_server_pg_ext},
+    {"server_pg_serial", t_server_pg_serial},
+    {"server_pg_ext_kill", t_server_pg_ext_kill},
+    {"server_pg_bin", t_server_pg_bin},
+    {"server_pg_susp", t_server_pg_susp},
+    {"server_pg_lifetimes", t_server_pg_lifetimes},
     {"server_group_commit", t_server_group_commit},
     {"server_group_scan", t_server_group_scan},
     {"server_group_kill", t_server_group_kill},

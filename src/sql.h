@@ -135,6 +135,8 @@ typedef struct imdb_result {
     uint64_t nrows, caprows;
     imdb_buf text;           /* backing store for TEXT cells */
     char status[512];        /* e.g. "INSERT 3", "VERIFY ok: ..." */
+    char verb[24];           /* N2a: the statement's command tag in SQL's words ("SELECT", "INSERT", "CREATE TABLE", ...; "" for an empty; kept on a failure
+                              * statement): the PostgreSQL front end's CommandComplete, never read from status's words */
     char path[128];          /* access path(s) used (two join plans' names and " = ... (cross-checked)": P2 S4) */
     uint64_t snap;           /* SELECT: the commit it was answered at (compare views at the same one) */
     bool has_snap, snap_own; /* snap is set; it also saw this transaction's own pending writes */
@@ -223,7 +225,21 @@ int imdb_describe(imdb_session *s, const char *name, imdb_result *res, imdb_para
  * are); type 0 leaves it to its uses. Each checked: a column type, each field its type's alone; at most IMDB_MAX_PARAMS */
 int imdb_prepare_ex(imdb_session *s, const char *name, const char *sql, size_t len, const imdb_param_desc *types,
                     uint16_t ntypes, imdb_err *e);
+/* N2a slice 2: what a statement's text is, for the PostgreSQL front end's Parse: a kind a prepared statement takes (SELECT,
+ * INSERT, UPDATE, DELETE), one that runs as written and returns no rows (BEGIN, COMMIT, SET, DDL, ...), or one that returns
+ * rows but is never prepared (SHOW, EXPLAIN, VERIFY, COPY, EXECUTE); its greatest $n. A text that does not parse: its error */
+enum { IMDB_STMT_PREPARABLE = 1, IMDB_STMT_PLAIN = 2, IMDB_STMT_ROWS = 3 };
+int imdb_stmt_probe(const char *sql, size_t len, int *klass, uint16_t *nparam, bool *txexit, imdb_err *e); /* txexit: COMMIT, ROLLBACK, ROLLBACK TO (an aborted block takes them alone) */
+/* whether the session holds a prepared statement of this name (the front end's: a DEALLOCATE ALL drops its statements too) */
+bool imdb_prepared_has(const imdb_session *s, const char *name);
+/* N2a slice 2: a $n's text (the PostgreSQL front end's text-format parameter) as a value of its described type, by the
+ * text-input rule COPY's fields take (exact or refused), a BOOL by PostgreSQL's boolin forms; a UUID's or BYTEA's bytes in
+ * buf (n bytes at least), a TEXT pointing into txt; an undecided $n (type 0) a TEXT */
+int imdb_param_from_text(imdb_session *s, const imdb_param_desc *d, const char *txt, uint32_t n, uint8_t *buf, imdb_value *v,
+                         imdb_err *e);
 int imdb_deallocate(imdb_session *s, const char *name, imdb_err *e);
+/* N2a: a statement kind's command tag (imdb_result.verb's): NULL for no kind */
+const char *imdb_stmt_verb(int kind);
 /* P2 S10: the stream COPY ... FROM STDIN reads and COPY ... TO STDOUT writes (rd or wr NULL: that one refused), arg
  * passed to each; until set, COPY is refused. No COPY names a file: the client opens the operator's and serves it here */
 void imdb_session_copy_io(imdb_session *s, imdb_copy_read_fn rd, imdb_copy_write_fn wr, void *arg);

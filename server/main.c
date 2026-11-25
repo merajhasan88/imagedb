@@ -15,6 +15,7 @@
 #include <time.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "../src/db.h"
@@ -37,7 +38,7 @@ static int usage(void)
           "                      [--preauth-timeout MS] [--preauth-per-addr N] [--socket-reserve N] [--slice-ms MS]\n"
           "                      [--queue-max N] [--send-timeout MS] [--conn-cap BYTES] [--reply-budget BYTES]\n"
           "                      [--role-copy-spool BYTES] [--role-slow-statement-ms MS] [--role-idle-session MS]\n"
-          "                      [--disk-headroom BYTES]\n"
+          "                      [--disk-headroom BYTES] [--pg-socket-dir DIR [--pg-port N]]\n"
           "       imagedb-server cert SDIR [--name NAME]... [--renew]\n", stderr);
     return 2;
 }
@@ -139,11 +140,21 @@ int main(int argc, char **argv)
     bool durable_ack = false;
     uint64_t mem_limit = 0, seg_cache = 0;
     bool iceberg = false;
+    const char *pg_dir = NULL; /* N2a slice 1 */
+    unsigned pg_port = 5432;
+    char pg_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
     const char *anchor = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--socket") && i + 1 < argc) sock = argv[++i];
         else if (!strcmp(argv[i], "--server-dir") && i + 1 < argc) sdir = argv[++i];
         else if (!strcmp(argv[i], "--tcp") && i + 1 < argc) tcp = argv[++i]; /* N1c: TLS 1.3 on TCP beside the socket */
+        else if (!strcmp(argv[i], "--pg-socket-dir") && i + 1 < argc) pg_dir = argv[++i]; /* N2a slice 1: PostgreSQL's protocol */
+        else if (!strcmp(argv[i], "--pg-port") && i + 1 < argc) {
+            char *end;
+            unsigned long v = strtoul(argv[++i], &end, 10);
+            if (*end || !v || v > 65535) return usage();
+            pg_port = (unsigned)v;
+        }
         else if (!strcmp(argv[i], "--events") && i + 1 < argc) events = argv[++i]; /* the engine's event log (P1 M2) */
         else if (!strcmp(argv[i], "--stats") && i + 1 < argc) stats = argv[++i];   /* the engine's stats export (P1 M1) */
         else if (!strcmp(argv[i], "--max-conns") && i + 1 < argc) {
@@ -290,6 +301,14 @@ int main(int argc, char **argv)
     }
     so.socket_path = sock;
     so.tcp = tcp;
+    if (pg_dir) { /* N2a slice 1: DIR/.s.PGSQL.PORT, the name libpq looks for (host=DIR port=PORT) */
+        int k = snprintf(pg_path, sizeof pg_path, "%s/.s.PGSQL.%u", pg_dir, pg_port);
+        if (k < 0 || (size_t)k >= sizeof pg_path) {
+            fprintf(stderr, "imagedb-server: --pg-socket-dir: the socket's path past %zu bytes\n", sizeof pg_path - 1);
+            return 2;
+        }
+        so.pg_socket = pg_path;
+    }
     so.server_dir = sdir;
     imdbs *s = NULL;
     if (imdbs_start(db, &so, &s, &e)) {

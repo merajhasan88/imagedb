@@ -287,19 +287,24 @@ static void t_prep_rules(void)
     /* in a transaction: PREPARE and DEALLOCATE are the session's, never the transaction's */
     CHECK(run("BEGIN") == 0 && run("PREPARE e AS SELECT 5") == 0 && run("ROLLBACK") == 0);
     EXPECT("EXECUTE e", "x\n5\n");
-    /* the bound: 256 a session */
+    /* the bound: IMDB_MAX_PREPARED a session */
     CHECK(run("DEALLOCATE ALL") == 0);
-    char sql[64];
-    for (int i = 0; i < 256; i++) {
+    char sql[64], want[96];
+    for (int i = 0; i < (int)IMDB_MAX_PREPARED; i++) {
         snprintf(sql, sizeof sql, "PREPARE p%d AS SELECT %d", i, i);
         if (run(sql) != 0) {
             test_fail(__FILE__, __LINE__, g_e.msg);
             break;
         }
     }
-    EXPECT("PREPARE p256 AS SELECT 256", "ERR a session prepares at most 256 statements");
-    EXPECT("EXECUTE p255", "x\n255\n");
-    CHECK(run("DEALLOCATE p17") == 0 && run("PREPARE p256 AS SELECT 256") == 0); /* room again */
+    snprintf(sql, sizeof sql, "PREPARE p%u AS SELECT %u", IMDB_MAX_PREPARED, IMDB_MAX_PREPARED);
+    snprintf(want, sizeof want, "ERR a session prepares at most %u statements", IMDB_MAX_PREPARED);
+    EXPECT(sql, want);
+    snprintf(want, sizeof want, "x\n%u\n", IMDB_MAX_PREPARED - 1);
+    char last[32];
+    snprintf(last, sizeof last, "EXECUTE p%u", IMDB_MAX_PREPARED - 1);
+    EXPECT(last, want);
+    CHECK(run("DEALLOCATE p17") == 0 && run(sql) == 0); /* room again */
     EXPECT("EXECUTE p256", "x\n256\n");
     CHECK(run("DEALLOCATE ALL") == 0);
     CHECK(run("DROP TABLE k") == 0);
@@ -615,13 +620,14 @@ static void t_prep_describe(void)
             desc_vs(wr[k][0], wr[k][2], wr[k][1]);
             CHECK(run("ROLLBACK") == 0);
         }
-        /* UPDATE ... FROM: refused by the describe (its join runs whole: the front end's gap list), taken by a run */
-        imdb_result ud;
-        imdb_err ue = {0};
-        CHECK(run("PREPARE uf AS UPDATE t SET x = t.x + u.v FROM u WHERE u.tid = t.id AND u.id = $1 RETURNING t.id") == 0);
-        CHECK(imdb_describe(&g_s, "uf", &ud, NULL, NULL, &ue) == IMDB_ERR_UNSUPPORTED && strstr(ue.msg, "a describe of") && !g_s.rows_tested);
-        imdb_result_free(&ud);
-        CHECK(run("BEGIN") == 0 && run("EXECUTE uf (1)") == 0 && run("ROLLBACK") == 0);
+        /* UPDATE ... FROM and DELETE ... USING: described as a write (SET, the join's WHERE and RETURNING typed by the probe, no
+         * pair made), each run's COLUMNS the describe's */
+        CHECK(run("PREPARE uf AS UPDATE t SET x = t.x + u.v FROM u WHERE u.tid = t.id AND u.id = $1 RETURNING t.id, u.v") == 0);
+        CHECK(run("PREPARE du AS DELETE FROM t USING u WHERE u.tid = t.id AND u.id = $1 RETURNING t.id, u.id") == 0);
+        CHECK(run("BEGIN") == 0);
+        desc_vs("uf", "EXECUTE uf (1)", "uf");
+        desc_vs("du", "EXECUTE du (2)", "du");
+        CHECK(run("ROLLBACK") == 0);
         CHECK(run("DEALLOCATE ALL") == 0);
         CHECK(run("CHECKPOINT") == 0 && run("SET cross_check = on") == 0);
     }
