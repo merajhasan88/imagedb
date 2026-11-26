@@ -293,9 +293,11 @@ imagedb-server also speaks PostgreSQL's protocol 3.0 on a Unix-domain socket of 
 `DIR/.s.PGSQL.PORT`, the name libpq looks for), so `psql "host=DIR user=ROLE dbname=imagedb"` and libpq-based
 clients log in with SCRAM-SHA-256 and run the simple query protocol and the extended one (Parse, Bind, Describe,
 Execute, Close, Sync) in text and binary formats, a portal fetched in parts by an Execute's row count (its rows held
-between Executes, at most 16 MiB a connection). Verified with psql 14 and libpq programs, psycopg 3.2, asyncpg 0.30 and
-Npgsql 8.0 (with `Server Compatibility Mode=NoTypeLoading`: below), each on the socket; pgjdbc connects over TCP alone
-(below). Values are PostgreSQL 14's text and binary forms (held byte for byte to
+between Executes, at most 16 MiB a connection). Verified with psql 14 and libpq programs; psycopg 3.2, asyncpg 0.30 and
+Npgsql 8.0 (with `Server Compatibility Mode=NoTypeLoading`: below), each on the socket and over TLS, log in, take their
+startup settings, bind a parameter and cancel their own statements; pgjdbc 42.7 over TLS (below) runs a typed round trip
+of every type it binds (past its `prepareThreshold`, a named statement with binary results), a batch, `setQueryTimeout`,
+`setReadOnly` and `setTransactionIsolation`, each answer PostgreSQL 14's but the version and the default level. Values are PostgreSQL 14's text and binary forms (held byte for byte to
 a PostgreSQL 14 through libpq), with its CommandComplete tags, its SQLSTATE classes and its transaction-block rule
 (an error aborts the block: 25P02 until ROLLBACK). READ ONLY blocks and the session's defaults (`BEGIN READ ONLY`,
 `SET SESSION CHARACTERISTICS`: a write refused with 25006), and `SHOW` of a setting by either protocol (Parse
@@ -306,7 +308,20 @@ privileges where its session opens, a refused one a FATAL before anything runs (
 what its SET may; another switch in `options` is refused). TimeZone, DateStyle, application_name and
 default_transaction_read_only are reported by ParameterStatus at the login and before each ReadyForQuery after they
 change (PostgreSQL 14's rule); the startup's own values come just after the login, before the first reply.
-Not yet: TCP and TLS (pgjdbc connects over TCP by default), CancelRequest, COPY
+Over TCP (`--pg-tcp`) a client asks for TLS by an SSLRequest and gets TLS 1.3 alone, by the server directory's
+certificate; a startup in plaintext is refused before any SASL (28000, as PostgreSQL's hostssl lines refuse one), and
+bytes sent behind an SSLRequest are refused before its answer (08P01). SCRAM-SHA-256-PLUS (tls-server-end-point,
+PostgreSQL 14's binding) is offered first: libpq (psql, psycopg), Npgsql and pgjdbc bind by default, asyncpg never;
+`--pg-channel-binding require` offers PLUS alone. psql 14's verify-full needs the certificate's DNS name (libpq 14
+matches no address in it: `host=NAME hostaddr=ADDR`). Held to PostgreSQL 14 by a raw client's 19 cases (each verdict,
+code and words) and by psql, psycopg 3.2, asyncpg 0.30, Npgsql 8.0 and pgjdbc 42.7 over TLS against both. The logins are counted by
+binding (`server.pg.logins_tls_plus`, `.logins_tls_unbound`, `.binding_refused`). A CancelRequest, in plaintext or inside TLS,
+cancels the statement its session runs (pgjdbc's `setQueryTimeout`, libpq's `PQcancel` and `cancel_safe`, Npgsql's
+`CommandTimeout`, asyncpg's timeouts: 57014); one that lands between statements cancels nothing, as PostgreSQL's. A
+Bind's text for a TIMESTAMP, TIME or DATE may carry a numeric offset after the value, ignored as PostgreSQL's input
+ignores it (pgjdbc's `setTimestamp`, `setTime` and `setDate` send the JVM's); a TIMESTAMPTZ applies its offset; the same
+literal in SQL text is still refused. A Parse's declared parameter types come back as declared in ParameterDescription.
+Not yet: COPY
 FROM (COPY TO sends imagedb's CSV, not PostgreSQL's text format), the SQLSTATE sub-codes (23505 where the class
 says 23000), npgsql's type loading (`pg_type`), SMALLINT and INTEGER results as int2 and int4 (they go as int8). A
 session prepares at most 512 statements, and a role's session at most its prepared bytes (`--role-prepared-bytes`,
@@ -748,8 +763,10 @@ Command-line options (`imagedb` with no arguments prints the commands):
 | `--socket PATH` | imagedb-server, imagedb-client | the server's Unix-domain socket (made 0600; its directory is yours to keep 0700) | required (the server) |
 | `--server-dir SDIR` | imagedb-server | the server's directory: its secret (made once, 0600), `tls/` (`cert`) and `spool/` | required |
 | `--tcp ADDR:PORT` | imagedb-server | TLS 1.3 on TCP beside the socket (`[::1]:5544` for IPv6; port 0: any, printed) | none |
-| `--pg-socket-dir DIR` | imagedb-server | PostgreSQL's protocol 3.0 on a Unix socket DIR/.s.PGSQL.PORT, the name libpq looks for (`psql "host=DIR port=PORT user=ROLE"`): SCRAM-SHA-256, the simple query protocol (the simple and extended query protocols; no TLS or COPY FROM yet) | none |
+| `--pg-socket-dir DIR` | imagedb-server | PostgreSQL's protocol 3.0 on a Unix socket DIR/.s.PGSQL.PORT, the name libpq looks for (`psql "host=DIR port=PORT user=ROLE"`): SCRAM-SHA-256, the simple and extended query protocols (no TLS on the socket; no COPY FROM yet) | none |
 | `--pg-port N` | imagedb-server | the port in the v3 socket's name (no TCP: libpq's naming) | 5432 |
+| `--pg-tcp ADDR:PORT` | imagedb-server | PostgreSQL's protocol on TCP: an SSLRequest answered S, then TLS 1.3 by the server directory's certificate (`imagedb-server cert`); a plaintext startup refused (28000); SCRAM-SHA-256-PLUS (tls-server-end-point) offered before SCRAM-SHA-256 (`psql "host=NAME port=PORT sslmode=verify-full sslrootcert=SDIR/tls/ca.crt"`) | none |
+| `--pg-channel-binding prefer\|require` | imagedb-server | `--pg-tcp`'s logins: SCRAM-SHA-256-PLUS offered and plain SCRAM-SHA-256 taken too, or PLUS alone (a client that cannot bind, asyncpg, refused); require needs `--pg-tcp` | prefer |
 | `--max-conns N` | imagedb-server | connections at once; one past it is closed unread. Each may hold 8 file descriptors (its socket, a wake pipe, up to 4 reply spools and a COPY's), so the server needs about 8 N + 448 of them: it raises its soft `RLIMIT_NOFILE` to the hard limit, and refuses to start when the hard limit is lower (the default 256 needs 2,496: a unit's `LimitNOFILE=`) | 256 |
 | `--spool-dir DIR` | imagedb-server | where COPY's spool files go (0700; unnamed files) | SDIR/spool |
 | `--copy-spool BYTES` | imagedb-server | every spool's bytes at once (K, M or G), each file by its size until freed: COPY FROM's data, COPY TO's rings and the results spooled past their connection's room; a COPY FROM's data past it fails at once, a read's result past it fails by name, a write's never | 4G |

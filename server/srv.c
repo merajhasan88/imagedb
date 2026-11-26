@@ -159,6 +159,9 @@ struct conn {
     bool pgv;            /* N2a slice 1: came by the PostgreSQL protocol's socket: its login v3's, then pg its streams */
     pgfe *pg;            /* N2a slice 1: once logged in, its v3 translation (its thread's alone) */
     char rep[4][64];     /* slice 3b: the reported settings' values its client last heard (pg_report) */
+    uint32_t pgkey;      /* slice 3b: its BackendKeyData's key (imdb_random's), set under mu once logged in (pgkey_set): a
+                          * CancelRequest names the session by its id (BackendKeyData's pid) and this key */
+    bool pgkey_set;
     pgfe_startup *ps;    /* N2a slice 3b: its StartupMessage's settings (framed by its thread at the login, applied and
                           * freed by the engine thread where it opens the session: pg_startup) */
     struct pgx *px;      /* N2a slice 2: its extended protocol's statements and portals (the engine thread's alone) */
@@ -205,9 +208,12 @@ struct imdbs {
     int lfd, stop[2];
     int tfd;             /* N1c: the TCP listener (-1: none) */
     int pfd;             /* N2a slice 1: the PostgreSQL protocol's Unix socket (-1: none) */
+    int ptfd;            /* N2a slice 3b: the PostgreSQL protocol's TCP listener (-1: none) */
     char ppath[sizeof(((struct sockaddr_un *)0)->sun_path)];
     imdbt_ctx *tls;      /* its TLS context */
+    imdbt_ctx *pgtls;    /* N2a slice 3b: the v3 listener's (tls.c's v3 context: the same certificate) */
     uint16_t tcp_port;
+    uint16_t pg_tcp_port; /* N2a slice 3b */
     int cert_days;
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
     pthread_t engine, acceptor;
@@ -1457,7 +1463,9 @@ static int pg_describe(conn *c, pgx *x, const pgstmt *t, const pgport *po, bool 
         uint8_t pb[2 + 4 * IMDB_MAX_PARAMS];
         pb[0] = (uint8_t)(np >> 8), pb[1] = (uint8_t)np;
         for (uint16_t i = 0; i < np; i++) {
-            uint32_t oid = pgfe_param_oid(pd[i].type, pd[i].width);
+            /* slice 3b: a type the Parse declared answered as declared (PostgreSQL's; pgjdbc's setString declares VARCHAR, 1043,
+             * and refuses a ParameterDescription naming another for it), the type the engine gave otherwise */
+            uint32_t oid = i < t->ndecl && t->doid && t->doid[i] ? t->doid[i] : pgfe_param_oid(pd[i].type, pd[i].width);
             pb[2 + 4 * i] = (uint8_t)(oid >> 24), pb[3 + 4 * i] = (uint8_t)(oid >> 16), pb[4 + 4 * i] = (uint8_t)(oid >> 8);
             pb[5 + 4 * i] = (uint8_t)oid;
         }
@@ -2627,6 +2635,29 @@ static bool pg_send(conn *c, imdbw_buf *b, uint64_t deadline)
     return ok;
 }
 
+/* N2a slice 3b: PostgreSQL's CancelRequest (in plaintext, as libpq 14's and pgjdbc's, or inside TLS): the v3 session whose
+ * BackendKeyData it names (its id and key, the key compared in constant time) has its running statement cancelled, as
+ * IMDBWIR1's CANCEL does; a statement only queued, an idle session or no match: nothing. Never
+ * answered (PostgreSQL's: the connection closed) */
+static void pg_cancel(imdbs *s, uint32_t pid, uint32_t key)
+{
+    pthread_mutex_lock(&s->mu);
+    for (conn *o = s->conns; o; o = o->next) {
+        if (!o->pgv || !o->pgkey_set || o->id != pid) continue;
+        uint8_t a[4], b[4];
+        memcpy(a, &o->pgkey, 4), memcpy(b, &key, 4);
+        if (!imdb_ct_eq(a, b, 4)) break;
+        if (o->running && o->ses_open) { /* (v3 has no COPY FROM: no upload to refuse, and another connection's spool is
+                                          * its own thread's alone) */
+            imdb_session_cancel(&o->ses);
+            s->n.cancels++;
+            pthread_cond_broadcast(&s->cv);
+        }
+        break;
+    }
+    pthread_mutex_unlock(&s->mu);
+}
+
 static bool pg_login(conn *c)
 {
     imdbs *s = c->s;
@@ -2648,13 +2679,47 @@ static bool pg_login(conn *c)
             pg_send(c, &b, deadline);
             goto out;
         }
-        if (st.code == PGFE_SSL_REQUEST || st.code == PGFE_GSSENC_REQUEST) { /* no TLS for v3 in slice 1 */
+        if ((st.code == PGFE_SSL_REQUEST || st.code == PGFE_GSSENC_REQUEST) && c->tls) { /* inside TLS: PostgreSQL 14's
+                                                                                          * refusal of either (raw/rawtls-pg.out) */
+            pgfe_put_error(&b, true, "0A000", st.code == PGFE_SSL_REQUEST ? "unsupported frontend protocol 1234.5679: server supports 3.0 to 3.0"
+                                                                          : "unsupported frontend protocol 1234.5680: server supports 3.0 to 3.0");
+            pg_send(c, &b, deadline);
+            goto out;
+        }
+        if (st.code == PGFE_SSL_REQUEST && c->tcp) { /* N2a slice 3b: S, then TLS 1.3 by the v3 context */
+            uint8_t pk;
+            if (recv(c->fd, &pk, 1, MSG_PEEK | MSG_DONTWAIT) > 0) { /* bytes sent before the answer (CVE-2021-23214's
+                                                                       * rule): never read as the TLS session's */
+                pgfe_put_error(&b, true, "08P01", "received unencrypted data after SSL request");
+                pg_send(c, &b, deadline);
+                goto out;
+            }
+            imdb_err te = {0};
+            if (write_full(c, (const uint8_t *)"S", 1, deadline) || imdbt_new(s->pgtls, c->fd, NULL, &c->tls, &te)) goto out;
+            if (!handshake(c, deadline)) goto out; /* (ALPN none or "postgresql", TLS 1.3 alone: tls.c) */
+            continue;
+        }
+        if (st.code == PGFE_SSL_REQUEST || st.code == PGFE_GSSENC_REQUEST) { /* the socket: no TLS (nor GSSAPI) on it */
             if (write_full(c, (const uint8_t *)"N", 1, deadline)) goto out;
             continue;
         }
         break;
     }
-    if (st.code != PGFE_PROTO_30) goto out; /* a CancelRequest (slice 2), or three requests in a row */
+    if (st.code == PGFE_CANCEL_REQUEST) { /* slice 3b: served, never answered (in plaintext or inside TLS: PostgreSQL's) */
+        pg_cancel(s, st.cancel_pid, st.cancel_key);
+        decided = true; /* (not a refused login) */
+        goto out;
+    }
+    if (st.code != PGFE_PROTO_30) goto out; /* three requests in a row */
+    if (c->tcp && !c->tls) { /* N2a slice 3b: a startup in plaintext on TCP refused before any SASL (PostgreSQL's hostssl rule
+                              * and its words) */
+        char m[300];
+        snprintf(m, sizeof m, "no pg_hba.conf entry for host \"%s\", user \"%s\", database \"%s\", no encryption", c->addr, st.user,
+                 st.database);
+        pgfe_put_error(&b, true, "28000", m);
+        pg_send(c, &b, deadline);
+        goto out;
+    }
     logins *l = logins_take(s);
     const login *lo = NULL;
     for (uint32_t i = 0; l && i < l->n && !lo; i++)
@@ -2677,21 +2742,42 @@ static bool pg_login(conn *c)
     }
     uint32_t rid = lo ? lo->id : 0;
     logins_put(s, l); /* the keys are copied: the snapshot may go (lo with it) */
-    static const char mechs[] = "SCRAM-SHA-256\0"; /* the list, ended by an empty name */
-    pgfe_put_auth(&b, 10, mechs, sizeof mechs);
+    /* the list, ended by an empty name; N2a slice 3b: over TLS SCRAM-SHA-256-PLUS first (tls-server-end-point: the
+     * certificate's hash), alone under --pg-channel-binding require */
+    static const char mechs[] = "SCRAM-SHA-256\0", mplus[] = "SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0", monly[] = "SCRAM-SHA-256-PLUS\0";
+    uint8_t ep[32];
+    bool plus = c->tls && imdbt_ctx_endpoint_ok(s->pgtls) && imdbt_endpoint(c->tls, ep) == 0;
+    bool only = plus && s->o.pg_cb_require;
+    if (only) pgfe_put_auth(&b, 10, monly, sizeof monly);
+    else if (plus) pgfe_put_auth(&b, 10, mplus, sizeof mplus);
+    else pgfe_put_auth(&b, 10, mechs, sizeof mechs);
     pgfe_scram sc;
     uint32_t n = 0;
     bool proven = false;
     char sfinal[64];
+    memset(&sc, 0, sizeof sc);
+    bool cbref = false;
     if (!pg_send(c, &b, deadline) || pg_read_msg(c, 'p', pkt, PGFE_SASL_MAX + 64, &n, deadline) ||
-        pgfe_scram_first(&sc, pkt, n, salt, saltlen, iter, &e)) {
-        if (e.msg[0]) pgfe_put_error(&b, true, "28000", e.msg), pg_send(c, &b, deadline);
+        (only && (n < 19 || memcmp(pkt, "SCRAM-SHA-256-PLUS", 19)) && /* (its NUL compared too) */
+         (cbref = true, memcpy(sc.code, "08P01", 6), imdb_fail(&e, IMDB_ERR_AUTH, "client selected an invalid SASL authentication mechanism"))) ||
+        pgfe_scram_first(&sc, pkt, n, salt, saltlen, iter, plus ? ep : NULL, &e)) {
+        if (e.msg[0]) pgfe_put_error(&b, true, sc.code[0] ? sc.code : "28000", e.msg), pg_send(c, &b, deadline);
+        if (cbref || sc.bindref) {
+            pthread_mutex_lock(&s->mu);
+            s->n.pg_cb_refused++;
+            pthread_mutex_unlock(&s->mu);
+        }
         goto wipe;
     }
     pgfe_put_auth(&b, 11, sc.first, sc.flen);
     if (!pg_send(c, &b, deadline) || pg_read_msg(c, 'p', pkt, PGFE_SASL_MAX, &n, deadline) ||
         pgfe_scram_final(&sc, pkt, n, stored, server_key, &proven, sfinal, &e)) {
-        if (e.msg[0]) pgfe_put_error(&b, true, "28000", e.msg), pg_send(c, &b, deadline);
+        if (e.msg[0]) pgfe_put_error(&b, true, sc.code[0] ? sc.code : "28000", e.msg), pg_send(c, &b, deadline);
+        if (sc.bindref) {
+            pthread_mutex_lock(&s->mu);
+            s->n.pg_cb_refused++;
+            pthread_mutex_unlock(&s->mu);
+        }
         goto wipe;
     }
     /* the 11-24 review's rule, as authenticate's: admitted against the logins as they stand, its superuser flag theirs */
@@ -2700,6 +2786,8 @@ static bool pg_login(conn *c)
     if (ok) {
         s->n.logins++;
         s->n.role_refused += c->refuse != NULL;
+        s->n.pg_tls_plus += c->tls && sc.plus; /* N2a slice 3b: over TLS, by binding */
+        s->n.pg_tls_unbound += c->tls && !sc.plus;
     } else {
         s->n.refusals++;
     }
@@ -2707,10 +2795,15 @@ static bool pg_login(conn *c)
     decided = true;
     if (ok) {
         uint32_t key = 0;
-        if (imdb_random(&key, sizeof key, &e)) key = (uint32_t)c->id * 2654435761u;
+        if (imdb_random(&key, sizeof key, &e)) ok = false; /* (slice 3b: never a key one could guess: the login fails) */
+        if (ok) { /* (a CancelRequest finds it from here on) */
+            pthread_mutex_lock(&s->mu);
+            c->pgkey = key, c->pgkey_set = true;
+            pthread_mutex_unlock(&s->mu);
+        }
         pgfe_put_auth(&b, 12, sfinal, strlen(sfinal));
         pgfe_put_auth(&b, 0, NULL, 0);
-        ok = pg_send(c, &b, deadline);
+        ok = ok && pg_send(c, &b, deadline);
         /* slice 3b: its settings applied by the engine thread at the session's open (pg_startup), which reports them */
         if (ok && st.nset && (c->ps = imdbw_alloc(1, sizeof st))) memcpy(c->ps, &st, sizeof st);
         else if (ok && st.nset) ok = false;
@@ -3483,11 +3576,12 @@ static void *conn_main(void *arg)
     conn *c = arg;
     imdbs *s = c->s;
     bool slot = !c->tcp || addr_slot(c); /* the socket's took its slot at the accept */
-    if (slot && c->tcp) { /* its TLS session made here, by this thread, once it has a slot: a refused connection costs none */
+    if (slot && c->tcp && !c->pgv) { /* its TLS session made here, by this thread, once it has a slot: a refused connection
+                                     * costs none (N2a slice 3b: v3's made by pg_login, after its plaintext SSLRequest) */
         imdb_err e = {0};
         if (imdbt_new(s->tls, c->fd, NULL, &c->tls, &e)) c->tls = NULL;
     }
-    bool authed = slot && (!c->tcp || c->tls) && (c->pgv ? pg_login(c) : authenticate(c)); /* N2a slice 1: v3's */
+    bool authed = slot && (!c->tcp || c->tls || c->pgv) && (c->pgv ? pg_login(c) : authenticate(c)); /* N2a slice 1: v3's */
     pthread_mutex_lock(&s->mu);
     c->preauth = false;
     if (slot) { /* a connection that never took a slot gives none back */
@@ -3833,16 +3927,17 @@ static void tcp_opts(int fd)
 /* one connection from a ready listener: the socket's in its own pre-auth pool; TCP's below max_conns less the socket's
  * reserve, and from one address at most a quarter of max_conns (never under twice preauth_per_addr) before
  * authentication (waiting or authenticating); its TLS session made by its own thread once it has a slot (addr_slot) */
-/* kind: 0 the socket, 1 TCP, 2 (N2a slice 1) the PostgreSQL protocol's socket (the socket's pool and room) */
+/* kind: 0 the socket, 1 TCP, 2 (N2a slice 1) the PostgreSQL protocol's socket (the socket's pool and room), 3 (slice 3b)
+ * the PostgreSQL protocol's TCP (TCP's pool, room and per-address bound, shared with IMDBWIR1's) */
 static void take(imdbs *s, int kind, pthread_attr_t *at)
 {
-    bool tcp = kind == 1;
+    bool tcp = kind == 1 || kind == 3;
     uint32_t maxc = s->o.max_conns ? s->o.max_conns : 256;
     uint32_t reserve = s->o.socket_reserve ? s->o.socket_reserve : 16, per_addr = s->o.preauth_per_addr ? s->o.preauth_per_addr : 8;
     if (reserve > maxc / 2) reserve = maxc / 2;
     struct sockaddr_storage sa;
     socklen_t salen = sizeof sa;
-    int fd = accept4(tcp ? s->tfd : kind == 2 ? s->pfd : s->lfd, tcp ? (struct sockaddr *)&sa : NULL, tcp ? &salen : NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    int fd = accept4(kind == 1 ? s->tfd : kind == 3 ? s->ptfd : kind == 2 ? s->pfd : s->lfd, tcp ? (struct sockaddr *)&sa : NULL, tcp ? &salen : NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (fd < 0) return;
     conn *c = imdbw_alloc(1, sizeof *c);
     if (!c) {
@@ -3869,7 +3964,7 @@ static void take(imdbs *s, int kind, pthread_attr_t *at)
         conn_free(c); /* one past a limit is closed unread */
         return;
     }
-    c->preauth = true, c->tcp = tcp, c->pgv = kind == 2;
+    c->preauth = true, c->tcp = tcp, c->pgv = kind == 2 || kind == 3;
     c->id = ++s->next_id; /* N1e stage two */
     c->authing = !tcp; /* a TCP connection authenticates once its address and its pool have room (addr_slot) */
     c->next = s->conns;
@@ -3901,21 +3996,23 @@ static void *accept_main(void *arg)
         /* each listener polled while its own pre-auth pool has room: TCP's full never stops the socket's logins */
         pthread_mutex_lock(&s->mu);
         reap(s);
-        bool unix_room = s->npreauth < maxp, tcp_room = s->tfd >= 0 && s->npre_tcp < maxp;
+        bool unix_room = s->npreauth < maxp, tcp_room = (s->tfd >= 0 || s->ptfd >= 0) && s->npre_tcp < maxp;
         while (!unix_room && !tcp_room && !s->stopping) {
             pthread_cond_wait(&s->pacv, &s->mu);
-            unix_room = s->npreauth < maxp, tcp_room = s->tfd >= 0 && s->npre_tcp < maxp;
+            unix_room = s->npreauth < maxp, tcp_room = (s->tfd >= 0 || s->ptfd >= 0) && s->npre_tcp < maxp;
         }
         bool stopping = s->stopping;
         pthread_mutex_unlock(&s->mu);
         if (stopping) break;
-        struct pollfd pf[4] = {{unix_room ? s->lfd : -1, POLLIN, 0}, {s->stop[0], POLLIN, 0}, {tcp_room ? s->tfd : -1, POLLIN, 0},
-                               {unix_room ? s->pfd : -1, POLLIN, 0}}; /* N2a slice 1: the v3 socket in the socket's pool */
-        if (poll(pf, 4, 200) < 0 && errno != EINTR) break;
+        struct pollfd pf[5] = {{unix_room ? s->lfd : -1, POLLIN, 0}, {s->stop[0], POLLIN, 0}, {tcp_room ? s->tfd : -1, POLLIN, 0},
+                               {unix_room ? s->pfd : -1, POLLIN, 0},  /* N2a slice 1: the v3 socket in the socket's pool */
+                               {tcp_room ? s->ptfd : -1, POLLIN, 0}}; /* slice 3b: the v3 TCP listener in TCP's */
+        if (poll(pf, 5, 200) < 0 && errno != EINTR) break;
         if (pf[1].revents) break;
         if (pf[0].revents & POLLIN) take(s, 0, &at); /* each ready listener served in a turn */
         if (pf[2].revents & POLLIN) take(s, 1, &at);
         if (pf[3].revents & POLLIN) take(s, 2, &at);
+        if (pf[4].revents & POLLIN) take(s, 3, &at);
     }
     pthread_attr_destroy(&at);
     return NULL;
@@ -3954,16 +4051,16 @@ static int listen_unix(const char *path, int *fd, char *keep, imdb_err *e)
 }
 
 /* N1c: "ADDR:PORT" ("[ADDR]:PORT" for IPv6) as a TCP listener; the port bound (an ephemeral one's number) */
-static int listen_tcp(imdbs *s, const char *spec, imdb_err *e)
+static int listen_tcp(const char *spec, const char *opt, int *fdp, uint16_t *portp, imdb_err *e)
 {
     char host[128], port[16];
     const char *colon = strrchr(spec, ':');
     if (!colon || colon == spec || strlen(colon + 1) >= sizeof port || !colon[1])
-        return imdb_fail(e, IMDB_ERR_INVALID, "--tcp ADDR:PORT ([ADDR]:PORT for IPv6)");
+        return imdb_fail(e, IMDB_ERR_INVALID, "%s ADDR:PORT ([ADDR]:PORT for IPv6)", opt);
     size_t hl = (size_t)(colon - spec);
     const char *h = spec;
     if (spec[0] == '[' && hl >= 2 && spec[hl - 1] == ']') h = spec + 1, hl -= 2;
-    if (hl >= sizeof host) return imdb_fail(e, IMDB_ERR_INVALID, "--tcp: an address too long");
+    if (hl >= sizeof host) return imdb_fail(e, IMDB_ERR_INVALID, "%s: an address too long", opt);
     memcpy(host, h, hl);
     host[hl] = 0;
     memcpy(port, colon + 1, strlen(colon + 1) + 1);
@@ -3971,12 +4068,12 @@ static int listen_tcp(imdbs *s, const char *spec, imdb_err *e)
     memset(&hints, 0, sizeof hints);
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV | AI_PASSIVE; /* an address, never a name to resolve */
-    if (getaddrinfo(host, port, &hints, &ai) || !ai) return imdb_fail(e, IMDB_ERR_INVALID, "--tcp: not an address and port");
+    if (getaddrinfo(host, port, &hints, &ai) || !ai) return imdb_fail(e, IMDB_ERR_INVALID, "%s: not an address and port", opt);
     int fd = socket(ai->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0), one = 1;
     int rc = IMDB_OK;
     if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) || bind(fd, ai->ai_addr, ai->ai_addrlen) ||
         listen(fd, 128))
-        rc = imdb_fail(e, IMDB_ERR_IO, "--tcp %s: %s", spec, strerror(errno));
+        rc = imdb_fail(e, IMDB_ERR_IO, "%s %s: %s", opt, spec, strerror(errno));
     freeaddrinfo(ai);
     struct sockaddr_storage sa;
     socklen_t sl = sizeof sa;
@@ -3985,8 +4082,8 @@ static int listen_tcp(imdbs *s, const char *spec, imdb_err *e)
         if (fd >= 0) close(fd);
         return rc;
     }
-    s->tfd = fd;
-    s->tcp_port = ntohs(sa.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&sa)->sin6_port : ((struct sockaddr_in *)&sa)->sin_port);
+    *fdp = fd;
+    *portp = ntohs(sa.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&sa)->sin6_port : ((struct sockaddr_in *)&sa)->sin_port);
     return IMDB_OK;
 }
 
@@ -3998,7 +4095,7 @@ int imdbs_start(imdb_db *db, const imdbs_opts *o, imdbs **out, imdb_err *e)
     if (db->failed) return imdb_fail(e, IMDB_ERR_STATE, "the database handle has failed: reopen it");
     imdbs *s = imdbw_alloc(1, sizeof *s);
     if (!s) return imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
-    s->db = db, s->o = *o, s->lfd = -1, s->tfd = -1, s->pfd = -1, s->stop[0] = s->stop[1] = -1, s->spool_dfd = -1;
+    s->db = db, s->o = *o, s->lfd = -1, s->tfd = -1, s->pfd = -1, s->ptfd = -1, s->stop[0] = s->stop[1] = -1, s->spool_dfd = -1;
     s->obj_dfd = imdbsp_subdir(db->dirfd, "objects"); /* (-1: none yet, or none to read: the others are read) */
     s->o.socket_path = s->o.tcp = s->o.server_dir = s->o.spool_dir = NULL; /* the caller's strings: used here alone */
     pthread_mutexattr_t ma; /* error-checking: a relock by its holder answers EDEADLK (srv_stats leaves its rows out), never
@@ -4046,7 +4143,19 @@ int imdbs_start(imdb_db *db, const imdbs_opts *o, imdbs **out, imdb_err *e)
         if (!rc && o->cb_any && !imdbt_ctx_endpoint_ok(s->tls)) /* §8f: one hash, SHA-256, for every driver */
             rc = imdb_fail(e, IMDB_ERR_INVALID, "--channel-binding any: the server's certificate is not signed with SHA-256 "
                                                 "(tls-server-end-point would need another hash)");
-        if (!rc) rc = listen_tcp(s, o->tcp, e);
+        if (!rc) rc = listen_tcp(o->tcp, "--tcp", &s->tfd, &s->tcp_port, e);
+    }
+    if (!rc && o->pg_cb_require && !o->pg_tcp) /* N2a slice 3b: a binding is TLS's */
+        rc = imdb_fail(e, IMDB_ERR_INVALID, "--pg-channel-binding require needs --pg-tcp (a binding is TLS's: the socket has none)");
+    if (!rc && o->pg_tcp) { /* N2a slice 3b: PostgreSQL's protocol on TCP: an SSLRequest, then TLS 1.3 (tls.c's v3 context) */
+        if (!o->server_dir) rc = imdb_fail(e, IMDB_ERR_INVALID, "--pg-tcp needs the server directory's certificate");
+        int days = 0;
+        if (!rc) rc = imdbt_server_ctx_pg(o->server_dir, &s->pgtls, &days, e);
+        if (!rc && !s->tls) s->cert_days = days; /* (the same certificate: one count to warn by) */
+        if (!rc && o->pg_cb_require && !imdbt_ctx_endpoint_ok(s->pgtls))
+            rc = imdb_fail(e, IMDB_ERR_INVALID, "--pg-channel-binding require: the server's certificate is not signed with SHA-256 "
+                                                "(tls-server-end-point would need another hash)");
+        if (!rc) rc = listen_tcp(o->pg_tcp, "--pg-tcp", &s->ptfd, &s->pg_tcp_port, e);
     }
     if (!rc && pipe2(s->stop, O_CLOEXEC | O_NONBLOCK)) rc = imdb_fail(e, IMDB_ERR_IO, "pipe: %s", strerror(errno));
     if (!rc) {
@@ -4125,9 +4234,11 @@ int imdbs_stop(imdbs *s, imdb_err *e)
     if (s->lfd >= 0) close(s->lfd);
     if (s->tfd >= 0) close(s->tfd);
     if (s->pfd >= 0) close(s->pfd);
+    if (s->ptfd >= 0) close(s->ptfd); /* N2a slice 3b */
     if (s->spool_dfd >= 0) close(s->spool_dfd);
     if (s->obj_dfd >= 0) close(s->obj_dfd);
     imdbt_ctx_free(s->tls);
+    imdbt_ctx_free(s->pgtls);
     if (s->path[0]) unlink(s->path);
     if (s->ppath[0]) unlink(s->ppath);
     if (s->stop[0] >= 0) close(s->stop[0]);
@@ -4221,6 +4332,8 @@ static const struct srv_row {
     R_("server.copy.in", copy_in), R_("server.copy.out", copy_out), R_("server.copy.out_result", copy_out_res),
     R_("server.copy.limits", copy_limits), R_("server.copy.waits", copy_waits), R_("server.copy.idle_closed", copy_idle),
     R_("server.spool.held_bytes", spool_held), R_("server.pg.portal_bytes", pg_portal_bytes),
+    R_("server.pg.logins_tls_plus", pg_tls_plus), R_("server.pg.logins_tls_unbound", pg_tls_unbound),
+    R_("server.pg.binding_refused", pg_cb_refused), /* N2a slice 3b */
     R_("server.disk.refused", disk_refused),
     R_("server.disk.kept_in_memory", disk_kept), RH("server.disk.data_low", disk_low_data),
     RH("server.disk.spool_low", disk_low_spool), RH("server.disk.data_free_bytes", disk_free_data),
@@ -4261,6 +4374,7 @@ static int srv_stats(void *arg, imdb_stat_fn fn, void *ctx)
 }
 
 uint16_t imdbs_tcp_port(const imdbs *s) { return s->tcp_port; }
+uint16_t imdbs_pg_tcp_port(const imdbs *s) { return s->pg_tcp_port; }
 
 int imdbs_cert_days(const imdbs *s) { return s->cert_days; }
 

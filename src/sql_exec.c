@@ -10766,6 +10766,28 @@ int imdb_param_from_text(imdb_session *s, const imdb_param_desc *d, const char *
         v->len = (uint32_t)got;
         return IMDB_OK;
     }
+    /* N2a slice 3b: PostgreSQL's input for a TIMESTAMP, a TIME and a DATE (each without time zone) ignores a zone written after
+     * the value; pgjdbc's setTimestamp, setTime and setDate send the JVM's offset as text (TimestampUtils.toString:
+     * "2026-11-11 12:34:56.789+05", "12:34:56+05:30", "2026-11-11 -03:30:15"): a numeric offset taken off (a space before a
+     * DATE's too; a zone's name refused); a TIMESTAMPTZ applies its own */
+    size_t vmin = c.type == IMDB_T_TIMESTAMP ? 19 : c.type == IMDB_T_TIME ? 8 : c.type == IMDB_T_DATE ? 10 : 0;
+    if (vmin && n > vmin) {
+        size_t p = n;
+        while (p > vmin && txt[p - 1] != '+' && txt[p - 1] != '-') p--;
+        if (p > vmin) {
+            size_t k = p, groups = 0; /* +HH, +HH:MM, +HH:MM:SS: two digits a group, a colon between */
+            bool shape = true;
+            while (shape && k < n && groups < 3) {
+                shape = k + 2 <= n && txt[k] >= '0' && txt[k] <= '9' && txt[k + 1] >= '0' && txt[k + 1] <= '9';
+                k += 2, groups++;
+                if (shape && k < n) shape = txt[k] == ':', k++;
+            }
+            if (shape && k == n && groups >= 1 && txt[n - 1] != ':') {
+                n = (uint32_t)(p - 1);
+                if (c.type == IMDB_T_DATE && n > vmin && txt[n - 1] == ' ') n--;
+            }
+        }
+    }
     if (!n && c.type != IMDB_T_TEXT && c.type != IMDB_T_ENUM) /* copy_value's empty field is NULL: a text "" is no number */
         return imdb_fail(e, IMDB_ERR_INVALID, "an empty text for a %s parameter", imdb_type_name(c.type));
     imdb_xenv env;

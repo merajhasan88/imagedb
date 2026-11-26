@@ -14,6 +14,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/prctl.h>
@@ -43,6 +48,10 @@ static const char *g_events; /* 2b-2b: the next serve's event log (NULL: none) *
 static const char *g_stats;  /* the counters' export: the next serve's --stats file (NULL: none) */
 static int64_t g_blocks; /* the wire's live blocks before the server: the same after it and every client are gone */
 static bool g_tcp;       /* N1c: the tests run again over TCP with TLS 1.3 (login by the pin) */
+static bool g_pg_tls;    /* N2a slice 3b: the v3 tests again over TCP and TLS 1.3 (an SSLRequest, then the handshake) */
+static bool g_pg_sha384;  /* slice 3b: the next serve's server.crt re-signed with SHA-384 by its CA (no tls-server-end-point) */
+static uint16_t g_pg_port;
+static char g_pg_ca[320];
 static uint16_t g_port;
 static uint8_t g_pin[32];
 static bool g_nospool;    /* N1d: the next serve has no spool directory (COPY refused by name) */
@@ -101,11 +110,29 @@ static imdb_db *serve(imdbs **s, const imdbs_opts *extra)
     g_blocks = imdbw_live_blocks();
     so.socket_path = g_sock;
     char sdir[300];
-    if (g_tcp) { /* N1c: a certificate in the test's directory, TCP on an ephemeral port beside the socket */
+    bool pgt = g_pg_tls && so.pg_socket; /* N2a slice 3b: the v3 tests over TCP and TLS 1.3 */
+    if (g_tcp || pgt || so.pg_tcp) { /* N1c: a certificate in the test's directory, TCP on an ephemeral port beside the socket */
         snprintf(sdir, sizeof sdir, "%s/sd", dir);
         if (mkdir(sdir, 0700) || imdbt_cert_make(sdir, NULL, 0, g_pin, &e)) return NULL;
-        so.tcp = "127.0.0.1:0";
+        if (g_tcp) so.tcp = "127.0.0.1:0";
+        if (pgt) so.pg_tcp = "127.0.0.1:0";
         so.server_dir = sdir;
+        snprintf(g_pg_ca, sizeof g_pg_ca, "%s/tls/ca.crt", sdir);
+    }
+    if (g_pg_sha384) { /* slice 3b: a certificate tls-server-end-point does not reach (RFC 5929: SHA-256 alone here) */
+        g_pg_sha384 = false;
+        char kp[340], cp[340];
+        snprintf(kp, sizeof kp, "%s/tls/ca.key", sdir), snprintf(cp, sizeof cp, "%s/tls/server.crt", sdir);
+        FILE *f = fopen(kp, "r");
+        EVP_PKEY *k = f ? PEM_read_PrivateKey(f, NULL, NULL, NULL) : NULL;
+        if (f) fclose(f);
+        f = fopen(cp, "r");
+        X509 *x = f ? PEM_read_X509(f, NULL, NULL, NULL) : NULL;
+        if (f) fclose(f);
+        bool ok = k && x && X509_sign(x, k, EVP_sha384()) > 0 && (f = fopen(cp, "w")) && PEM_write_X509(f, x);
+        if (f) fclose(f);
+        X509_free(x), EVP_PKEY_free(k);
+        if (!ok) return NULL;
     }
     if (!so.spool_dir && !g_nospool) { /* N1d: COPY's spool beside the database */
         snprintf(g_spool, sizeof g_spool, "%s/spool", dir);
@@ -119,6 +146,7 @@ static imdb_db *serve(imdbs **s, const imdbs_opts *extra)
         return NULL;
     }
     g_port = imdbs_tcp_port(*s);
+    g_pg_port = imdbs_pg_tcp_port(*s);
     if (getenv("IMDB_SRV_HOLD_US")) imdbs_test_reply_hold((uint32_t)atoi(getenv("IMDB_SRV_HOLD_US"))); /* (a group run under the hold) */
     if (getenv("IMDB_SRV_COUNT_HOLD_US")) imdbs_test_count_hold((uint32_t)atoi(getenv("IMDB_SRV_COUNT_HOLD_US")));
     return db;
@@ -4799,8 +4827,8 @@ static void t_server_stats(void)
         SOFT(srv_row(r.text, "server.connections.ended.refused", &v) == 0);
         SOFT(srv_row(r.text, "server.disk.data_free_bytes", &v) == (headroom ? 0 : -1));
         int nr = srv_rows(r.text);
-        SOFT(nr == 46 + (headroom ? 4 : 0) + IMDBS_END_N); /* (50 rows less the four free-space ones, then the ends; N2a: server.pg.portal_bytes) */
-        if (nr != 46 + (headroom ? 4 : 0) + IMDBS_END_N) fprintf(stderr, "    headroom %d: %d server rows\n", headroom, nr);
+        SOFT(nr == 49 + (headroom ? 4 : 0) + IMDBS_END_N); /* (53 rows less the four free-space ones, then the ends; N2a: server.pg.portal_bytes; slice 3b: the three TLS logins') */
+        if (nr != 49 + (headroom ? 4 : 0) + IMDBS_END_N) fprintf(stderr, "    headroom %d: %d server rows\n", headroom, nr);
         SOFT(srv_row(r.text, "wakeups", &v) < 0 && !strstr(r.text, "server.ticks"));
         /* the export: the same rows, written at most once a second while statements run */
         bool found = false;
@@ -5495,11 +5523,67 @@ static bool g_pg_hex;
 static void (*g_pg_mid)(void *);
 static void *g_pg_mid_arg;
 
+/* slice 3b: a v3 TCP connection's TLS session by its descriptor (a descriptor number reused by a socketpair, AF_UNIX,
+ * never takes one); g_pg_alpn the ALPN a handshake offers (NULL: none, as libpq 14's) */
+static SSL_CTX *g_pg_ctx;
+static SSL *g_pg_ssl[1024];
+static const char *g_pg_alpn;
+static unsigned g_pg_tls_opens; /* handshakes made: each TLS twin made one at least (it ran over TLS, not the socket) */
+/* slice 3b: the next pg_open's SCRAM (NULL: SCRAM-SHA-256 and n,,), a wrong endpoint in PLUS's c= (g_pg_badep), and the
+ * mechanisms the server offered at the last pg_open (each name and a |) */
+static const char *g_pg_mech, *g_pg_gs2;
+static bool g_pg_badep;
+static int g_pg_cshape; /* c='s other shapes: 1 the gs2 header alone, 2 a truncated endpoint, 3 n,, sent with y,,'s c= */
+static char g_pg_mechs[96];
+static SSL *pg_ssl(int fd)
+{
+    if (fd < 0 || fd >= 1024 || !g_pg_ssl[fd]) return NULL;
+    int dom = 0;
+    socklen_t l = sizeof dom;
+    return getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &dom, &l) || dom != AF_INET ? NULL : g_pg_ssl[fd];
+}
+
+static void pg_ssl_drop(int fd)
+{
+    if (fd >= 0 && fd < 1024 && g_pg_ssl[fd]) SSL_free(g_pg_ssl[fd]), g_pg_ssl[fd] = NULL;
+}
+
+/* the handshake on a connected TCP socket the server answered S on: the CA verified (TLS 1.3 alone) */
+static int pg_tls_start(int fd)
+{
+    if (!g_pg_ctx) {
+        g_pg_ctx = SSL_CTX_new(TLS_client_method());
+        if (!g_pg_ctx) return -1;
+        SSL_CTX_set_min_proto_version(g_pg_ctx, TLS1_3_VERSION);
+        SSL_CTX_set_verify(g_pg_ctx, SSL_VERIFY_PEER, NULL);
+    }
+    if (SSL_CTX_load_verify_locations(g_pg_ctx, g_pg_ca, NULL) != 1) return -1; /* (each server its own CA: the latest) */
+    pg_ssl_drop(fd);
+    SSL *t = SSL_new(g_pg_ctx);
+    if (!t) return -1;
+    SSL_set_fd(t, fd);
+    if (g_pg_alpn) {
+        unsigned char a[32];
+        a[0] = (unsigned char)strlen(g_pg_alpn);
+        memcpy(a + 1, g_pg_alpn, a[0]);
+        SSL_set_alpn_protos(t, a, a[0] + 1u);
+    }
+    if (SSL_connect(t) != 1) {
+        ERR_clear_error();
+        SSL_free(t);
+        return -1;
+    }
+    g_pg_ssl[fd] = t;
+    g_pg_tls_opens++;
+    return 0;
+}
+
 static int pg_wr(int fd, const void *p, size_t n)
 {
     const uint8_t *b = p;
+    SSL *t = pg_ssl(fd);
     while (n) {
-        ssize_t k = send(fd, b, n, MSG_NOSIGNAL);
+        ssize_t k = t ? SSL_write(t, b, (int)(n > 65536 ? 65536 : n)) : send(fd, b, n, MSG_NOSIGNAL);
         if (k <= 0) return -1;
         b += k, n -= (size_t)k;
     }
@@ -5510,11 +5594,19 @@ static int pg_wr(int fd, const void *p, size_t n)
 static int pg_rd(int fd, void *p, size_t n, bool slow)
 {
     uint8_t *b = p;
+    SSL *t = pg_ssl(fd);
     while (n) {
         struct pollfd pf = {fd, POLLIN, 0};
-        if (poll(&pf, 1, 20000) <= 0) return -1;
+        if ((!t || !SSL_pending(t)) && poll(&pf, 1, 20000) <= 0) return -1;
         size_t want = slow && n > 4096 ? 4096 : n;
-        ssize_t k = recv(fd, b, want, 0);
+        ssize_t k = t ? SSL_read(t, b, (int)(want > 65536 ? 65536 : want)) : recv(fd, b, want, 0);
+        if (t && k <= 0) { /* the peer's close: its close_notify, or the socket's EOF without one */
+            int er = SSL_get_error(t, (int)k);
+            ERR_clear_error();
+            if (er == SSL_ERROR_WANT_READ) continue;
+            if (er == SSL_ERROR_ZERO_RETURN || er == SSL_ERROR_SYSCALL) return 1;
+            return -1;
+        }
         if (k == 0) return 1;
         if (k < 0) return -1;
         b += k, n -= (size_t)k;
@@ -5600,14 +5692,27 @@ static int pg_open(pgc *c, const char *user, const char *pw, bool ssl, char *err
 {
     memset(c, 0, sizeof *c);
     err[0] = code[0] = 0;
-    c->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    struct sockaddr_un sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sun_family = AF_UNIX;
-    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", g_pgsock);
-    if (c->fd < 0 || connect(c->fd, (struct sockaddr *)&sa, sizeof sa)) return snprintf(err, en, "connect"), -1;
     uint8_t p[512];
-    if (ssl) {
+    if (g_pg_tls) { /* slice 3b: --pg-tcp: an SSLRequest answered S, then TLS 1.3 */
+        c->fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_in s4;
+        memset(&s4, 0, sizeof s4);
+        s4.sin_family = AF_INET, s4.sin_port = htons(g_pg_port), s4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (c->fd < 0 || connect(c->fd, (struct sockaddr *)&s4, sizeof s4)) return snprintf(err, en, "connect"), -1;
+        pg_ssl_drop(c->fd);
+        put32(p, 8), put32(p + 4, 80877103);
+        uint8_t a = 0;
+        if (pg_wr(c->fd, p, 8) || pg_rd(c->fd, &a, 1, false) || a != 'S' || pg_tls_start(c->fd))
+            return snprintf(err, en, "SSLRequest over TCP (%c)", a ? a : '?'), -1;
+    } else {
+        c->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_un sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sun_family = AF_UNIX;
+        snprintf(sa.sun_path, sizeof sa.sun_path, "%s", g_pgsock);
+        if (c->fd < 0 || connect(c->fd, (struct sockaddr *)&sa, sizeof sa)) return snprintf(err, en, "connect"), -1;
+    }
+    if (ssl && !g_pg_tls) {
         put32(p, 8), put32(p + 4, 80877103);
         uint8_t a;
         if (pg_wr(c->fd, p, 8) || pg_rd(c->fd, &a, 1, false) || a != 'N') return snprintf(err, en, "SSLRequest"), -1;
@@ -5627,20 +5732,36 @@ static int pg_open(pgc *c, const char *user, const char *pw, bool ssl, char *err
     char cn[] = "fyko+d2lbbFgONRv9qkxdawL", bare[128], first[256], am[512];
     uint8_t sp[32], ck[32], sk[32], stored[32], cs[32], proof[32], salt[64];
     int rc = -1;
-    if (pg_msg(c->fd, &t, &b, &n, false) || t != 'R' || n < 4 || be32(b) != 10 || !memmem(b, n, "SCRAM-SHA-256", 14)) goto fail;
+    const char *mech = g_pg_mech ? g_pg_mech : "SCRAM-SHA-256", *gs2 = g_pg_gs2 ? g_pg_gs2 : "n,,";
+    if (pg_msg(c->fd, &t, &b, &n, false)) goto fail;
+    if (t == 'E') {
+        pg_field(b, n, 'M', err, en), pg_field(b, n, 'C', code, 8);
+        goto fail;
+    }
+    if (t != 'R' || n < 4 || be32(b) != 10) goto fail;
+    g_pg_mechs[0] = 0;
+    for (uint32_t i = 4; i < n && b[i]; i += (uint32_t)strlen((const char *)b + i) + 1) {
+        size_t gl = strlen(g_pg_mechs);
+        snprintf(g_pg_mechs + gl, sizeof g_pg_mechs - gl, "%s|", (const char *)b + i);
+    }
     free(b), b = NULL;
     snprintf(bare, sizeof bare, "n=,r=%s", cn);
     {
         char msg[200];
-        int ml = snprintf(msg, sizeof msg, "n,,%s", bare);
+        int ml = snprintf(msg, sizeof msg, "%s%s", gs2, bare);
         uint8_t q[256];
-        size_t qo = 0;
-        memcpy(q, "SCRAM-SHA-256", 14), qo = 14;
+        size_t qo = strlen(mech) + 1;
+        memcpy(q, mech, qo);
         put32(q + qo, (uint32_t)ml), qo += 4;
         memcpy(q + qo, msg, (size_t)ml), qo += (size_t)ml;
         pg_send(c->fd, 'p', q, (uint32_t)qo);
     }
-    if (pg_msg(c->fd, &t, &b, &n, false) || t != 'R' || n < 4 || be32(b) != 11) goto fail;
+    if (pg_msg(c->fd, &t, &b, &n, false)) goto fail;
+    if (t == 'E') { /* a refusal of the mechanism or the gs2 header */
+        pg_field(b, n, 'M', err, en), pg_field(b, n, 'C', code, 8);
+        goto fail;
+    }
+    if (t != 'R' || n < 4 || be32(b) != 11) goto fail;
     snprintf(first, sizeof first, "%.*s", (int)(n - 4), (const char *)b + 4);
     free(b), b = NULL;
     const char *rn = strstr(first, "r="), *sn = strstr(first, ",s="), *in = strstr(first, ",i=");
@@ -5653,8 +5774,25 @@ static int pg_open(pgc *c, const char *user, const char *pw, bool ssl, char *err
     imdb_hmac_sha256(sp, 32, "Client Key", 10, ck);
     imdb_hmac_sha256(sp, 32, "Server Key", 10, sk);
     imdb_sha256(ck, 32, stored);
-    char fwp[300];
-    snprintf(fwp, sizeof fwp, "c=biws,r=%s", nonce);
+    uint8_t cbin[64]; /* c=: the gs2 header, and for p= the server certificate's SHA-256 (RFC 5929) */
+    size_t cbl = strlen(gs2);
+    memcpy(cbin, gs2, cbl);
+    if (g_pg_cshape == 3) memcpy(cbin, "y,,", 3);
+    if (gs2[0] == 'p' && g_pg_cshape != 1) {
+        SSL *ts = pg_ssl(c->fd);
+        X509 *x = ts ? SSL_get1_peer_certificate(ts) : NULL;
+        unsigned int dl = 0;
+        if (!x || X509_digest(x, EVP_sha256(), cbin + cbl, &dl) != 1 || dl != 32) {
+            X509_free(x);
+            goto fail;
+        }
+        X509_free(x);
+        if (g_pg_badep) cbin[cbl] ^= 1;
+        cbl += g_pg_cshape == 2 ? 31 : 32;
+    }
+    char c64[128], fwp[300];
+    b64e(cbin, cbl, c64);
+    snprintf(fwp, sizeof fwp, "c=%s,r=%s", c64, nonce);
     snprintf(am, sizeof am, "%s,%s,%s", bare, first, fwp);
     imdb_hmac_sha256(stored, 32, am, strlen(am), cs);
     for (int i = 0; i < 32; i++) proof[i] = ck[i] ^ cs[i];
@@ -6647,6 +6785,530 @@ static void t_server_pg_startup_group(void)
     unserve(db, s);
 }
 
+/* N2a slice 3b: --pg-tcp's rules, each held to PostgreSQL 14's verdict, code and words (.work/scratch/fe/s3b/raw:
+ * rawtls-pg.out against rawtls-im.out): a plaintext startup refused (28000) before any SASL; bytes behind an SSLRequest
+ * refused before any S (08P01; never read as the TLS session's: no SASL, no login); an SSLRequest inside TLS (0A000); ALPN
+ * "imdbwir1" refused at the handshake, "postgresql" or none taken; a CancelRequest in plaintext or inside TLS closed
+ * silently; SCRAM-SHA-256-PLUS (tls-server-end-point) and n,, logged in, y,, while PLUS is offered (28000), a wrong
+ * endpoint (28000), another binding type and p= under plain SCRAM (08P01) refused, each counted by binding; the crossings
+ * (an IMDBWIR1 client on the v3 port, an SSLRequest on IMDBWIR1's); then --pg-channel-binding require: PLUS alone */
+static int pg_tcp_raw(uint16_t port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in s4;
+    memset(&s4, 0, sizeof s4);
+    s4.sin_family = AF_INET, s4.sin_port = htons(port), s4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (fd >= 0 && connect(fd, (struct sockaddr *)&s4, sizeof s4)) close(fd), fd = -1;
+    if (fd >= 0) pg_ssl_drop(fd);
+    return fd;
+}
+
+static size_t pg_startup_pkt(uint8_t *p, const char *user)
+{
+    size_t o = 8;
+    put32(p + 4, 196608);
+    const char *kv[] = {"user", user, "database", "imagedb"};
+    for (int i = 0; i < 4; i++) memcpy(p + o, kv[i], strlen(kv[i]) + 1), o += strlen(kv[i]) + 1;
+    p[o++] = 0;
+    put32(p, (uint32_t)o);
+    return o;
+}
+
+/* the next message an ErrorResponse of code, then the close; anything else before it (an R: SASL) a failure */
+static bool pg_fatal_then_eof(int fd, const char *code, char *msg, size_t mn)
+{
+    char t;
+    uint8_t *b = NULL;
+    uint32_t n;
+    if (pg_msg(fd, &t, &b, &n, false) || t != 'E') return free(b), false;
+    char c[8];
+    pg_field(b, n, 'C', c, sizeof c), pg_field(b, n, 'M', msg, mn);
+    free(b);
+    uint8_t x;
+    return !strcmp(c, code) && pg_rd(fd, &x, 1, false) == 1;
+}
+
+static void t_server_pg_tls_rules(void)
+{
+    g_tcp = true, g_pg_tls = true; /* both TCP listeners: the crossings */
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    g_tcp = false;
+    CHECK(db);
+    if (!db) {
+        g_pg_tls = false;
+        return;
+    }
+    imdbs_counts k0, k1;
+    imdbs_counts_get(s, &k0);
+    uint8_t p[600];
+    char m[300], err[300], code[8];
+    /* a plaintext startup on TCP: 28000 before any SASL */
+    int fd = pg_tcp_raw(g_pg_port);
+    size_t n = pg_startup_pkt(p, "admin");
+    CHECK(fd >= 0 && !pg_wr(fd, p, n) && pg_fatal_then_eof(fd, "28000", m, sizeof m) &&
+          strstr(m, "user \"admin\", database \"imagedb\", no encryption"));
+    close(fd);
+    /* bytes behind an SSLRequest: no S, 08P01, no SASL */
+    fd = pg_tcp_raw(g_pg_port);
+    put32(p, 8), put32(p + 4, 80877103);
+    n = 8 + pg_startup_pkt(p + 8, "admin");
+    CHECK(fd >= 0 && !pg_wr(fd, p, n) && pg_fatal_then_eof(fd, "08P01", m, sizeof m) &&
+          !strcmp(m, "received unencrypted data after SSL request"));
+    close(fd);
+    imdbs_counts_get(s, &k1);
+    CHECK(k1.logins == k0.logins); /* (with or without the peek: no login came of the bytes, no SASL was sent: R never read) */
+    /* an SSLRequest inside TLS: 0A000 */
+    fd = pg_tcp_raw(g_pg_port);
+    uint8_t a = 0;
+    put32(p, 8), put32(p + 4, 80877103);
+    CHECK(fd >= 0 && !pg_wr(fd, p, 8) && !pg_rd(fd, &a, 1, false) && a == 'S' && !pg_tls_start(fd) && !pg_wr(fd, p, 8) &&
+          pg_fatal_then_eof(fd, "0A000", m, sizeof m));
+    close(fd);
+    /* a GSSENCRequest inside TLS: 0A000, 1234.5680 (PostgreSQL 14's) */
+    fd = pg_tcp_raw(g_pg_port);
+    CHECK(fd >= 0 && !pg_wr(fd, p, 8) && !pg_rd(fd, &a, 1, false) && a == 'S' && !pg_tls_start(fd));
+    put32(p, 8), put32(p + 4, 80877104);
+    CHECK(fd >= 0 && !pg_wr(fd, p, 8) && pg_fatal_then_eof(fd, "0A000", m, sizeof m) && strstr(m, "1234.5680"));
+    if (fd >= 0) close(fd);
+    put32(p, 8), put32(p + 4, 80877103);
+    /* CancelRequests, in plaintext and inside TLS: closed with nothing sent */
+    put32(p, 16), put32(p + 4, 80877102), put32(p + 8, 12345), put32(p + 12, 678);
+    fd = pg_tcp_raw(g_pg_port);
+    CHECK(fd >= 0 && !pg_wr(fd, p, 16) && pg_rd(fd, &a, 1, false) == 1);
+    close(fd);
+    fd = pg_tcp_raw(g_pg_port);
+    uint8_t q[8];
+    put32(q, 8), put32(q + 4, 80877103);
+    CHECK(fd >= 0 && !pg_wr(fd, q, 8) && !pg_rd(fd, &a, 1, false) && a == 'S' && !pg_tls_start(fd) && !pg_wr(fd, p, 16) &&
+          pg_rd(fd, &a, 1, false) == 1);
+    close(fd);
+    /* ALPN: imdbwir1 refused at the handshake, postgresql taken */
+    fd = pg_tcp_raw(g_pg_port);
+    g_pg_alpn = "imdbwir1";
+    CHECK(fd >= 0 && !pg_wr(fd, q, 8) && !pg_rd(fd, &a, 1, false) && a == 'S' && pg_tls_start(fd) != 0);
+    close(fd);
+    g_pg_alpn = "postgresql";
+    pgc c;
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    close(c.fd);
+    g_pg_alpn = NULL;
+    /* the bindings */
+    g_pg_mech = "SCRAM-SHA-256-PLUS", g_pg_gs2 = "p=tls-server-end-point,,";
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0 &&
+          !strcmp(g_pg_mechs, "SCRAM-SHA-256-PLUS|SCRAM-SHA-256|"));
+    PGQ(&c, "SELECT 1 AS one", "T[one:20] D[1] C[SELECT 1] Z[I]");
+    close(c.fd);
+    g_pg_mech = NULL, g_pg_gs2 = NULL; /* n,,: no binding, taken */
+    CHECK(pg_open(&c, "plain", "pw", false, err, sizeof err, code) == 0);
+    close(c.fd);
+    static const struct { const char *mech, *gs2; bool bad; int shape; const char *code, *msg; } no[] = {
+        {"SCRAM-SHA-256", "y,,", false, 0, "28000", "SCRAM channel binding negotiation error"},
+        {"SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,", true, 0, "28000", "SCRAM channel binding check failed"},
+        {"SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,", false, 1, "28000", "SCRAM channel binding check failed"},
+        {"SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,", false, 2, "28000", "SCRAM channel binding check failed"},
+        {"SCRAM-SHA-256", "n,,", false, 3, "08P01", "unexpected SCRAM channel-binding attribute in client-final-message"},
+        {"SCRAM-SHA-256-PLUS", "p=tls-unique,,", false, 0, "08P01", "unsupported SCRAM channel-binding type \"tls-unique\""},
+        {"SCRAM-SHA-256", "p=tls-server-end-point,,", false, 0, "08P01", "malformed SCRAM message"},
+        {"SCRAM-SHA-1", "n,,", false, 0, "08P01", "client selected an invalid SASL authentication mechanism"},
+    };
+    for (size_t i = 0; i < sizeof no / sizeof *no; i++) {
+        g_pg_mech = no[i].mech, g_pg_gs2 = no[i].gs2, g_pg_badep = no[i].bad, g_pg_cshape = no[i].shape;
+        int r = pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code);
+        if (r == 0 || strcmp(code, no[i].code) || strcmp(err, no[i].msg)) {
+            snprintf(m, sizeof m, "%s %s: rc %d, %s %s", no[i].mech, no[i].gs2, r, code, err);
+            test_fail(__FILE__, __LINE__, m);
+        }
+        if (c.fd >= 0) close(c.fd);
+    }
+    g_pg_mech = NULL, g_pg_gs2 = NULL, g_pg_badep = false, g_pg_cshape = 0;
+    /* the crossings: IMDBWIR1's client on the v3 port, an SSLRequest on IMDBWIR1's */
+    char port[8];
+    snprintf(port, sizeof port, "%u", (unsigned)g_pg_port);
+    imdbc_tls tl = {NULL, g_pin};
+    imdbc *ic = NULL;
+    imdb_err e = {0};
+    CHECK(imdbc_connect_tcp("127.0.0.1", port, &tl, "admin", "pw-admin", 8, &ic, &e) != 0);
+    if (ic) imdbc_close(ic);
+    fd = pg_tcp_raw(g_port);
+    a = 0;
+    CHECK(fd >= 0 && !pg_wr(fd, q, 8) && (pg_rd(fd, &a, 1, false) != 0 || a != 'S'));
+    close(fd);
+    for (int w = 0; w < 200; w++) { /* (a login is counted before its verdict is written; the refusals' too) */
+        imdbs_counts_get(s, &k1);
+        if (k1.pg_tls_plus >= k0.pg_tls_plus + 1 && k1.pg_cb_refused >= k0.pg_cb_refused + 4) break;
+        usleep(10000);
+    }
+    CHECK(k1.pg_tls_plus == k0.pg_tls_plus + 1 && k1.pg_tls_unbound == k0.pg_tls_unbound + 2 &&
+          k1.pg_cb_refused == k0.pg_cb_refused + 4); /* PLUS; n,, twice (ALPN postgresql's and plain's); y,, and three checks */
+    unserve(db, s);
+    /* --pg-channel-binding require: PLUS alone offered, plain SCRAM refused */
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.pg_cb_require = true;
+    db = serve_pg(&s, &o);
+    CHECK(db);
+    if (db) {
+        imdbs_counts_get(s, &k0);
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) != 0 && !strcmp(code, "08P01") &&
+              !strcmp(g_pg_mechs, "SCRAM-SHA-256-PLUS|"));
+        if (c.fd >= 0) close(c.fd);
+        g_pg_mech = "SCRAM-SHA-256-PLUS", g_pg_gs2 = "p=tls-server-end-point,,";
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+        PGQ(&c, "SELECT 1 AS one", "T[one:20] D[1] C[SELECT 1] Z[I]");
+        close(c.fd);
+        g_pg_mech = NULL, g_pg_gs2 = NULL;
+        imdbs_counts_get(s, &k1);
+        CHECK(k1.pg_cb_refused == k0.pg_cb_refused + 1 && k1.pg_tls_plus == k0.pg_tls_plus + 1);
+        unserve(db, s);
+    }
+    g_pg_tls = false;
+}
+
+/* N2a slice 3b: the binary's --pg-tcp and --pg-channel-binding: require without --pg-tcp refused at the start (exit 1, its
+ * words on stderr), another value a usage error (exit 2); with --pg-tcp 127.0.0.1:0 its port printed on stdout, an
+ * SSLRequest answered S, the handshake made, and under require SCRAM-SHA-256-PLUS alone offered */
+static int bin_pg(const char *bin, const char *const *argv, char *out, size_t on)
+{
+    int pf[2];
+    if (pipe(pf)) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(pf[1], 1), dup2(pf[1], 2);
+        close(pf[0]), close(pf[1]);
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        char *av[24];
+        size_t i = 0;
+        for (; argv[i] && i < 23; i++) memcpy(&av[i], &argv[i], sizeof av[i]); /* (execv's array: the pointers as they are) */
+        av[i] = NULL;
+        execv(bin, av);
+        _exit(127);
+    }
+    close(pf[1]);
+    size_t o = 0;
+    out[0] = 0;
+    for (int w = 0; w < 500 && o + 1 < on; w++) { /* its output until the port's line or its exit */
+        struct pollfd p = {pf[0], POLLIN, 0};
+        if (poll(&p, 1, 20) > 0) {
+            ssize_t k = read(pf[0], out + o, on - 1 - o);
+            if (k <= 0) break;
+            o += (size_t)k, out[o] = 0;
+        }
+        if (strstr(out, "PostgreSQL's protocol on tcp port")) break;
+    }
+    close(pf[0]);
+    return pid;
+}
+
+static void t_server_binary_pg(void)
+{
+    char exe[4096], bin[4200];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    CHECK(n > 0);
+    if (n <= 0) return;
+    exe[n] = 0;
+    char *slash = strrchr(exe, '/');
+    if (!slash) return;
+    *slash = 0;
+    snprintf(bin, sizeof bin, "%s/imagedb-server", exe);
+    const char *dir = test_tmpdir();
+    char dbdir[300], sdir[300], sock[300];
+    snprintf(dbdir, sizeof dbdir, "%s/db", dir);
+    snprintf(sdir, sizeof sdir, "%s/sd", dir);
+    snprintf(sock, sizeof sock, "%s/s", dir);
+    snprintf(g_pg_ca, sizeof g_pg_ca, "%s/tls/ca.crt", sdir);
+    imdb_err e = {0};
+    CHECK(mkdir(sdir, 0700) == 0 && imdbt_cert_make(sdir, NULL, 0, g_pin, &e) == 0);
+    CHECK_OK(imdb_init(dbdir, false, NULL, &e));
+    char out[4096];
+    int st = 0;
+    const char *a1[] = {bin, dbdir, "--socket", sock, "--server-dir", sdir, "--nosync", "--pg-channel-binding", "require", NULL};
+    pid_t pid = bin_pg(bin, a1, out, sizeof out);
+    CHECK(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 1 && strstr(out, "needs --pg-tcp"));
+    const char *a2[] = {bin, dbdir, "--socket", sock, "--server-dir", sdir, "--nosync", "--pg-channel-binding", "always", NULL};
+    pid = bin_pg(bin, a2, out, sizeof out);
+    CHECK(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 2);
+    const char *a3[] = {bin, dbdir, "--socket", sock, "--server-dir", sdir, "--nosync", "--pg-tcp", "127.0.0.1:0",
+                        "--pg-channel-binding", "require", NULL};
+    pid = bin_pg(bin, a3, out, sizeof out);
+    const char *at = strstr(out, "PostgreSQL's protocol on tcp port ");
+    CHECK(pid > 0 && at);
+    if (pid > 0 && at) {
+        uint16_t port = (uint16_t)atoi(at + strlen("PostgreSQL's protocol on tcp port "));
+        int fd = pg_tcp_raw(port);
+        uint8_t q[8], a = 0, p[600];
+        put32(q, 8), put32(q + 4, 80877103);
+        CHECK(fd >= 0 && !pg_wr(fd, q, 8) && !pg_rd(fd, &a, 1, false) && a == 'S' && !pg_tls_start(fd));
+        size_t pn = pg_startup_pkt(p, "nobody");
+        char t;
+        uint8_t *b = NULL;
+        uint32_t bn = 0;
+        CHECK(!pg_wr(fd, p, pn) && !pg_msg(fd, &t, &b, &bn, false) && t == 'R' && bn >= 4 && be32(b) == 10 &&
+              bn == 4 + sizeof "SCRAM-SHA-256-PLUS" + 1 && !strcmp((const char *)b + 4, "SCRAM-SHA-256-PLUS"));
+        free(b);
+        if (fd >= 0) close(fd);
+        SOFT(stop_with(pid, SIGTERM) == 0);
+    }
+}
+
+/* N2a slice 3b: a certificate not signed with SHA-256 (tls-server-end-point cannot be computed, RFC 5929): PLUS never
+ * offered, so y,, (a client that could bind) is taken and n,, too, both unbound; --pg-channel-binding require refused at
+ * the start */
+static void t_server_pg_tls_sha384(void)
+{
+    g_pg_tls = true, g_pg_sha384 = true;
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (db) {
+        imdbs_counts k0, k1;
+        imdbs_counts_get(s, &k0);
+        pgc c;
+        char err[300], code[8];
+        g_pg_gs2 = "y,,";
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0 && !strcmp(g_pg_mechs, "SCRAM-SHA-256|"));
+        if (c.fd >= 0) close(c.fd);
+        g_pg_gs2 = NULL;
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+        if (c.fd >= 0) close(c.fd);
+        g_pg_mech = "SCRAM-SHA-256-PLUS", g_pg_gs2 = "p=tls-server-end-point,,"; /* not offered: an invalid mechanism */
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) != 0 && !strcmp(code, "08P01"));
+        if (c.fd >= 0) close(c.fd);
+        g_pg_mech = NULL, g_pg_gs2 = NULL;
+        imdbs_counts_get(s, &k1);
+        CHECK(k1.pg_tls_unbound == k0.pg_tls_unbound + 2 && k1.pg_tls_plus == k0.pg_tls_plus);
+        unserve(db, s);
+    }
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.pg_cb_require = true;
+    g_pg_sha384 = true;
+    db = serve_pg(&s, &o); /* require: the start refused (the certificate cannot bind) */
+    CHECK(!db);
+    if (db) unserve(db, s);
+    g_pg_tls = false;
+}
+
+/* N2a slice 3b: --pg-tcp's pre-auth: a client stalled after the S, and one that sent nothing, each dropped at the pre-auth
+ * timeout, their slots given back (tcp.authenticating 0); one address's authenticating bound shared by both TCP listeners
+ * (--preauth-per-addr 2: two stalled on the v3 port, then one on IMDBWIR1's waits, and takes its turn once they go) */
+static void t_server_pg_tls_preauth(void)
+{
+    g_tcp = true, g_pg_tls = true;
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.preauth_ms = 1500;
+    o.preauth_per_addr = 2;
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, &o);
+    g_tcp = false;
+    CHECK(db);
+    if (!db) {
+        g_pg_tls = false;
+        return;
+    }
+    uint8_t q[8], a = 0;
+    put32(q, 8), put32(q + 4, 80877103);
+    int f1 = pg_tcp_raw(g_pg_port); /* stalled after the S */
+    CHECK(f1 >= 0 && !pg_wr(f1, q, 8) && !pg_rd(f1, &a, 1, false) && a == 'S');
+    int f2 = pg_tcp_raw(g_pg_port); /* stalled before anything */
+    imdbs_counts k;
+    for (int w = 0; w < 200; w++) { /* both authenticating (their slots taken) */
+        imdbs_counts_get(s, &k);
+        if (k.tcp_authing == 2) break;
+        usleep(10000);
+    }
+    CHECK(f2 >= 0 && k.tcp_authing == 2);
+    int f3 = pg_tcp_raw(g_port); /* IMDBWIR1's TCP from the same address: waits for a slot */
+    for (int w = 0; w < 200; w++) {
+        imdbs_counts_get(s, &k);
+        if (k.tcp_waiting == 1) break;
+        usleep(10000);
+    }
+    CHECK(f3 >= 0 && k.tcp_waiting == 1 && k.tcp_authing == 2);
+    uint64_t t0 = imdb_mono_ns();
+    CHECK(pg_rd(f1, &a, 1, false) == 1 && pg_rd(f2, &a, 1, false) == 1); /* both dropped at the pre-auth timeout */
+    uint64_t ms = (imdb_mono_ns() - t0) / 1000000u;
+    CHECK(ms < 5000);
+    for (int w = 0; w < 300; w++) { /* the waiting one took its turn: authenticating, then dropped in its own time */
+        imdbs_counts_get(s, &k);
+        if (k.tcp_waiting == 0) break;
+        usleep(10000);
+    }
+    CHECK(k.tcp_waiting == 0);
+    CHECK(pg_rd(f3, &a, 1, false) != 0); /* (it sent nothing: dropped at its own timeout, or its TLS refused) */
+    for (int w = 0; w < 300; w++) {
+        imdbs_counts_get(s, &k);
+        if (k.tcp_authing == 0) break;
+        usleep(10000);
+    }
+    CHECK(k.tcp_authing == 0); /* every slot given back */
+    close(f1), close(f2), close(f3);
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0); /* the listener serves on */
+    if (c.fd >= 0) close(c.fd);
+    unserve(db, s);
+    g_pg_tls = false;
+}
+
+/* N2a slice 3b: PostgreSQL's CancelRequest: a long statement on one session; a CancelRequest naming it with another key
+ * changes nothing (the statement runs on: no reply), with its BackendKeyData's key cancels it (57014, the session then
+ * answering), each request closed unanswered; over TLS (the twin) the CancelRequest in plaintext on TCP, as pgjdbc and
+ * libpq 14 send it */
+static bool g_pg_cancel_tls; /* the next CancelRequests inside TLS (an SSLRequest, S, the handshake: libpq 17's cancel_safe) */
+static void pg_cancel_req(uint32_t pid, uint32_t key)
+{
+    int fd;
+    if (g_pg_tls) {
+        fd = pg_tcp_raw(g_pg_port);
+        if (fd >= 0 && g_pg_cancel_tls) {
+            uint8_t q[8], a = 0;
+            put32(q, 8), put32(q + 4, 80877103);
+            CHECK(!pg_wr(fd, q, 8) && !pg_rd(fd, &a, 1, false) && a == 'S' && !pg_tls_start(fd));
+        }
+    } else {
+        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_un sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sun_family = AF_UNIX;
+        snprintf(sa.sun_path, sizeof sa.sun_path, "%s", g_pgsock);
+        if (fd >= 0 && connect(fd, (struct sockaddr *)&sa, sizeof sa)) close(fd), fd = -1;
+    }
+    uint8_t p[16], a;
+    put32(p, 16), put32(p + 4, 80877102), put32(p + 8, pid), put32(p + 12, key);
+    CHECK(fd >= 0 && !pg_wr(fd, p, 16) && pg_rd(fd, &a, 1, false) == 1); /* never answered: closed */
+    if (fd >= 0) close(fd);
+}
+
+static void t_server_pg_cancel(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    imdbc *loader = login_runs("admin", "pw-admin");
+    CHECK(loader);
+    if (loader) load_rows(loader, 400), imdbc_close(loader);
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0 && c.pid > 0);
+    PGQ(&c, "SET statement_timeout = 60000", "C[SET] Z[I]");
+    imdbs_counts k0, k1;
+    imdbs_counts_get(s, &k0);
+    uint64_t before = started_now(s);
+    static const char slow[] = "SELECT COUNT(*) FROM big2 AS a, big2 AS b WHERE a.v + b.v = 99"; /* minutes */
+    pg_send(c.fd, 'Q', slow, sizeof slow);
+    wait_started(s, before);
+    pg_cancel_req(c.pid, c.key ^ 1u); /* another key: nothing */
+    pg_cancel_req(c.pid + 1000u, c.key); /* another session's id: nothing */
+    struct pollfd pf = {c.fd, POLLIN, 0};
+    CHECK(poll(&pf, 1, 300) == 0); /* still running: no reply */
+    uint64_t t0 = imdb_mono_ns();
+    pg_cancel_req(c.pid, c.key);
+    PGQ(&c, NULL, "E[57014] Z[I]");
+    CHECK((imdb_mono_ns() - t0) / 1000000u < 10000);
+    PGQ(&c, "SELECT 1 AS one", "T[one:20] D[1] C[SELECT 1] Z[I]"); /* the session goes on */
+    imdbs_counts_get(s, &k1);
+    CHECK(k1.cancels == k0.cancels + 1 && k1.refusals == k0.refusals); /* (a CancelRequest is no refused login) */
+    pg_cancel_req(c.pid, c.key); /* idle: nothing */
+    PGQ(&c, "SELECT 2 AS two", "T[two:20] D[2] C[SELECT 1] Z[I]");
+    if (g_pg_tls) { /* over TLS: a CancelRequest inside TLS too (libpq 17's cancel_safe; the one above in plaintext, pgjdbc's) */
+        before = started_now(s);
+        pg_send(c.fd, 'Q', slow, sizeof slow);
+        wait_started(s, before);
+        g_pg_cancel_tls = true;
+        pg_cancel_req(c.pid, c.key ^ 1u); /* another key, inside TLS: nothing */
+        CHECK(poll(&pf, 1, 300) == 0);
+        pg_cancel_req(c.pid, c.key);
+        g_pg_cancel_tls = false;
+        PGQ(&c, NULL, "E[57014] Z[I]");
+        imdbs_counts_get(s, &k1);
+        CHECK(k1.cancels == k0.cancels + 2);
+    }
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* N2a slice 3b: a TIMESTAMP parameter's text with a numeric offset after the time (pgjdbc's setTimestamp: the JVM's
+ * offset) taken as PostgreSQL's input takes it, the offset ignored; a TIMESTAMPTZ's applied; a zone's name refused */
+static void t_server_pg_ts_offset(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE tt (id INT64 PRIMARY KEY, ts TIMESTAMP, tz TIMESTAMPTZ, d DATE, t TIME)", "C[CREATE TABLE] Z[I]");
+    px_parse(c.fd, "ins", "INSERT INTO tt VALUES ($1, $2, $3, $4, $5)", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 Z[I]");
+    static const char *const rows[][5] = { /* pgjdbc's forms: setTimestamp's, setDate's (a space, then the offset), setTime's */
+        {"1", "2026-11-11 12:34:56.789012+05", "2026-11-11 12:34:56.789012+05", "2026-11-11 +05", "12:34:56.789+05"},
+        {"2", "2026-11-11 12:34:56+05:30", "2026-11-11 12:34:56+05:30", "2026-11-12 +05:30", "12:34:56+05:30"},
+        {"3", "2026-11-11 12:34:56-03:30:15", "2026-11-11 12:34:56-03:30:15", "2026-11-13 -03:30:15", "23:59:59-03:30:15"},
+        {"4", "2026-11-11 12:34:56", "2026-11-11 12:34:56", "2026-11-14", "00:00:00"},
+    };
+    for (int k = 0; k < 4; k++) {
+        px_bind(c.fd, "", "ins", 5, rows[k], 0, 0);
+        px_exec(c.fd, "", 0);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "2 C[INSERT 0 1] Z[I]");
+    }
+    PGQ(&c, "SELECT id, ts, tz, d, t FROM tt ORDER BY id",
+        "T[id:20 ts:1114 tz:1184 d:1082 t:1083] D[1|2026-11-11 12:34:56.789012|2026-11-11 07:34:56.789012+00|2026-11-11|12:34:56.789] "
+        "D[2|2026-11-11 12:34:56|2026-11-11 07:04:56+00|2026-11-12|12:34:56] D[3|2026-11-11 12:34:56|2026-11-11 16:05:11+00|2026-11-13|23:59:59] "
+        "D[4|2026-11-11 12:34:56|2026-11-11 12:34:56+00|2026-11-14|00:00:00] C[SELECT 4] Z[I]");
+    static const char *const bad[][5] = {{"5", "2026-11-11 12:34:56 Asia/Tokyo", "2026-11-11 12:34:56", "2026-11-11", "00:00:00"},
+                                         {"6", "2026-11-11 12:34:56+05:", "2026-11-11 12:34:56", "2026-11-11", "00:00:00"},
+                                         {"7", "2026-11-11 12:34:56+5", "2026-11-11 12:34:56", "2026-11-11", "00:00:00"},
+                                         {"8", "2026-11-11 12:34:56", "2026-11-11 12:34:56", "2026-11-11  +05", "00:00:00"},
+                                         {"9", "2026-11-11 12:34:56", "2026-11-11 12:34:56", "2026-11-11", "12:34:56 +05"}};
+    for (int k = 0; k < 5; k++) {
+        px_bind(c.fd, "", "ins", 5, bad[k], 0, 0);
+        px_exec(c.fd, "", 0);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "E[22000] Z[I]");
+    }
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* N2a slice 3b: a Parse's declared types answered as declared by ParameterDescription (PostgreSQL's: pgjdbc's setString
+ * declares VARCHAR, 1043, for a TEXT column and refuses another OID back), the engine's for the undeclared */
+static void t_server_pg_declared(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE dcl (id INT64 PRIMARY KEY, s TEXT, n DECIMAL(10,2))", "C[CREATE TABLE] Z[I]");
+    g_pg_hex = true;
+    static const uint32_t o1[3] = {20, 1043, 0};
+    px_parse(c.fd, "d1", "INSERT INTO dcl VALUES ($1, $2, $3)", 3, o1);
+    px_named(c.fd, 'D', 'S', "d1");
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 t[20 1043 1700] n Z[I]");
+    px_parse(c.fd, "d2", "INSERT INTO dcl VALUES ($1, $2, $3)", 0, NULL);
+    px_named(c.fd, 'D', 'S', "d2");
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 t[20 25 1700] n Z[I]");
+    const char *v[3] = {"1", "varchar declared", "2.50"};
+    px_bind(c.fd, "", "d1", 3, v, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 C[INSERT 0 1] Z[I]");
+    g_pg_hex = false;
+    PGQ(&c, "SELECT s FROM dcl", "T[s:25] D[varchar declared] C[SELECT 1] Z[I]");
+    close(c.fd);
+    unserve(db, s);
+}
+
 static void t_server_pg_ro(void)
 {
     imdbs *s = NULL;
@@ -7150,6 +7812,35 @@ static void t_server_pg_ext_kill(void)
     imdbc_close(a);
     unserve(db, s);
 }
+#define OVER_PG_TLS(name)                                                                                     \
+    static void name##_tls(void)                                                                                       \
+    {                                                                                                                  \
+        g_pg_tls = true;                                                                                               \
+        unsigned o_ = g_pg_tls_opens;                                                                                  \
+        name();                                                                                                        \
+        g_pg_tls = false;                                                                                              \
+        CHECK(g_pg_tls_opens > o_);                                                                                    \
+    }
+/* N2a slice 3b: every v3 test again over TCP and TLS 1.3 (the client's SSLRequest, S, the handshake; plain SCRAM's n,,) */
+OVER_PG_TLS(t_server_pg_basic)
+OVER_PG_TLS(t_server_pg_pieces)
+OVER_PG_TLS(t_server_pg_large)
+OVER_PG_TLS(t_server_pg_kill)
+OVER_PG_TLS(t_server_pg_refused)
+OVER_PG_TLS(t_server_pg_login_current)
+OVER_PG_TLS(t_server_pg_stop)
+OVER_PG_TLS(t_server_pg_group)
+OVER_PG_TLS(t_server_pg_doom)
+OVER_PG_TLS(t_server_pg_ext)
+OVER_PG_TLS(t_server_pg_serial)
+OVER_PG_TLS(t_server_pg_ro)
+OVER_PG_TLS(t_server_pg_startup)
+OVER_PG_TLS(t_server_pg_startup_group)
+OVER_PG_TLS(t_server_pg_ext_kill)
+OVER_PG_TLS(t_server_pg_bin)
+OVER_PG_TLS(t_server_pg_susp)
+OVER_PG_TLS(t_server_pg_lifetimes)
+OVER_PG_TLS(t_server_pg_cancel)
 const test_case server_tests[] = {
     {"server_pg_basic", t_server_pg_basic},
     {"server_pg_pieces", t_server_pg_pieces},
@@ -7169,6 +7860,32 @@ const test_case server_tests[] = {
     {"server_pg_bin", t_server_pg_bin},
     {"server_pg_susp", t_server_pg_susp},
     {"server_pg_lifetimes", t_server_pg_lifetimes},
+    {"server_pg_tls_rules", t_server_pg_tls_rules},
+    {"server_pg_cancel", t_server_pg_cancel},
+    {"server_pg_tls_cancel", t_server_pg_cancel_tls},
+    {"server_pg_ts_offset", t_server_pg_ts_offset},
+    {"server_pg_declared", t_server_pg_declared},
+    {"server_pg_tls_sha384", t_server_pg_tls_sha384},
+    {"server_pg_tls_preauth", t_server_pg_tls_preauth},
+    {"server_binary_pg", t_server_binary_pg},
+    {"server_pg_tls_basic", t_server_pg_basic_tls},
+    {"server_pg_tls_pieces", t_server_pg_pieces_tls},
+    {"server_pg_tls_large", t_server_pg_large_tls},
+    {"server_pg_tls_kill", t_server_pg_kill_tls},
+    {"server_pg_tls_refused", t_server_pg_refused_tls},
+    {"server_pg_tls_login_current", t_server_pg_login_current_tls},
+    {"server_pg_tls_stop", t_server_pg_stop_tls},
+    {"server_pg_tls_group", t_server_pg_group_tls},
+    {"server_pg_tls_doom", t_server_pg_doom_tls},
+    {"server_pg_tls_ext", t_server_pg_ext_tls},
+    {"server_pg_tls_serial", t_server_pg_serial_tls},
+    {"server_pg_tls_ro", t_server_pg_ro_tls},
+    {"server_pg_tls_startup", t_server_pg_startup_tls},
+    {"server_pg_tls_startup_group", t_server_pg_startup_group_tls},
+    {"server_pg_tls_ext_kill", t_server_pg_ext_kill_tls},
+    {"server_pg_tls_bin", t_server_pg_bin_tls},
+    {"server_pg_tls_susp", t_server_pg_susp_tls},
+    {"server_pg_tls_lifetimes", t_server_pg_lifetimes_tls},
     {"server_group_commit", t_server_group_commit},
     {"server_group_scan", t_server_group_scan},
     {"server_group_kill", t_server_group_kill},

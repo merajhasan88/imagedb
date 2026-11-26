@@ -17,6 +17,12 @@ typedef struct imdbs_opts {
     const char *socket_path;   /* the Unix socket, made 0600 (its directory is the operator's: 0700); one in use refused */
     const char *pg_socket;     /* N2a slice 1: PostgreSQL's protocol 3.0 on a Unix socket of its own (its path as libpq names one:
                                 * DIR/.s.PGSQL.PORT, main.c's --pg-socket-dir and --pg-port), made 0600; NULL: none */
+    /* N2a slice 3b: PostgreSQL's protocol on TCP, "ADDR:PORT" as tcp's (port 0: imdbs_pg_tcp_port), NULL for none: an
+     * SSLRequest answered S, then TLS 1.3 by server_dir's certificate (a plaintext startup refused, 28000); SCRAM-SHA-256-PLUS
+     * (tls-server-end-point) offered beside SCRAM-SHA-256, or alone under pg_cb_require (--pg-channel-binding require: a
+     * login without the binding refused; a certificate not signed with SHA-256 then refused at the start) */
+    const char *pg_tcp;
+    bool pg_cb_require;
     uint8_t secret[IMDBW_KEY]; /* an unknown name's salt (§3): the server directory's secret, made once and kept, so the
                                 * salt never changes between attempts */
     uint32_t max_conns;        /* connections at once (0: 256); one past it is closed unread */
@@ -142,6 +148,10 @@ typedef struct imdbs_counts {
     uint64_t idle_closed;  /* 2b-2b: role sessions ended idle past --role-idle-session */
     uint64_t spool_held;   /* gauge: every spool's bytes held now */
     uint64_t pg_portal_bytes; /* N2a slice 2, gauge: every v3 connection's portals' bytes held now (their values) */
+    uint64_t pg_tls_plus;  /* N2a slice 3b: v3 logins over TLS bound by SCRAM-SHA-256-PLUS (in logins too) */
+    uint64_t pg_tls_unbound; /* and over TLS without a binding (n,,: --pg-channel-binding require would refuse them) */
+    uint64_t pg_cb_refused; /* v3 logins over TLS refused for their binding: y,, while PLUS was offered, a failed binding
+                            * check, or plain SCRAM under --pg-channel-binding require (in refusals too) */
     uint64_t ticks;        /* the engine thread's ticks run (timeouts, maintenance): on their clock under any load */
     uint64_t logins_endpoint; /* §8f: logins bound by tls-server-end-point (--channel-binding any), in logins too */
     uint64_t role_refused; /* N1e stage two: logins past --role-conns or into the superusers' reserve (in logins too) */
@@ -176,6 +186,7 @@ typedef struct imdbs_counts {
 void imdbs_counts_get(imdbs *s, imdbs_counts *c);
 /* N1c: the TCP port listened on (0: none), an ephemeral one's number; cert_days: server.crt's whole days left */
 uint16_t imdbs_tcp_port(const imdbs *s);
+uint16_t imdbs_pg_tcp_port(const imdbs *s); /* N2a slice 3b: --pg-tcp's port (0: none) */
 /* 2b-2b: the file descriptors a server with these options may hold at once: each connection its socket, its wake pipe's
  * two ends, its reply spools (4) and a COPY FROM's; the refused logins lingering (64); the engine's own files */
 uint64_t imdbs_fds_needed(const imdbs_opts *o);

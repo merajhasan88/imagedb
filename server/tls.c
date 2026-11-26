@@ -30,6 +30,7 @@
 struct imdbt_ctx {
     SSL_CTX *ssl;
     bool client, pinned;
+    bool pg; /* N2a slice 3b: a v3 listener's (ALPN none or "postgresql") */
     uint8_t pin[32];
 };
 
@@ -407,6 +408,19 @@ static int alpn_select(SSL *s, const unsigned char **out, unsigned char *outlen,
     return SSL_TLSEXT_ERR_OK;
 }
 
+/* slice 3b: a v3 listener's: "postgresql" when the client offers it; a list without it refused (an IMDBWIR1 client) */
+static int alpn_select_pg(SSL *s, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen,
+                          void *arg)
+{
+    (void)s, (void)arg;
+    static const unsigned char ours[] = "\x0a" IMDBT_ALPN_PG;
+    unsigned char *sel = NULL;
+    if (SSL_select_next_proto(&sel, outlen, ours, sizeof ours - 1, in, inlen) != OPENSSL_NPN_NEGOTIATED)
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    *out = sel;
+    return SSL_TLSEXT_ERR_OK;
+}
+
 static SSL_CTX *ctx_base(bool server)
 {
     SSL_CTX *c = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
@@ -421,7 +435,7 @@ static SSL_CTX *ctx_base(bool server)
     return c;
 }
 
-int imdbt_server_ctx(const char *sdir, imdbt_ctx **out, int *days_left, imdb_err *e)
+static int server_ctx(const char *sdir, bool pg, imdbt_ctx **out, int *days_left, imdb_err *e)
 {
     *out = NULL;
     pthread_once(&g_bio_once, bio_method_make);
@@ -438,7 +452,8 @@ int imdbt_server_ctx(const char *sdir, imdbt_ctx **out, int *days_left, imdb_err
                 SSL_CTX_check_private_key(c->ssl) != 1))
         rc = ssl_fail(e, IMDB_ERR_CORRUPT, "server.key is not server.crt's");
     if (!rc) {
-        SSL_CTX_set_alpn_select_cb(c->ssl, alpn_select, NULL);
+        SSL_CTX_set_alpn_select_cb(c->ssl, pg ? alpn_select_pg : alpn_select, NULL);
+        c->pg = pg;
         SSL_CTX_set_verify(c->ssl, SSL_VERIFY_NONE, NULL); /* SCRAM authenticates the client */
         int day = 0, sec = 0;
         ASN1_TIME_diff(&day, &sec, NULL, X509_get0_notAfter(x));
@@ -452,6 +467,16 @@ int imdbt_server_ctx(const char *sdir, imdbt_ctx **out, int *days_left, imdb_err
     }
     *out = c;
     return IMDB_OK;
+}
+
+int imdbt_server_ctx(const char *sdir, imdbt_ctx **out, int *days_left, imdb_err *e)
+{
+    return server_ctx(sdir, false, out, days_left, e);
+}
+
+int imdbt_server_ctx_pg(const char *sdir, imdbt_ctx **out, int *days_left, imdb_err *e)
+{
+    return server_ctx(sdir, true, out, days_left, e);
 }
 
 int imdbt_client_ctx(const char *ca_file, const uint8_t *pin, imdbt_ctx **out, imdb_err *e)
@@ -545,8 +570,12 @@ int imdbt_handshake(imdbt *t, imdb_err *e)
     const unsigned char *a = NULL;
     unsigned int al = 0;
     SSL_get0_alpn_selected(t->ssl, &a, &al); /* a client that offered none never reached the callback */
-    if (al != sizeof IMDBT_ALPN - 1 || memcmp(a, IMDBT_ALPN, al))
+    if (t->ctx->pg) { /* slice 3b: none (PostgreSQL 14's clients) or "postgresql" */
+        if (al && (al != sizeof IMDBT_ALPN_PG - 1 || memcmp(a, IMDBT_ALPN_PG, al)))
+            return imdb_fail(e, IMDB_ERR_AUTH, "TLS: the peer does not speak %s (ALPN)", IMDBT_ALPN_PG);
+    } else if (al != sizeof IMDBT_ALPN - 1 || memcmp(a, IMDBT_ALPN, al)) {
         return imdb_fail(e, IMDB_ERR_AUTH, "TLS: the peer does not speak %s (ALPN)", IMDBT_ALPN);
+    }
     if (SSL_version(t->ssl) != TLS1_3_VERSION) return imdb_fail(e, IMDB_ERR_AUTH, "TLS: not 1.3");
     if (t->ctx->client && t->ctx->pinned) {
         X509 *peer = SSL_get1_peer_certificate(t->ssl);

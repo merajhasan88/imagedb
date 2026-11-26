@@ -3,6 +3,10 @@
  * every rule, SCRAM against RFC 7677's exchange, and both streams fed in pieces of every size. */
 #include <string.h>
 
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/sha.h>
+
 #include "../../server/pgfe.h"
 #include "../../src/scram.h"
 #include "../../src/sql.h"
@@ -246,7 +250,7 @@ static void t_pgfe_scram(void)
     uint8_t first[256];
     size_t fn = sasl_init(first, "SCRAM-SHA-256", "n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
     pgfe_scram st;
-    CHECK(pgfe_scram_first(&st, first, fn, salt, 16, 4096, &e) == 0);
+    CHECK(pgfe_scram_first(&st, first, fn, salt, 16, 4096, NULL, &e) == 0);
     /* the RFC's server nonce in this exchange's place (the server's own is fresh) */
     snprintf(st.nonce, sizeof st.nonce, "%s", "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0");
     st.flen = (size_t)snprintf(st.first, sizeof st.first, "r=%s,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", st.nonce);
@@ -270,8 +274,106 @@ static void t_pgfe_scram(void)
         imdb_err er = {0};
         uint8_t m[256];
         size_t mn = sasl_init(m, refused[i][0], refused[i][1]);
-        CHECK(pgfe_scram_first(&st, m, mn, salt, 16, 4096, &er) != 0);
+        CHECK(pgfe_scram_first(&st, m, mn, salt, 16, 4096, NULL, &er) != 0);
     }
+}
+
+/* N2a slice 3b: SCRAM-SHA-256-PLUS (tls-server-end-point) at the codec: the exchange's proof and the server's signature
+ * computed by OpenSSL (PBKDF2, HMAC, SHA-256) as the oracle over c= the gs2 header and the endpoint; PostgreSQL 14's
+ * refusals and codes (raw/rawtls-pg.out, rawtls-pg2.out), each binding refusal marked bindref; every byte of the final
+ * message flipped never proven */
+static void b64o(const uint8_t *in, size_t n, char *out) { EVP_EncodeBlock((unsigned char *)out, in, (int)n); }
+
+static void t_pgfe_scram_plus(void)
+{
+    imdb_err e = {0};
+    imdb_scram v;
+    uint8_t salt[16] = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6}, ep[32];
+    for (int i = 0; i < 32; i++) ep[i] = (uint8_t)(i * 7 + 3);
+    CHECK(imdb_scram_make("pencil", 6, 4096, salt, 16, &v, &e) == 0);
+    static const char gs2[] = "p=tls-server-end-point,,", bare[] = "n=,r=clientnonce123";
+    char cf[128];
+    snprintf(cf, sizeof cf, "%s%s", gs2, bare);
+    uint8_t first[256];
+    size_t fn = sasl_init(first, "SCRAM-SHA-256-PLUS", cf);
+    pgfe_scram st;
+    CHECK(pgfe_scram_first(&st, first, fn, salt, 16, 4096, ep, &e) == 0 && st.plus && st.glen == 24 && !memcmp(st.cbind, ep, 32));
+    /* the oracle: c=base64(gs2 || ep), the AuthMessage, the proof and the server's signature */
+    uint8_t cin[56], sp[32], ck[32], sk[32], stored[32], cs[32], ss[32], proof[32];
+    memcpy(cin, gs2, 24), memcpy(cin + 24, ep, 32);
+    char c64[80], p64[48], s64[48], without[256], am[1024], fin[512];
+    b64o(cin, sizeof cin, c64);
+    snprintf(without, sizeof without, "c=%s,r=%s", c64, st.nonce);
+    snprintf(am, sizeof am, "%s,%s,%s", bare, st.first, without);
+    PKCS5_PBKDF2_HMAC("pencil", 6, salt, 16, 4096, EVP_sha256(), 32, sp);
+    unsigned int ml;
+    HMAC(EVP_sha256(), sp, 32, (const unsigned char *)"Client Key", 10, ck, &ml);
+    HMAC(EVP_sha256(), sp, 32, (const unsigned char *)"Server Key", 10, sk, &ml);
+    SHA256(ck, 32, stored);
+    CHECK(!memcmp(stored, v.stored, 32) && !memcmp(sk, v.server, 32)); /* (the verifier the engine made, OpenSSL's) */
+    HMAC(EVP_sha256(), stored, 32, (const unsigned char *)am, strlen(am), cs, &ml);
+    HMAC(EVP_sha256(), sk, 32, (const unsigned char *)am, strlen(am), ss, &ml);
+    for (int i = 0; i < 32; i++) proof[i] = ck[i] ^ cs[i];
+    b64o(proof, 32, p64), b64o(ss, 32, s64);
+    snprintf(fin, sizeof fin, "%s,p=%s", without, p64);
+    bool proven = false;
+    char sfinal[64], want[64];
+    snprintf(want, sizeof want, "v=%s", s64);
+    pgfe_scram keep = st;
+    CHECK(pgfe_scram_final(&st, (const uint8_t *)fin, strlen(fin), v.stored, v.server, &proven, sfinal, &e) == 0 && proven &&
+          !strcmp(sfinal, want));
+    /* every byte of the final flipped: never proven */
+    size_t fl = strlen(fin);
+    int never = 1;
+    for (size_t i = 0; i < fl; i++) {
+        char b[512];
+        memcpy(b, fin, fl);
+        b[i] ^= 0x01;
+        pgfe_scram s2 = keep;
+        imdb_err e2 = {0};
+        bool p2 = false;
+        if (pgfe_scram_final(&s2, (const uint8_t *)b, fl, v.stored, v.server, &p2, sfinal, &e2) == 0 && p2) never = 0;
+    }
+    CHECK(never);
+    /* the final's binding: c= of other bytes, any length, PLUS's 28000 "check failed" (bindref); plain's 08P01 */
+    static const char *const cvals[] = {"cD10bHMtc2VydmVyLWVuZC1wb2ludCws", "biws", "eSws"};
+    for (size_t i = 0; i < sizeof cvals / sizeof *cvals; i++) {
+        char b[512];
+        snprintf(b, sizeof b, "c=%s,r=%s,p=%s", cvals[i], keep.nonce, p64);
+        pgfe_scram s2 = keep;
+        imdb_err e2 = {0};
+        bool p2 = true;
+        CHECK(pgfe_scram_final(&s2, (const uint8_t *)b, strlen(b), v.stored, v.server, &p2, sfinal, &e2) != 0 && !p2 &&
+              !strcmp(s2.code, "28000") && s2.bindref && !strcmp(e2.msg, "SCRAM channel binding check failed"));
+    }
+    /* the first message's verdicts with PLUS offered (ep) and not (NULL) */
+    static const struct { const char *mech, *msg; bool offered; const char *code, *words; bool bindref; } no[] = {
+        {"SCRAM-SHA-256", "y,,n=,r=abc", true, "28000", "SCRAM channel binding negotiation error", true},
+        {"SCRAM-SHA-256-PLUS", "p=tls-unique,,n=,r=abc", true, "08P01", "unsupported SCRAM channel-binding type \"tls-unique\"", false},
+        {"SCRAM-SHA-256-PLUS", "n,,n=,r=abc", true, "08P01", "malformed SCRAM message", false},
+        {"SCRAM-SHA-256", "p=tls-server-end-point,,n=,r=abc", true, "08P01", "malformed SCRAM message", false},
+        {"SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,n=,r=abc", false, "08P01", "client selected an invalid SASL authentication mechanism", false},
+    };
+    for (size_t i = 0; i < sizeof no / sizeof *no; i++) {
+        uint8_t m[256];
+        size_t mn = sasl_init(m, no[i].mech, no[i].msg);
+        pgfe_scram s2;
+        imdb_err e2 = {0};
+        CHECK(pgfe_scram_first(&s2, m, mn, salt, 16, 4096, no[i].offered ? ep : NULL, &e2) != 0 && !strcmp(s2.code, no[i].code) &&
+              !strcmp(e2.msg, no[i].words) && s2.bindref == no[i].bindref);
+    }
+    /* y,, with no PLUS offered (a socket, a certificate that cannot bind): taken, its c= "eSws" */
+    uint8_t m[256];
+    size_t mn = sasl_init(m, "SCRAM-SHA-256", "y,,n=,r=abc");
+    CHECK(pgfe_scram_first(&st, m, mn, salt, 16, 4096, NULL, &e) == 0 && !st.plus && st.glen == 3);
+    /* n,, sent, y,,'s c= at the final: 08P01 "unexpected SCRAM channel-binding attribute" (no binding refused) */
+    mn = sasl_init(m, "SCRAM-SHA-256", "n,,n=,r=abc");
+    CHECK(pgfe_scram_first(&st, m, mn, salt, 16, 4096, ep, &e) == 0);
+    char b[256];
+    snprintf(b, sizeof b, "c=eSws,r=%s,p=%s", st.nonce, p64);
+    imdb_err e3 = {0};
+    CHECK(pgfe_scram_final(&st, (const uint8_t *)b, strlen(b), v.stored, v.server, &proven, sfinal, &e3) != 0 && !st.bindref &&
+          !strcmp(st.code, "08P01") && !strcmp(e3.msg, "unexpected SCRAM channel-binding attribute in client-final-message"));
 }
 
 /* both streams: a v3 Q and X in pieces of every size become one QUERY frame (its statements the splitter's) and a
@@ -586,7 +688,7 @@ const test_case pgfe_tests[] = {
     {"pgfe_text", t_pgfe_text},
     {"pgfe_oids_tags", t_pgfe_oids_tags},
     {"pgfe_startup", t_pgfe_startup},
-    {"pgfe_scram", t_pgfe_scram},
+    {"pgfe_scram", t_pgfe_scram}, {"pgfe_scram_plus", t_pgfe_scram_plus},
     {"pgfe_streams", t_pgfe_streams},
     {"pgfe_binary", t_pgfe_binary},
 };

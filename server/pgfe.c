@@ -258,23 +258,47 @@ static bool printable_nonce(const char *s, size_t n)
 }
 
 int pgfe_scram_first(pgfe_scram *st, const uint8_t *body, size_t len, const uint8_t *salt, size_t saltlen, uint32_t iter,
-                     imdb_err *e)
+                     const uint8_t *endpoint, imdb_err *e)
 {
     memset(st, 0, sizeof *st);
-    static const char mech[] = "SCRAM-SHA-256";
-    if (len < sizeof mech + 4 || memcmp(body, mech, sizeof mech)) /* its NUL included */
-        return imdb_fail(e, IMDB_ERR_AUTH, "a SASL mechanism this server does not offer");
-    uint32_t n = g32(body + sizeof mech);
-    if (n > PGFE_SASL_MAX || sizeof mech + 4 + (size_t)n != len) return imdb_fail(e, IMDB_ERR_AUTH, "a SASL initial response's length");
-    const char *m = (const char *)body + sizeof mech + 4;
-    if (memchr(m, 0, n)) return imdb_fail(e, IMDB_ERR_AUTH, "a SASL message with a NUL");
-    /* gs2-header: n,, or y,, (no authzid; p= is channel binding, which a socket has none of) */
-    if (n < 3 || (m[0] != 'n' && m[0] != 'y') || m[1] != ',' || m[2] != ',')
-        return imdb_fail(e, IMDB_ERR_AUTH, n && m[0] == 'p' ? "SCRAM channel binding over a connection without TLS"
-                                                        : "a SCRAM message's gs2 header");
-    memcpy(st->gs2, m, 3);
-    const char *bare = m + 3;
-    size_t bn = n - 3;
+    memcpy(st->code, "08P01", 6);
+    static const char mech[] = "SCRAM-SHA-256", plus[] = "SCRAM-SHA-256-PLUS", ep[] = "p=tls-server-end-point,,";
+    size_t ml = 0;
+    if (len >= sizeof plus && !memcmp(body, plus, sizeof plus) && endpoint) ml = sizeof plus, st->plus = true;
+    else if (len >= sizeof mech && !memcmp(body, mech, sizeof mech)) ml = sizeof mech; /* its NUL included */
+    else return imdb_fail(e, IMDB_ERR_AUTH, "client selected an invalid SASL authentication mechanism");
+    if (len < ml + 4) return imdb_fail(e, IMDB_ERR_AUTH, "malformed SCRAM message");
+    uint32_t n = g32(body + ml);
+    if (n > PGFE_SASL_MAX || ml + 4 + (size_t)n != len) return imdb_fail(e, IMDB_ERR_AUTH, "malformed SCRAM message");
+    const char *m = (const char *)body + ml + 4;
+    if (memchr(m, 0, n)) return imdb_fail(e, IMDB_ERR_AUTH, "malformed SCRAM message");
+    /* gs2-header (no authzid): PLUS's p=tls-server-end-point alone; SCRAM-SHA-256's n,, or y,, (y,, a downgrade while PLUS
+     * is offered); PostgreSQL 14's verdicts and codes */
+    size_t gl = 0;
+    if (st->plus) {
+        if (n >= 2 && m[0] == 'p' && m[1] == '=') {
+            if (n < sizeof ep - 1 || memcmp(m, ep, sizeof ep - 1)) {
+                const char *cm = memchr(m, ',', n);
+                size_t tl = cm ? (size_t)(cm - m) - 2 : n - 2; /* the type's name, as PostgreSQL names it (32 bytes at most) */
+                return imdb_fail(e, IMDB_ERR_AUTH, "unsupported SCRAM channel-binding type \"%.*s\"", (int)(tl > 32 ? 32 : tl), m + 2);
+            }
+            gl = sizeof ep - 1;
+            memcpy(st->cbind, endpoint, 32);
+        } else {
+            return imdb_fail(e, IMDB_ERR_AUTH, "malformed SCRAM message"); /* PLUS selected without its binding data */
+        }
+    } else if (n >= 3 && (m[0] == 'n' || m[0] == 'y') && m[1] == ',' && m[2] == ',') {
+        if (m[0] == 'y' && endpoint) {
+            memcpy(st->code, "28000", 6), st->bindref = true;
+            return imdb_fail(e, IMDB_ERR_AUTH, "SCRAM channel binding negotiation error");
+        }
+        gl = 3;
+    } else {
+        return imdb_fail(e, IMDB_ERR_AUTH, "malformed SCRAM message"); /* p= under SCRAM-SHA-256, an authzid, anything else */
+    }
+    memcpy(st->gs2, m, gl), st->glen = gl;
+    const char *bare = m + gl;
+    size_t bn = n - gl;
     /* n=saslname,r=nonce: nothing after (an extension refused: PostgreSQL refuses m=) */
     if (bn < 2 || memcmp(bare, "n=", 2)) return imdb_fail(e, IMDB_ERR_AUTH, "a SCRAM first message without n=");
     const char *c = memchr(bare, ',', bn);
@@ -305,14 +329,28 @@ int pgfe_scram_final(pgfe_scram *st, const uint8_t *body, size_t len, const uint
     sfinal[0] = 0;
     if (len > PGFE_SASL_MAX || memchr(body, 0, len)) return imdb_fail(e, IMDB_ERR_AUTH, "a SASL response's length");
     const char *m = (const char *)body;
-    /* c=base64(gs2 header),r=nonce,p=base64(proof): exactly these, in this order */
-    char cb[8];
-    b64_put((const uint8_t *)st->gs2, 3, cb); /* "biws" or "eSws" */
+    /* c=base64(gs2 header || PLUS's endpoint hash),r=nonce,p=base64(proof): exactly these, in this order; a c= of the
+     * right form but other bytes the binding's check failing (28000), anything else malformed (08P01): PostgreSQL 14's */
+    uint8_t cin[sizeof st->gs2 + 32];
+    size_t cil = st->glen;
+    memcpy(cin, st->gs2, st->glen);
+    if (st->plus) memcpy(cin + cil, st->cbind, 32), cil += 32;
+    char cb[4 * ((sizeof cin + 2) / 3) + 1];
+    b64_put(cin, cil, cb); /* "biws" or "eSws" for n,, and y,, */
     size_t cbn = strlen(cb), nn = strlen(st->nonce);
     size_t head = 2 + cbn + 3 + nn; /* c=...,r=... (the AuthMessage's without-proof part) */
-    if (len < head + 3 + 44 || memcmp(m, "c=", 2) || memcmp(m + 2, cb, cbn) || memcmp(m + 2 + cbn, ",r=", 3) ||
+    memcpy(st->code, "08P01", 6);
+    if (len < 2 || memcmp(m, "c=", 2)) return imdb_fail(e, IMDB_ERR_AUTH, "malformed SCRAM message");
+    const char *cend = memchr(m, ',', len);
+    if (cend && ((size_t)(cend - m) - 2 != cbn || memcmp(m + 2, cb, cbn))) { /* c= of other bytes, any length: PostgreSQL 14's two
+                                                                         * verdicts (raw/rawtls-pg2.out) */
+        if (!st->plus) return imdb_fail(e, IMDB_ERR_AUTH, "unexpected SCRAM channel-binding attribute in client-final-message");
+        memcpy(st->code, "28000", 6), st->bindref = true;
+        return imdb_fail(e, IMDB_ERR_AUTH, "SCRAM channel binding check failed");
+    }
+    if (len < head + 3 + 44 || memcmp(m + 2, cb, cbn) || memcmp(m + 2 + cbn, ",r=", 3) ||
         memcmp(m + 5 + cbn, st->nonce, nn) || memcmp(m + head, ",p=", 3) || len != head + 3 + 44)
-        return imdb_fail(e, IMDB_ERR_AUTH, "a SCRAM final message");
+        return imdb_fail(e, IMDB_ERR_AUTH, "malformed SCRAM message");
     uint8_t proof[32], sig[32], key[32], h[32];
     if (b64_get(m + head + 3, 44, proof, sizeof proof) != 32) return imdb_fail(e, IMDB_ERR_AUTH, "a SCRAM proof's encoding");
     imdb_hmac mac;

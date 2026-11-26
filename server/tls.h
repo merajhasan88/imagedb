@@ -14,6 +14,7 @@
 #include "../src/util.h"
 
 #define IMDBT_ALPN "imdbwir1"
+#define IMDBT_ALPN_PG "postgresql" /* N2a slice 3b: PostgreSQL's (17's direct TLS); a v3 TLS listener takes it or none */
 #define IMDBT_WANT_READ (-1000)
 #define IMDBT_WANT_WRITE (-1001)
 
@@ -32,6 +33,9 @@ typedef struct imdbt_ctx imdbt_ctx;
 /* the server's: SDIR/tls/server.key and server.crt (a key that is not its certificate's refused); days_left: the
  * certificate's remaining validity in whole days (negative when expired) */
 int imdbt_server_ctx(const char *sdir, imdbt_ctx **out, int *days_left, imdb_err *e);
+/* N2a slice 3b: the PostgreSQL protocol's (--pg-tcp), the same key and certificate: TLS 1.3 alone, ALPN none (libpq 14,
+ * pgjdbc and Npgsql send none) or "postgresql", any other refused at the handshake ("imdbwir1": the other listener's) */
+int imdbt_server_ctx_pg(const char *sdir, imdbt_ctx **out, int *days_left, imdb_err *e);
 /* the client's: a CA certificate's file (the server's name or address checked against subjectAltName) or a pin (the
  * server key's SPKI SHA-256, checked before a byte of ours is sent); exactly one of the two */
 int imdbt_client_ctx(const char *ca_file, const uint8_t *pin, imdbt_ctx **out, imdb_err *e);

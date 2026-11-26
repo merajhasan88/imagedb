@@ -44,19 +44,26 @@ typedef struct pgfe_startup {
  * value at most PGFE_SET_VALUE - 1, at most PGFE_STARTUP_SETS of them), its verdict SET's */
 int pgfe_startup_get(const uint8_t *p, uint32_t len, pgfe_startup *st, imdb_err *e);
 
-/* SCRAM-SHA-256 (RFC 5802, 7677) as PostgreSQL's server: the gs2 header "n,," or "y,," (no channel binding: the socket
- * has none; "p=" refused), the user from the startup (the message's n= ignored, as PostgreSQL does) */
+/* SCRAM-SHA-256 (RFC 5802, 7677) as PostgreSQL 14's server: the gs2 header "n,," or "y,,", or (N2a slice 3b, over TLS)
+ * SCRAM-SHA-256-PLUS's "p=tls-server-end-point,," with the certificate's hash (RFC 5929) in c=; the user from the
+ * startup (the message's n= ignored, as PostgreSQL does). A refusal's SQLSTATE PostgreSQL 14's (code: raw/rawtls-pg.out) */
 typedef struct pgfe_scram {
     char bare[PGFE_SASL_MAX + 1];        /* the client's first message without its gs2 header */
     char first[PGFE_SASL_MAX + 1];       /* the server's first message */
     char nonce[2 * PGFE_NONCE_MAX + 1];  /* the client's nonce and the server's */
-    char gs2[4];                         /* "n,," or "y,," */
-    size_t blen, flen;
+    char gs2[32];                        /* "n,,", "y,," or "p=tls-server-end-point,," */
+    size_t blen, flen, glen;
+    bool plus;                           /* slice 3b: SCRAM-SHA-256-PLUS: cbind its c= data after the gs2 header */
+    uint8_t cbind[32];
+    char code[6];                        /* a refusal's SQLSTATE (28000, 08P01) */
+    bool bindref;                        /* refused for its binding: y,, while PLUS was offered, a failed check */
 } pgfe_scram;
-/* the SASLInitialResponse's body: its mechanism SCRAM-SHA-256, then the client's first message; the server's first
- * message made (pgfe_scram.first) from the login's salt and iterations and a fresh nonce */
+/* the SASLInitialResponse's body: its mechanism, then the client's first message; the server's first message made
+ * (pgfe_scram.first) from the login's salt and iterations and a fresh nonce. endpoint: the server certificate's
+ * tls-server-end-point hash when SCRAM-SHA-256-PLUS was offered (a TLS session whose certificate admits it), else NULL:
+ * PLUS then refused, and y,, taken (no binding was offered); with it y,, refused (RFC 5802's downgrade rule) */
 int pgfe_scram_first(pgfe_scram *st, const uint8_t *body, size_t len, const uint8_t *salt, size_t saltlen, uint32_t iter,
-                     imdb_err *e);
+                     const uint8_t *endpoint, imdb_err *e);
 /* the SASLResponse's body, the client's final message: proven when its proof matches stored; sfinal then the server's
  * final message ("v=" its signature by server_key). A malformed message is an error, a wrong proof not proven */
 int pgfe_scram_final(pgfe_scram *st, const uint8_t *body, size_t len, const uint8_t stored[32], const uint8_t server_key[32],

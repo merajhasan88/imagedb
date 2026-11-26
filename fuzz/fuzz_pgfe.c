@@ -103,6 +103,15 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     b[o++] = 0xff;
     memcpy(b + o, final, sizeof final - 1), o += sizeof final - 1;
     put_seed(dir, "sasl", 1, b, o);
+    /* slice 3b: PLUS's: p=tls-server-end-point, its c= the gs2 header and mode 1's endpoint (7, then zeros) */
+    static const char pfirst[] = "p=tls-server-end-point,,n=,r=rOprNGfwEbeRWgbNEkqO",
+                      pfinal[] = "c=cD10bHMtc2VydmVyLWVuZC1wb2ludCwsBwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=,r=rOprNGfwEbeRWgbNEkqO,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+    o = put_cstr(b, 0, "SCRAM-SHA-256-PLUS");
+    be32(b + o, sizeof pfirst - 1), o += 4;
+    memcpy(b + o, pfirst, sizeof pfirst - 1), o += sizeof pfirst - 1;
+    b[o++] = 0xff;
+    memcpy(b + o, pfinal, sizeof pfinal - 1), o += sizeof pfinal - 1;
+    put_seed(dir, "sasl-plus", 1, b, o);
     /* the extended protocol's bodies (modes 4 to 7 alone, and inside mode 2's stream) */
     uint8_t parse[128], bind[64], desc[8], exec[16];
     size_t np = put_cstr(parse, 0, "s");
@@ -200,9 +209,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         static const uint8_t salt[16] = {1, 2, 3}, stored[32] = {5}, server_key[32] = {6};
         const uint8_t *cut = memchr(p, 0xff, n);
         size_t fn = cut ? (size_t)(cut - p) : n;
-        pgfe_scram st;
-        if (pgfe_scram_first(&st, p, fn, salt, sizeof salt, 4096, &e) == 0) {
-            if (st.flen != strlen(st.first) || st.blen > PGFE_SASL_MAX) abort();
+        static const uint8_t ep[32] = {7}; /* slice 3b: PLUS offered (a TLS session's endpoint) and not */
+        for (int k = 0; k < 2; k++) {
+            pgfe_scram st;
+            imdb_err e1 = {0};
+            if (pgfe_scram_first(&st, p, fn, salt, sizeof salt, 4096, k ? ep : NULL, &e1) != 0) continue;
+            if (st.flen != strlen(st.first) || st.blen > PGFE_SASL_MAX || st.glen > sizeof st.gs2 || (st.plus && !k)) abort();
+            if (st.plus && (st.glen != 24 || memcmp(st.cbind, ep, 32))) abort(); /* PLUS: tls-server-end-point and this hash */
             if (cut) {
                 bool proven = true;
                 char sfinal[64];

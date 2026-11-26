@@ -38,7 +38,8 @@ static int usage(void)
           "                      [--preauth-timeout MS] [--preauth-per-addr N] [--socket-reserve N] [--slice-ms MS]\n"
           "                      [--queue-max N] [--send-timeout MS] [--conn-cap BYTES] [--reply-budget BYTES]\n"
           "                      [--role-copy-spool BYTES] [--role-slow-statement-ms MS] [--role-idle-session MS]\n"
-          "                      [--disk-headroom BYTES] [--pg-socket-dir DIR [--pg-port N]]\n"
+          "                      [--disk-headroom BYTES] [--pg-socket-dir DIR [--pg-port N]] [--pg-tcp ADDR:PORT]\n"
+          "                      [--pg-channel-binding prefer|require]\n"
           "       imagedb-server cert SDIR [--name NAME]... [--renew]\n", stderr);
     return 2;
 }
@@ -141,6 +142,7 @@ int main(int argc, char **argv)
     uint64_t mem_limit = 0, seg_cache = 0;
     bool iceberg = false;
     const char *pg_dir = NULL; /* N2a slice 1 */
+    const char *pg_tcp = NULL; /* N2a slice 3b */
     unsigned pg_port = 5432;
     char pg_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
     const char *anchor = NULL;
@@ -149,6 +151,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--server-dir") && i + 1 < argc) sdir = argv[++i];
         else if (!strcmp(argv[i], "--tcp") && i + 1 < argc) tcp = argv[++i]; /* N1c: TLS 1.3 on TCP beside the socket */
         else if (!strcmp(argv[i], "--pg-socket-dir") && i + 1 < argc) pg_dir = argv[++i]; /* N2a slice 1: PostgreSQL's protocol */
+        else if (!strcmp(argv[i], "--pg-tcp") && i + 1 < argc) pg_tcp = argv[++i]; /* N2a slice 3b: PostgreSQL's on TCP, TLS 1.3 */
         else if (!strcmp(argv[i], "--pg-port") && i + 1 < argc) {
             char *end;
             unsigned long v = strtoul(argv[++i], &end, 10);
@@ -171,6 +174,10 @@ int main(int argc, char **argv)
             if (!parse_ms(argv[++i], 1, 3600000, &so.copy_wait_ms)) return usage();
         } else if (!strcmp(argv[i], "--copy-idle") && i + 1 < argc) {
             if (!parse_ms(argv[++i], 100, 3600000, &so.copy_idle_ms)) return usage();
+        } else if (!strcmp(argv[i], "--pg-channel-binding") && i + 1 < argc) { /* slice 3b: PLUS offered by default */
+            const char *v = argv[++i];
+            if (!strcmp(v, "require")) so.pg_cb_require = true;
+            else if (strcmp(v, "prefer")) return usage();
         } else if (!strcmp(argv[i], "--channel-binding") && i + 1 < argc) { /* §8f: the exporter alone by default */
             const char *v = argv[++i];
             if (!strcmp(v, "any")) so.cb_any = true;
@@ -301,6 +308,7 @@ int main(int argc, char **argv)
     }
     so.socket_path = sock;
     so.tcp = tcp;
+    so.pg_tcp = pg_tcp;
     if (pg_dir) { /* N2a slice 1: DIR/.s.PGSQL.PORT, the name libpq looks for (host=DIR port=PORT) */
         int k = snprintf(pg_path, sizeof pg_path, "%s/.s.PGSQL.%u", pg_dir, pg_port);
         if (k < 0 || (size_t)k >= sizeof pg_path) {
@@ -320,6 +328,12 @@ int main(int argc, char **argv)
     if (tcp) {
         printf("imagedb-server: listening on tcp port %u (TLS 1.3)\n", (unsigned)imdbs_tcp_port(s));
         if (imdbs_cert_days(s) < 30)
+            fprintf(stderr, "imagedb-server: warning: server.crt has %d days left (imagedb-server cert SDIR --renew)\n",
+                    imdbs_cert_days(s));
+    }
+    if (pg_tcp) { /* N2a slice 3b */
+        printf("imagedb-server: PostgreSQL's protocol on tcp port %u (an SSLRequest, then TLS 1.3)\n", (unsigned)imdbs_pg_tcp_port(s));
+        if (!tcp && imdbs_cert_days(s) < 30)
             fprintf(stderr, "imagedb-server: warning: server.crt has %d days left (imagedb-server cert SDIR --renew)\n",
                     imdbs_cert_days(s));
     }
