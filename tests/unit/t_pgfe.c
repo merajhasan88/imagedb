@@ -126,14 +126,76 @@ static size_t startup(uint8_t *p, uint32_t code, const char *const *kv, size_t n
 
 static void t_pgfe_startup(void)
 {
-    uint8_t p[512];
+    uint8_t p[8192];
     pgfe_startup st;
     imdb_err e = {0};
     static const char *const ok[] = {"user", "alice", "database", "imagedb", "application_name", "psql", "client_encoding", "UTF8",
                                      "DateStyle", "ISO"};
     size_t n = startup(p, PGFE_PROTO_30, ok, 10);
     CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e) == 0 && !strcmp(st.user, "alice") && !strcmp(st.database, "imagedb") &&
-          !strcmp(st.application_name, "psql"));
+          st.nset == 2 && !strcmp(st.setn[0], "application_name") && !strcmp(st.setv[0], "psql") && st.setvl[0] == 4 &&
+          !strcmp(st.setn[1], "DateStyle") && !strcmp(st.setv[1], "ISO")); /* slice 3b: settings framed, as they came */
+    /* slice 3b: client_encoding by PostgreSQL's clean rule, its name in any case (asyncpg's 'utf-8', npgsql's UTF8); a zone's
+     * value kept as written; a setting named twice in two cases refused; the bounds */
+    static const char *const enc[] = {"user", "a", "CLIENT_ENCODING", "'utf-8'", "TimeZone", "America/New_York"};
+    n = startup(p, PGFE_PROTO_30, enc, 6);
+    CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e) == 0 && st.nset == 1 && !strcmp(st.setv[0], "America/New_York"));
+    static const char *const twice[] = {"user", "a", "timezone", "UTC", "TimeZone", "UTC"};
+    n = startup(p, PGFE_PROTO_30, twice, 6);
+    imdb_err e2 = {0};
+    CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e2) != 0);
+    {
+        char nm[PGFE_STARTUP_SETS + 1][8];
+        const char *kv[2 + 2 * (PGFE_STARTUP_SETS + 1)] = {"user", "a"};
+        for (int i = 0; i <= PGFE_STARTUP_SETS; i++) snprintf(nm[i], sizeof nm[i], "s%d", i), kv[2 + 2 * i] = nm[i], kv[3 + 2 * i] = "1";
+        n = startup(p, PGFE_PROTO_30, kv, 2 + 2 * PGFE_STARTUP_SETS);
+        imdb_err e3 = {0};
+        CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e3) == 0 && st.nset == PGFE_STARTUP_SETS); /* at the bound: taken */
+        n = startup(p, PGFE_PROTO_30, kv, 2 + 2 * (PGFE_STARTUP_SETS + 1));
+        CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e3) == IMDB_ERR_LIMIT); /* one past it */
+        char lname[65], lval[PGFE_SET_VALUE + 1];
+        memset(lname, 'n', 64), lname[64] = 0;
+        memset(lval, 'v', PGFE_SET_VALUE), lval[PGFE_SET_VALUE] = 0;
+        const char *ln[] = {"user", "a", lname, "1"}, *lv[] = {"user", "a", "x", lval};
+        n = startup(p, PGFE_PROTO_30, ln, 4);
+        CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e3) != 0); /* a name of 64 bytes */
+        n = startup(p, PGFE_PROTO_30, lv, 4);
+        CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e3) != 0); /* a value of PGFE_SET_VALUE bytes */
+        lval[PGFE_SET_VALUE - 1] = 0;
+        n = startup(p, PGFE_PROTO_30, lv, 4);
+        CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e3) == 0 && st.setvl[0] == PGFE_SET_VALUE - 1); /* one under: taken */
+    }
+    /* slice 3b: options as PostgreSQL 14 reads them: -c NAME=VALUE, -cNAME=VALUE, --NAME=VALUE (a dash an underscore), a
+     * backslash taking the next byte, a later one of a name replacing an earlier, each before the pairs (a pair wins) */
+    {
+        static const char *const o1[] = {"user", "a", "TimeZone", "Europe/Paris", "options",
+                                         " -c datestyle=ISO,\\ DMY\t-capplication_name=x --search-path=s -c application_name=y "};
+        n = startup(p, PGFE_PROTO_30, o1, 6);
+        imdb_err e4 = {0};
+        CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e4) == 0 && st.nset == 4);
+        CHECK(!strcmp(st.setn[0], "datestyle") && !strcmp(st.setv[0], "ISO, DMY") && st.setvl[0] == 8);
+        CHECK(!strcmp(st.setn[1], "application_name") && !strcmp(st.setv[1], "y"));
+        CHECK(!strcmp(st.setn[2], "search_path") && !strcmp(st.setv[2], "s"));
+        CHECK(!strcmp(st.setn[3], "TimeZone") && !strcmp(st.setv[3], "Europe/Paris"));
+        static const char *const o2[] = {"user", "a", "options", "-c timezone=UTC", "TIMEZONE", "Asia/Tokyo"};
+        n = startup(p, PGFE_PROTO_30, o2, 6);
+        CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e4) == 0 && st.nset == 2 && !strcmp(st.setv[0], "UTC") &&
+              !strcmp(st.setv[1], "Asia/Tokyo")); /* the options' first, wherever they came: the pair wins */
+        static const char *const o3[] = {"user", "a", "options", "  "};
+        n = startup(p, PGFE_PROTO_30, o3, 4);
+        CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e4) == 0 && st.nset == 0);
+        static const char *const ob[][2] = {{"options", "-c"}, {"options", "-c x"}, {"options", "--=v"}, {"options", "-d 5"},
+                                            {"options", "x=1"}, {"options", "-c x=1 -c"}};
+        for (size_t k = 0; k < sizeof ob / sizeof *ob; k++) {
+            const char *kv[] = {"user", "a", ob[k][0], ob[k][1]};
+            n = startup(p, PGFE_PROTO_30, kv, 4);
+            imdb_err e5 = {0};
+            CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e5) != 0);
+        }
+        static const char *const o4[] = {"user", "a", "options", "-c a=1", "options", "-c b=2"};
+        n = startup(p, PGFE_PROTO_30, o4, 6);
+        CHECK(pgfe_startup_get(p, (uint32_t)n, &st, &e4) != 0); /* options twice */
+    }
     uint8_t q[16] = {0x04, 0xd2, 0x16, 0x2f};
     CHECK(pgfe_startup_get(q, 4, &st, &e) == 0 && st.code == PGFE_SSL_REQUEST);
     uint8_t c[12] = {0x04, 0xd2, 0x16, 0x2e, 0, 0, 0, 7, 0xde, 0xad, 0xbe, 0xef};
@@ -142,7 +204,7 @@ static void t_pgfe_startup(void)
         {"database", "x", NULL, NULL},          /* no user */
         {"user", "", NULL, NULL},               /* an empty user */
         {"user", "a", "user", "b"},             /* a name twice */
-        {"user", "a", "client_encoding", "LATIN1"}, {"user", "a", "options", "-c x=1"}, {"user", "a", "replication", "true"},
+        {"user", "a", "client_encoding", "LATIN1"}, {"user", "a", "options", "-B 8"}, {"user", "a", "replication", "true"},
         {"user", "a", "_pq_.x", "1"},
     };
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {

@@ -293,12 +293,20 @@ imagedb-server also speaks PostgreSQL's protocol 3.0 on a Unix-domain socket of 
 `DIR/.s.PGSQL.PORT`, the name libpq looks for), so `psql "host=DIR user=ROLE dbname=imagedb"` and libpq-based
 clients log in with SCRAM-SHA-256 and run the simple query protocol and the extended one (Parse, Bind, Describe,
 Execute, Close, Sync) in text and binary formats, a portal fetched in parts by an Execute's row count (its rows held
-between Executes, at most 16 MiB a connection). Verified with psql 14 and libpq programs; no JDBC or .NET driver
-connects yet (below: TCP, type loading). Values are PostgreSQL 14's text and binary forms (held byte for byte to
+between Executes, at most 16 MiB a connection). Verified with psql 14 and libpq programs, psycopg 3.2, asyncpg 0.30 and
+Npgsql 8.0 (with `Server Compatibility Mode=NoTypeLoading`: below), each on the socket; pgjdbc connects over TCP alone
+(below). Values are PostgreSQL 14's text and binary forms (held byte for byte to
 a PostgreSQL 14 through libpq), with its CommandComplete tags, its SQLSTATE classes and its transaction-block rule
 (an error aborts the block: 25P02 until ROLLBACK). READ ONLY blocks and the session's defaults (`BEGIN READ ONLY`,
 `SET SESSION CHARACTERISTICS`: a write refused with 25006), and `SHOW` of a setting by either protocol (Parse
-describes it: one text column). Not yet: TCP and TLS (pgjdbc connects over TCP by default), CancelRequest, COPY
+describes it: one text column). A client's startup settings are taken as their SETs would be (`TimeZone`,
+`DateStyle`, `application_name`, `extra_float_digits`, `client_encoding`, libpq's `PGOPTIONS` and an `options` of `-c
+NAME=VALUE` or `--NAME=VALUE`, applied before the startup's pairs as PostgreSQL does): each checked by the role's
+privileges where its session opens, a refused one a FATAL before anything runs (a role that is not a superuser sets
+what its SET may; another switch in `options` is refused). TimeZone, DateStyle, application_name and
+default_transaction_read_only are reported by ParameterStatus at the login and before each ReadyForQuery after they
+change (PostgreSQL 14's rule); the startup's own values come just after the login, before the first reply.
+Not yet: TCP and TLS (pgjdbc connects over TCP by default), CancelRequest, COPY
 FROM (COPY TO sends imagedb's CSV, not PostgreSQL's text format), the SQLSTATE sub-codes (23505 where the class
 says 23000), npgsql's type loading (`pg_type`), SMALLINT and INTEGER results as int2 and int4 (they go as int8). A
 session prepares at most 512 statements, and a role's session at most its prepared bytes (`--role-prepared-bytes`,
@@ -632,7 +640,7 @@ its own end: the parse is not in it, swapping its session's transaction in is.
 Latencies are read from buckets four to an octave:
 a quantile is at most a quarter above the true one. Under imagedb-server, `SHOW STATS` and the `--stats` export also
 carry the server's own rows after the engine's, `server.*`: connections (accepted, live, and ended by cause:
-`server.connections.ended.left`, `.send`, `.kill`, `.idle` and the rest), logins (ok, refused, a role's refused by its
+`server.connections.ended.left`, `.send`, `.kill`, `.idle`, `.startup` (a PostgreSQL client's startup setting refused) and the rest), logins (ok, refused, a role's refused by its
 caps, by binding type), requests, statements, cancels and KILLs, the queues' and replies' bounds (`server.replies.*`,
 `server.queue.*`), spilled results (`server.results.*`), COPY (`server.copy.*`), group commit (`server.group.syncs`,
 `.held_replies`, `.failed`), the spools' bytes, and the disk
@@ -740,7 +748,7 @@ Command-line options (`imagedb` with no arguments prints the commands):
 | `--socket PATH` | imagedb-server, imagedb-client | the server's Unix-domain socket (made 0600; its directory is yours to keep 0700) | required (the server) |
 | `--server-dir SDIR` | imagedb-server | the server's directory: its secret (made once, 0600), `tls/` (`cert`) and `spool/` | required |
 | `--tcp ADDR:PORT` | imagedb-server | TLS 1.3 on TCP beside the socket (`[::1]:5544` for IPv6; port 0: any, printed) | none |
-| `--pg-socket-dir DIR` | imagedb-server | PostgreSQL's protocol 3.0 on a Unix socket DIR/.s.PGSQL.PORT, the name libpq looks for (`psql "host=DIR port=PORT user=ROLE"`): SCRAM-SHA-256, the simple query protocol (slice 1: no TLS, no extended protocol, no COPY FROM yet) | none |
+| `--pg-socket-dir DIR` | imagedb-server | PostgreSQL's protocol 3.0 on a Unix socket DIR/.s.PGSQL.PORT, the name libpq looks for (`psql "host=DIR port=PORT user=ROLE"`): SCRAM-SHA-256, the simple query protocol (the simple and extended query protocols; no TLS or COPY FROM yet) | none |
 | `--pg-port N` | imagedb-server | the port in the v3 socket's name (no TCP: libpq's naming) | 5432 |
 | `--max-conns N` | imagedb-server | connections at once; one past it is closed unread. Each may hold 8 file descriptors (its socket, a wake pipe, up to 4 reply spools and a COPY's), so the server needs about 8 N + 448 of them: it raises its soft `RLIMIT_NOFILE` to the hard limit, and refuses to start when the hard limit is lower (the default 256 needs 2,496: a unit's `LimitNOFILE=`) | 256 |
 | `--spool-dir DIR` | imagedb-server | where COPY's spool files go (0700; unnamed files) | SDIR/spool |
@@ -803,6 +811,10 @@ statement):
 | `sync_replicas` | 0 to 64 | 0 | a commit waits for that many replicas' acknowledgements (a primary's) |
 | `sync_timeout_ms` | 1 to 3,600,000 ms | 10,000 | how long a commit waits for them |
 | `timezone` | a zone's name as a string, DEFAULT or LOCAL (`SET TIME ZONE 'Europe/London'`) | UTC, never the process's TZ | the zone TIMESTAMPTZ values show in and literals without an offset are read in (Time zones) |
+| `application_name` | a string (PostgreSQL's rule: each byte outside printable ASCII a `?`, cut at 63 bytes; not DEFAULT) | '' (the front end: the client's startup) | the client's name, for SHOW and a PostgreSQL client's ParameterStatus |
+| `extra_float_digits` | 1 to 3 | 1 | PostgreSQL's float text setting: a FLOAT64's text always reads back (the front end writes PostgreSQL 14's at 1 to 3, the shortest; the engine's own, the fewest of 15 to 17 digits); 0 and below, which round it, refused |
+| `datestyle` | ISO with an order: MDY, DMY or YMD (US, NonEuropean, European) | ISO, MDY | the order SHOW and a PostgreSQL client see; dates are written ISO alone (SQL, Postgres and German refused) |
+| `client_encoding` | UTF8 (PostgreSQL's spellings: `utf-8`, `Utf8`) | UTF8 | the one encoding (another refused) |
 
 Through the server, a role that is not a SUPERUSER sets each of these but `slow_statement_ms`, `cross_check`,
 `sync_replicas` and `sync_timeout_ms` (a superuser's: each reaches past its session), and `statement_memory` only
@@ -827,10 +839,12 @@ as a session default.
 TIME ZONE`; a time in PostgreSQL's units: `30s`, `1500ms`); a role's `statement_timeout` and `statement_row_limit` as
 its statements run under them, the server's cap where it sets none or more, `transaction_isolation` (`SHOW TRANSACTION
 ISOLATION LEVEL`), `transaction_read_only`, and the fixed ones a PostgreSQL client reads (`server_version`,
-`server_version_num`, `server_encoding`, `client_encoding`, `DateStyle`, `IntervalStyle`, `integer_datetimes`,
+`server_version_num`, `server_encoding`, `IntervalStyle`, `integer_datetimes`,
 `standard_conforming_strings`, `max_identifier_length`, `is_superuser`, `in_hot_standby`); on a copy that cannot
 write (a replica, a read-only open) `transaction_read_only` is on, and on a replica `in_hot_standby` too; another name
 is refused (42704 through the front end).
+A SET of one of the fixed ones is refused (0A000 through the front end; PostgreSQL's 55P02), and so are RESET and SET name = DEFAULT
+(taken for `timezone` alone).
 
 Environment variables:
 

@@ -122,6 +122,7 @@ enum {
 int imdb_priv_kind_need(int kind);
 enum { IMDB_RO_TAKEN = 0, IMDB_RO_GATED, IMDB_RO_REFUSED }; /* N2a slice 3a: imdb_ro_kind_need's classes */
 int imdb_ro_kind_need(int kind);
+void imdb_app_name(const uint8_t *in, size_t n, char out[IMDB_MAX_IDENT + 1]); /* N2a slice 3b: PostgreSQL's rule */
 /* P2 S3: a join's kind as written (RIGHT keeps side 1's rows, FULL both sides'; CROSS and FROM a, b have no ON) */
 enum { SQL_JOIN_INNER = 1, SQL_JOIN_LEFT, SQL_JOIN_RIGHT, SQL_JOIN_FULL, SQL_JOIN_CROSS };
 enum { SQL_SET_UNION = 1, SQL_SET_INTERSECT, SQL_SET_EXCEPT, SQL_SET_ALL = 0x80 }; /* P2 S5: an arm's operator, | ALL */

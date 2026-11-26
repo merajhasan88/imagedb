@@ -87,6 +87,13 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     o = put_cstr(b, o, "application_name"), o = put_cstr(b, o, "psql");
     b[o++] = 0;
     put_seed(dir, "startup", 0, b, o);
+    /* slice 3b: settings, options of each form (a backslash, a dash for an underscore) and a pair after them */
+    be32(b, 196608), o = 4;
+    o = put_cstr(b, o, "user"), o = put_cstr(b, o, "alice"), o = put_cstr(b, o, "TimeZone"), o = put_cstr(b, o, "Europe/Paris");
+    o = put_cstr(b, o, "options"), o = put_cstr(b, o, "-c datestyle=ISO,\\ DMY --application-name=x -cextra_float_digits=3");
+    o = put_cstr(b, o, "client_encoding"), o = put_cstr(b, o, "'utf-8'");
+    b[o++] = 0;
+    put_seed(dir, "startup-settings", 0, b, o);
     /* 1: a SASLInitialResponse's body, 0xff, a SASLResponse (RFC 7677's client messages) */
     static const char first[] = "n,,n=,r=rOprNGfwEbeRWgbNEkqO", final[] =
         "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
@@ -179,9 +186,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     switch (data[0] % 9) {
     case 0: {
         pgfe_startup st;
-        if (n <= PGFE_STARTUP_MAX && pgfe_startup_get(p, (uint32_t)n, &st, &e) == 0 && st.code == PGFE_PROTO_30 &&
-            (!st.user[0] || strnlen(st.user, sizeof st.user) == sizeof st.user))
-            abort(); /* a startup taken names a user, NUL-terminated */
+        if (n <= PGFE_STARTUP_MAX && pgfe_startup_get(p, (uint32_t)n, &st, &e) == 0 && st.code == PGFE_PROTO_30) {
+            if (!st.user[0] || strnlen(st.user, sizeof st.user) == sizeof st.user) abort(); /* a user, NUL-terminated */
+            if (st.nset > PGFE_STARTUP_SETS) abort(); /* slice 3b: its settings within their bounds, each as framed */
+            for (uint8_t k = 0; k < st.nset; k++) {
+                size_t nl = strnlen(st.setn[k], sizeof st.setn[k]);
+                if (!nl || nl > 63 || st.setvl[k] >= PGFE_SET_VALUE || strnlen(st.setv[k], PGFE_SET_VALUE) != st.setvl[k]) abort();
+            }
+        }
         break;
     }
     case 1: {

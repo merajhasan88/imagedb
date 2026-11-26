@@ -421,7 +421,7 @@ static void t_ro_show(void)
     imdb_result_free(&r);
     WANT(&a, "SHOW nosuch_setting", IMDB_ERR_NOTFOUND);
     WANT(&a, "SHOW search_path", IMDB_ERR_NOTFOUND); /* no invented values */
-    WANT(&a, "SHOW application_name", IMDB_ERR_NOTFOUND);
+    SHOWS(&a, "SHOW application_name", ""); /* slice 3b: a setting now (the CLI's and the API's none) */
     /* the describe the front end's Parse asks for: the run's column, no row, nothing run */
     imdb_result d;
     imdb_result_init(&d);
@@ -606,6 +606,83 @@ static void t_ro_prepared(void)
     ro_close(db, &a, &b);
 }
 
+/* N2a slice 3b, the advisor's 2: a StartupMessage's setting (imdb_session_startup_set: an ST_SET built without the
+ * parser) against its SET written out (SET name = 'value', each quote doubled), each on a fresh session, an embedded
+ * caller's and a role's (enforced): one code (taken, or refused alike) and one SHOW, for every name SET takes at edge values. The intended differences, by name: a
+ * value over 63 bytes refused by both, the parser by its own message (a code apart: kept as both refused);
+ * application_name's cut at 63 by both; a startup name outside an identifier's characters refused there alone (42704) */
+static void t_ro_startup_twin(void)
+{
+    imdb_session a, b;
+    imdb_db *db = ro_setup(&a, &b);
+    CHECK(db);
+    if (!db) return;
+    imdb_session_close(&a);
+    imdb_session_close(&b);
+    static const char *const names[] = {"timezone", "access_path", "join_plan", "identity", "statement_memory",
+                                        "statement_row_limit", "transaction_timeout", "idle_in_transaction_timeout",
+                                        "statement_timeout", "default_transaction_isolation", "min_commit",
+                                        "default_transaction_read_only", "application_name", "extra_float_digits", "datestyle",
+                                        "client_encoding", "cross_check", "slow_statement_ms", "sync_replicas",
+                                        "sync_timeout_ms", "is_superuser", "server_version", "nosuch"};
+    char l63[64], l64[65];
+    memset(l63, 'x', 63), l63[63] = 0;
+    memset(l64, 'x', 64), l64[64] = 0;
+    const char *vals[] = {"", "on", "OFF", "0", "2", "3", "-1", "1000", "auto", "Scan", "hash", "ISO, DMY", "European",
+                          "sql", "utf-8", "LATIN1", "DEFAULT", "local", "UTC", "America/New_York", "Nowhere/Bogus",
+                          "read committed", "SERIALIZABLE", "O'Brien", "caf\xc3\xa9", "1 MiB", l63, l64};
+    int n = 0, taken = 0, diff = 0, gated = 0;
+    uint32_t rid = imdb_role_by_name(db, "r")->id;
+    for (int mode = 0; mode < 2; mode++) /* an embedded caller's sessions, then a role's (enforced: Gate A's set_open) */
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        for (size_t j = 0; j < sizeof vals / sizeof *vals; j++) {
+            imdb_session_init(&a, db);
+            imdb_session_init(&b, db);
+            if (mode) a.enforce = b.enforce = true, a.role = b.role = rid;
+            imdb_err ea = {0};
+            int ra = imdb_session_startup_set(&a, names[i], strlen(names[i]), vals[j], strlen(vals[j]), &ea);
+            char sql[256];
+            size_t k = (size_t)snprintf(sql, sizeof sql, "SET %s = '", names[i]);
+            for (const char *v = vals[j]; *v && k < sizeof sql - 4; v++) {
+                if (*v == '\'') sql[k++] = '\'';
+                sql[k++] = *v;
+            }
+            sql[k++] = '\'', sql[k] = 0;
+            int rb = srun(&b, sql);
+            char sa[128], sb[128], show[96];
+            snprintf(show, sizeof show, !strcmp(names[i], "timezone") ? "SHOW TIME ZONE" : "SHOW %s", names[i]);
+            stext(&a, show, sa, sizeof sa);
+            stext(&b, show, sb, sizeof sb);
+            n++, taken += !ra, gated += mode && ra == IMDB_ERR_PRIVILEGE;
+            /* one code, but a value over 63 bytes (the parser's own refusal; application_name's cut by both) */
+            bool apart = vals[j] == l64 && strcmp(names[i], "application_name");
+            if ((apart ? !ra != !rb : ra != rb) || strcmp(sa, sb)) {
+                diff++;
+                char m[900];
+                snprintf(m, sizeof m, "%s%s = '%s': startup %d (%s) SHOW '%s'; SET %d (%s) SHOW '%s'", mode ? "a role's " : "", names[i],
+                         vals[j], ra, ea.msg, sa, rb, g_e.msg, sb);
+                test_fail(__FILE__, __LINE__, m);
+            }
+            imdb_session_close(&a);
+            imdb_session_close(&b);
+        }
+    CHECK(n == 2 * 23 * 28 && taken > 120 && gated >= 7 * 27 && !diff); /* (a role: the superuser's and unknown names gated) */
+    if (gated < 7 * 27) fprintf(stderr, "    gated %d (want 189 or more)\n", gated);
+    /* a name outside an identifier's characters: the startup's 42704, as an unknown name (SET's parser never reaches one) */
+    static const char *const odd[] = {"x.y", "time zone", "9lives", "a-b", "Nosuch.Param"};
+    imdb_session_init(&a, db);
+    for (size_t i = 0; i < sizeof odd / sizeof *odd; i++) {
+        imdb_err e = {0};
+        CHECK(imdb_session_startup_set(&a, odd[i], strlen(odd[i]), "1", 1, &e) == IMDB_ERR_NOTFOUND);
+    }
+    imdb_err e = {0};
+    CHECK(imdb_session_startup_set(&a, "TimeZone", 8, "Europe/Paris", 12, &e) == 0); /* a name in any case */
+    char z[64];
+    CHECK(!strcmp(stext(&a, "SHOW TIME ZONE", z, sizeof z), "Europe/Paris"));
+    imdb_session_close(&a);
+    imdb_close(db);
+}
+
 /* the backstop behind the gates (db->ro_stmt): every logged change, a row lock and a sequence's marks refused while it is
  * set; never set past its statement, so an expiry's commit after a read-only statement, another session's write and a
  * parked transaction's replay run */
@@ -673,6 +750,6 @@ static void t_ro_policy(void)
 const test_case ro_tests[] = {
     {"ro_kinds", t_ro_kinds}, {"ro_writes", t_ro_writes},       {"ro_taken", t_ro_taken}, {"ro_order", t_ro_order},
     {"ro_modes", t_ro_modes}, {"ro_show", t_ro_show},           {"ro_backstop", t_ro_backstop},
-    {"ro_policy", t_ro_policy}, {"ro_role", t_ro_role}, {"ro_parked", t_ro_parked}, {"ro_copies", t_ro_copies}, {"ro_describe", t_ro_describe}, {"ro_prepared", t_ro_prepared},
+    {"ro_policy", t_ro_policy}, {"ro_role", t_ro_role}, {"ro_parked", t_ro_parked}, {"ro_copies", t_ro_copies}, {"ro_describe", t_ro_describe}, {"ro_startup_twin", t_ro_startup_twin}, {"ro_prepared", t_ro_prepared},
 };
 const size_t ro_ntests = sizeof ro_tests / sizeof *ro_tests;

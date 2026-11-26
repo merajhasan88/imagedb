@@ -24,16 +24,24 @@
 
 enum { PGFE_SSL_REQUEST = 80877103, PGFE_GSSENC_REQUEST = 80877104, PGFE_CANCEL_REQUEST = 80877102, PGFE_PROTO_30 = 196608 };
 
+#define PGFE_STARTUP_SETS 16 /* N2a slice 3b: a StartupMessage's settings, at most (libpq sends 3, pgjdbc 3, npgsql 1) */
+#define PGFE_SET_VALUE 256   /* slice 3b: a setting's value, at most its bytes (application_name's cut later, by its rule) */
 typedef struct pgfe_startup {
     uint32_t code;                       /* the protocol (PGFE_PROTO_30) or one of the requests above */
     char user[IMDBW_USER];
     char database[64];
-    char application_name[64];
+    uint8_t nset;                        /* slice 3b: its settings (all but user, database, client_encoding), as they came:
+                                          * each the engine thread's, run as its SET (imdb_session_startup_set) */
+    char setn[PGFE_STARTUP_SETS][64];
+    char setv[PGFE_STARTUP_SETS][PGFE_SET_VALUE];
+    uint16_t setvl[PGFE_STARTUP_SETS];
     uint32_t cancel_pid, cancel_key;     /* a CancelRequest's */
 } pgfe_startup;
 /* a startup packet's bytes after its length word (len of them: the code first), strict: a request exactly its fields, a
- * StartupMessage's parameters NUL-terminated pairs ending in a NUL, each name once, user required, client_encoding
- * UTF8 alone, options and replication refused, every value UTF-8 */
+ * StartupMessage's parameters NUL-terminated pairs ending in a NUL, each name once (a setting's in any case), user
+ * required, client_encoding UTF8 alone by PostgreSQL's clean rule ('utf-8' too: asyncpg's), options' -c settings
+ * (opts_put: before the pairs, PostgreSQL's order), replication refused, every value UTF-8; slice 3b: every other pair a setting framed for the engine (nset: a name 1 to 63 bytes, a
+ * value at most PGFE_SET_VALUE - 1, at most PGFE_STARTUP_SETS of them), its verdict SET's */
 int pgfe_startup_get(const uint8_t *p, uint32_t len, pgfe_startup *st, imdb_err *e);
 
 /* SCRAM-SHA-256 (RFC 5802, 7677) as PostgreSQL's server: the gs2 header "n,," or "y,," (no channel binding: the socket
@@ -95,6 +103,7 @@ int pgfe_bin_param(uint32_t oid, const uint8_t *b, uint32_t n, imdb_value *v, im
 uint32_t pgfe_bin_len(uint32_t oid); /* a fixed-width OID's length in its binary form (0: of any length) */
 void pgfe_bin(const imdbw_value *v, const imdbw_col *c, imdbw_buf *b);
 void pgfe_put_msg(imdbw_buf *b, char type, const void *body, size_t n);  /* a v3 message */
+void pgfe_put_param(imdbw_buf *b, const char *name, const char *value); /* slice 3b: a ParameterStatus */
 /* a described $n's OID (ParameterDescription's: an undecided one text, as it binds) */
 uint32_t pgfe_param_oid(uint8_t type, uint8_t width);
 /* a Parse's OID as a declared type (imdb_prepare_ex's): 0, numeric (no typmod: its use's scale) and an OID of no type of

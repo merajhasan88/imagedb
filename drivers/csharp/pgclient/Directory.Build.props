@@ -1,0 +1,12 @@
+<Project>
+  <!-- N2a slice 3b's test client: its own settings (drivers/csharp's Directory.Build.props is the driver's: not imported) -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <UseSharedCompilation>false</UseSharedCompilation>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode>true</RestoreLockedMode> <!-- a package not of packages.lock.json's hash refused; the file never rewritten -->
+  </PropertyGroup>
+</Project>

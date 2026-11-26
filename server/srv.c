@@ -149,6 +149,7 @@ struct conn {
     uint64_t pending;
     bool running;        /* the engine thread runs its head request now (CANCEL reaches imdb_session_cancel) */
     _Atomic bool gone;   /* its client left, broke the protocol or the server stops: no further reply, no request */
+    _Atomic bool srefused; /* N2a slice 3b: its startup's setting refused (pg_startup): it ends by IMDBS_END_STARTUP */
     bool close_queued;
     bool closed;         /* its session ended (RQ_CLOSE ran, or the stop): its thread may end */
     bool linger_out;     /* 2b-2b: a refused login lingering out of the counts accept reads (nconns, ntcp): reap leaves them */
@@ -157,6 +158,9 @@ struct conn {
     bool tcp;            /* N1c: came by TCP (its TLS session freed at its end, this stays for the counts) */
     bool pgv;            /* N2a slice 1: came by the PostgreSQL protocol's socket: its login v3's, then pg its streams */
     pgfe *pg;            /* N2a slice 1: once logged in, its v3 translation (its thread's alone) */
+    char rep[4][64];     /* slice 3b: the reported settings' values its client last heard (pg_report) */
+    pgfe_startup *ps;    /* N2a slice 3b: its StartupMessage's settings (framed by its thread at the login, applied and
+                          * freed by the engine thread where it opens the session: pg_startup) */
     struct pgx *px;      /* N2a slice 2: its extended protocol's statements and portals (the engine thread's alone) */
     bool done;           /* its thread ended: the acceptor joins and frees it */
     _Atomic bool ses_open; /* ses initialised (the engine thread sets it; a connection asks before a cancel) */
@@ -1823,6 +1827,8 @@ static int pg_execute(imdbs *s, conn *c, pgx *x, const uint8_t *body, uint32_t n
 }
 
 /* one extended message (PGI_*), whole; Sync's ReadyForQuery as a request's READY */
+static void pg_report(conn *c, imdbw_buf *b); /* slice 3b: below */
+
 static bool pg_run(imdbs *s, rq *r)
 {
     conn *c = r->c;
@@ -1838,7 +1844,8 @@ static bool pg_run(imdbs *s, rq *r)
     pgx *x = c->px;
     int rc = IMDB_OK;
     if (x) x->code[0] = 0;
-    if (x && r->type != PGI_SYNC && !x->err) {
+    if (x && r->type != PGI_SYNC && !x->err && !c->gone) { /* slice 3b: a gone session runs nothing more (a refused
+                                                            * startup's pipeline, as the IMDBWIR1 path's break) */
         char kind, name[64];
         switch (r->type) {
         case PGI_PARSE: rc = pg_parse(c, x, r->body, r->len, &b, &e); break;
@@ -1888,6 +1895,7 @@ static bool pg_run(imdbs *s, rq *r)
         if (!c->ses.txn.open) /* the end of the implicit transaction: its portals go (PostgreSQL's) */
             while (x->npo) pgx_portal_drop(x, (int)x->npo - 1);
     }
+    if (sync) pg_report(c, &b); /* slice 3b: a SET's ParameterStatus before its ReadyForQuery */
     if (sync) {
         imdbw_msg rd;
         memset(&rd, 0, sizeof rd);
@@ -1904,6 +1912,56 @@ static bool pg_run(imdbs *s, rq *r)
     imdbw_buf_free(&b);
     c->run_b = NULL;
     return true;
+}
+
+/* N2a slice 3b: PostgreSQL 14's ReportChangedGUCOptions: a ParameterStatus for each reported setting whose value moved
+ * since its client last heard it (the login's defaults: pg_login), put before a ReadyForQuery and after the startup's
+ * settings; a value the buffer could not take is reported at the next */
+static const char *const pg_rep[4] = {"TimeZone", "DateStyle", "application_name", "default_transaction_read_only"};
+static void pg_report(conn *c, imdbw_buf *b)
+{
+    imdbw_buf t;
+    imdbw_buf_init(&t);
+    bool moved[4] = {false};
+    for (int k = 0; k < 4; k++) {
+        const char *v = imdb_session_param(&c->ses, pg_rep[k]);
+        if (v && strcmp(v, c->rep[k])) pgfe_put_param(&t, pg_rep[k], v), moved[k] = true;
+    }
+    if (!t.err && t.len) pgfe_put_frame(b, PGO_RAW, t.p, t.len);
+    if (!t.err && !b->err)
+        for (int k = 0; k < 4; k++)
+            if (moved[k]) snprintf(c->rep[k], sizeof c->rep[k], "%s", imdb_session_param(&c->ses, pg_rep[k]));
+    imdbw_buf_free(&t);
+}
+
+/* N2a slice 3b: a v3 session's StartupMessage settings, where the engine thread opens its session: each its SET (the
+ * statement's own entry: Gate A, the role's caps, su_note), never taken unenforced; the reported ones (TimeZone, DateStyle,
+ * application_name) then sent as ParameterStatus by the code that decided them. A refused one: PostgreSQL's FATAL, then
+ * the session's end (gone: the connection's thread ends it, its slot and tally given back), its request never run */
+static bool pg_startup(imdbs *s, conn *c)
+{
+    pgfe_startup *ps = c->ps;
+    c->ps = NULL;
+    imdbw_buf b, t;
+    imdbw_buf_init(&b);
+    imdbw_buf_init(&t);
+    imdb_err e = {0};
+    bool ok = true;
+    for (uint8_t i = 0; ok && i < ps->nset; i++) {
+        imdb_err_clear(&e);
+        if (imdb_session_startup_set(&c->ses, ps->setn[i], strlen(ps->setn[i]), ps->setv[i], ps->setvl[i], &e)) {
+            pgfe_put_error(&t, true, pgfe_sqlstate(e.code), e.msg);
+            ok = false;
+        }
+    }
+    if (!ok && !t.err) pgfe_put_frame(&b, PGO_RAW, t.p, t.len);
+    if (ok) pg_report(c, &b);
+    flush(s, c, &b); /* before gone: a gone connection's frames are dropped */
+    if (!ok) atomic_store(&c->srefused, true), c->gone = true; /* (srefused first: its thread reads gone, then it) */
+    imdbw_buf_free(&t);
+    imdbw_buf_free(&b);
+    imdbw_free(ps);
+    return ok;
 }
 
 static bool run(imdbs *s, rq *r)
@@ -1927,6 +1985,7 @@ static bool run(imdbs *s, rq *r)
         if (!c->super) c->ses.slow_ms = c->ses.caps.slow_ms; /* 2b-2b: its role's default (a superuser's none, as SET leaves it) */
         c->ses_open = true;
     }
+    if (c->ps && !pg_startup(s, c)) return true; /* N2a slice 3b: refused: a FATAL queued, the session ends, nothing run */
     if (atomic_load(&r->killed)) imdb_session_cancel_held(&c->ses, true); /* N1e stage two: a KILL before its session was */
     if (r->type >= PGI_PARSE && r->type <= PGI_LAST) return pg_run(s, r); /* N2a slice 2: an extended message */
     if (c->pg && c->px && r->type == IMDBW_QUERY && !r->begun) { /* slice 2b: a simple Query replaces the unnamed statement and
@@ -2105,6 +2164,7 @@ static bool run(imdbs *s, rq *r)
     }
     if (c->pg && c->px && !c->ses.txn.open) /* slice 2b: no block open after a Query: its portals end (PostgreSQL's) */
         while (c->px->npo) pgx_portal_drop(c->px, (int)c->px->npo - 1);
+    if (c->pg) pg_report(c, &b); /* slice 3b: a SET's ParameterStatus before its ReadyForQuery (PostgreSQL 14's) */
     imdbw_msg rd;
     memset(&rd, 0, sizeof rd);
     rd.type = IMDBW_READY;
@@ -2651,7 +2711,12 @@ static bool pg_login(conn *c)
         pgfe_put_auth(&b, 12, sfinal, strlen(sfinal));
         pgfe_put_auth(&b, 0, NULL, 0);
         ok = pg_send(c, &b, deadline);
-        if (ok && !(c->pg = pgfe_new((uint32_t)c->id, key, st.user, st.application_name, c->super))) ok = false;
+        /* slice 3b: its settings applied by the engine thread at the session's open (pg_startup), which reports them */
+        if (ok && st.nset && (c->ps = imdbw_alloc(1, sizeof st))) memcpy(c->ps, &st, sizeof st);
+        else if (ok && st.nset) ok = false;
+        if (ok && !(c->pg = pgfe_new((uint32_t)c->id, key, st.user, "", c->super))) ok = false;
+        static const char *const rep0[4] = {"UTC", "ISO, MDY", "", "off"}; /* what the login's ParameterStatus says */
+        for (int k = 0; k < 4; k++) snprintf(c->rep[k], sizeof c->rep[k], "%s", rep0[k]);
     } else {
         char m[160];
         snprintf(m, sizeof m, "password authentication failed for user \"%s\"", st.user);
@@ -3575,7 +3640,7 @@ static void *conn_main(void *arg)
         }
         if (c->gone && reading) { /* the engine could not queue a reply, or the server stops: no further request */
             reading = false;
-            END_BY(IMDBS_END_GONE);
+            END_BY(atomic_load(&c->srefused) ? IMDBS_END_STARTUP : IMDBS_END_GONE); /* slice 3b: a refused startup's own */
             leave(c);
         }
         if (!out || !waiting) progress = now, mark = c->sent_total; /* the clock starts when replies begin to wait, never in an
@@ -3724,6 +3789,7 @@ static void conn_free(conn *c)
     for (rq *r = c->rh, *nx; r; r = nx) nx = r->next, rq_free(r); /* a close queued after the engine's stop: every thread joined */
     imdbt_free(c->tls); /* one its thread never took (a limit refused it) */
     pgfe_free(c->pg); /* N2a slice 1 */
+    imdbw_free(c->ps); /* slice 3b: a startup never applied (a session never opened) */
     pgx_free(c->px); /* N2a slice 2 */
     if (c->fd >= 0) close(c->fd);
     if (c->wake[0] >= 0) close(c->wake[0]);
@@ -4166,7 +4232,7 @@ static const struct srv_row {
 /* left out: wakeups, started, ticks (the tests' instruments: a loop's turns, a statement's start, the tick's count) */
 enum { SRV_ROWS_LEFT_OUT = 3 };
 static const char *const k_srv_ends[] = {"unauth", "refused", "left", "hup", "nval", "ebadf", "protocol", "terminate",
-                                         "send", "copy_idle", "gone", "kill", "stop", "poll", "idle"};
+                                         "send", "copy_idle", "gone", "kill", "stop", "poll", "idle", "startup"};
 _Static_assert(sizeof k_srv_ends / sizeof *k_srv_ends == IMDBS_END_N, "a connection's end cause without its row's name");
 _Static_assert(sizeof k_srv_rows / sizeof *k_srv_rows + SRV_ROWS_LEFT_OUT + IMDBS_END_N ==
                    sizeof(imdbs_counts) / sizeof(uint64_t),

@@ -103,6 +103,9 @@ typedef struct imdb_session {
     const struct imdb_tz *zone; /* P2: SET TIME ZONE: the session's zone (a TIMESTAMPTZ shown in it, a literal without an
                                  * offset read in it; never the process's TZ); NULL: UTC */
     char zone_name[IMDB_MAX_TZ_NAME + 1]; /* P2: its name as SET (SHOW TIME ZONE); "": UTC */
+    char app_name[64];        /* N2a slice 3b: SET application_name (PostgreSQL's rule: a byte outside printable ASCII a ?, 63 bytes) */
+    uint8_t efd;              /* slice 3b: SET extra_float_digits 1..3 (0: the default, 1); imagedb's float text never rounded */
+    uint8_t dsorder;          /* slice 3b: SET DateStyle's order for SHOW (0 MDY, 1 DMY, 2 YMD); the output ISO alone */
     struct imdb_seqcur *seqcur; /* F2a-2: currval: each sequence's last value in this session (allocated; by id) */
     uint32_t nseqcur, capseqcur;
     bool has_lastval;           /* F2a-2: lastval: the last nextval in this session, of any sequence */
@@ -233,6 +236,9 @@ int imdb_prepare_ex(imdb_session *s, const char *name, const char *sql, size_t l
  * rows but is never prepared (SHOW, EXPLAIN, VERIFY, COPY, EXECUTE); its greatest $n. A text that does not parse: its error */
 enum { IMDB_STMT_PREPARABLE = 1, IMDB_STMT_PLAIN = 2, IMDB_STMT_ROWS = 3, IMDB_STMT_SHOW = 4 }; /* SHOW: N2a slice 3a */
 int imdb_stmt_probe(const char *sql, size_t len, int *klass, uint16_t *nparam, bool *txexit, imdb_err *e); /* txexit: COMMIT, ROLLBACK, ROLLBACK TO (an aborted block takes them alone) */
+int imdb_session_startup_set(imdb_session *ss, const char *name, size_t nl, const char *val, size_t vl, imdb_err *e); /* N2a slice 3b:
+                                                                                      * a StartupMessage setting as its SET */
+const char *imdb_session_param(const imdb_session *ss, const char *name); /* slice 3b: the reported settings' values */
 int imdb_show_describe(const imdb_session *ss, const char *sql, size_t len, imdb_result *r, imdb_err *e); /* slice 3a: an
                                                                                             * IMDB_STMT_SHOW's columns, no row */
 /* whether the session holds a prepared statement of this name (the front end's: a DEALLOCATE ALL drops its statements too) */

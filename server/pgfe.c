@@ -87,6 +87,88 @@ static long b64_get(const char *s, size_t n, uint8_t *out, size_t cap)
 /* ---- the startup ---- */
 static bool field_ok(const uint8_t *s, size_t n) { return imdb_utf8_valid(s, n, NULL); }
 
+/* slice 3b: a setting's bounds (a name 1 to 63 bytes, a value under PGFE_SET_VALUE) */
+static int set_ok(size_t kn, size_t vn, imdb_err *e)
+{
+    if (!kn || kn > 63) return imdb_fail(e, IMDB_ERR_INVALID, "a startup parameter's name of 1 to 63 bytes");
+    if (vn >= PGFE_SET_VALUE) return imdb_fail(e, IMDB_ERR_INVALID, "a startup parameter's value over %u bytes", PGFE_SET_VALUE - 1);
+    return IMDB_OK;
+}
+
+static bool c_space(uint8_t b) /* the C locale's isspace, PostgreSQL's pg_split_opts' */
+{
+    return b == ' ' || (b >= '\t' && b <= '\r');
+}
+
+static void set_swap(pgfe_startup *st, uint8_t a, uint8_t b)
+{
+    char n[64], v[PGFE_SET_VALUE];
+    uint16_t l = st->setvl[a];
+    memcpy(n, st->setn[a], sizeof n), memcpy(v, st->setv[a], sizeof v);
+    memcpy(st->setn[a], st->setn[b], sizeof n), memcpy(st->setv[a], st->setv[b], sizeof v), st->setvl[a] = st->setvl[b];
+    memcpy(st->setn[b], n, sizeof n), memcpy(st->setv[b], v, sizeof v), st->setvl[b] = l;
+}
+
+static void set_reverse(pgfe_startup *st, uint8_t lo, uint8_t hi) /* [lo, hi) */
+{
+    while (lo + 1 < hi) set_swap(st, lo++, --hi);
+}
+
+/* slice 3b: the startup's options as PostgreSQL 14 reads them (pg_split_opts, then process_postgres_switches for -c
+ * alone): words split at white space, a backslash taking the next byte as it is; each word -c (its NAME=VALUE the next
+ * word), -cNAME=VALUE or --NAME=VALUE, a dash in NAME an underscore (ParseLongOption); any other switch refused. Their
+ * settings go before the startup's pairs, as PostgreSQL applies the options first (a pair of the same name wins), a later
+ * one of a name replacing an earlier */
+static int opts_put(pgfe_startup *st, const uint8_t *v, size_t vn, imdb_err *e)
+{
+    uint8_t npair = st->nset;
+    bool want = false;
+    size_t i = 0;
+    for (;;) {
+        while (i < vn && c_space(v[i])) i++;
+        if (i >= vn) break;
+        uint8_t wd[64 + PGFE_SET_VALUE + 2];
+        size_t wl = 0;
+        while (i < vn && !c_space(v[i])) {
+            if (v[i] == '\\' && i + 1 < vn) i++;
+            if (wl >= sizeof wd) return imdb_fail(e, IMDB_ERR_INVALID, "a word of the startup's options over %zu bytes", sizeof wd);
+            wd[wl++] = v[i++];
+        }
+        const uint8_t *pr = wd;
+        size_t pl = wl;
+        if (want) {
+            want = false;
+        } else if (wl == 2 && wd[0] == '-' && wd[1] == 'c') {
+            want = true;
+            continue;
+        } else if (wl > 2 && wd[0] == '-' && (wd[1] == 'c' || wd[1] == '-')) {
+            pr = wd + 2, pl = wl - 2;
+        } else {
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "the startup's options: -c NAME=VALUE and --NAME=VALUE alone");
+        }
+        const uint8_t *eq = memchr(pr, '=', pl);
+        if (!eq) return imdb_fail(e, IMDB_ERR_INVALID, "the startup's options: -c NAME=VALUE, its value missing");
+        size_t kn = (size_t)(eq - pr), vl = pl - kn - 1;
+        int rc = set_ok(kn, vl, e);
+        if (rc) return rc;
+        char name[64];
+        for (size_t k = 0; k < kn; k++) name[k] = pr[k] == '-' ? '_' : (char)pr[k];
+        name[kn] = 0;
+        int at = -1;
+        for (uint8_t j = npair; j < st->nset && at < 0; j++)
+            if (!strcasecmp(st->setn[j], name)) at = j;
+        if (at < 0) {
+            if (st->nset >= PGFE_STARTUP_SETS) return imdb_fail(e, IMDB_ERR_LIMIT, "more than %u startup parameters", PGFE_STARTUP_SETS);
+            at = st->nset++;
+            memcpy(st->setn[at], name, kn + 1);
+        }
+        memcpy(st->setv[at], eq + 1, vl), st->setv[at][vl] = 0, st->setvl[at] = (uint16_t)vl;
+    }
+    if (want) return imdb_fail(e, IMDB_ERR_INVALID, "the startup's options: -c without its NAME=VALUE");
+    set_reverse(st, 0, npair), set_reverse(st, npair, st->nset), set_reverse(st, 0, st->nset);
+    return IMDB_OK;
+}
+
 int pgfe_startup_get(const uint8_t *p, uint32_t len, pgfe_startup *st, imdb_err *e)
 {
     memset(st, 0, sizeof *st);
@@ -102,7 +184,10 @@ int pgfe_startup_get(const uint8_t *p, uint32_t len, pgfe_startup *st, imdb_err 
     if (st->code != PGFE_PROTO_30)
         return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "protocol %u.%u: this server speaks 3.0", st->code >> 16, st->code & 0xffff);
     size_t i = 4;
-    bool seen_user = false, seen_db = false, seen_app = false, seen_enc = false;
+    bool seen_user = false, seen_db = false, seen_enc = false, seen_opt = false;
+    const uint8_t *opt = NULL;
+    size_t optn = 0;
+    st->nset = 0;
     for (;;) {
         if (i >= len) return imdb_fail(e, IMDB_ERR_INVALID, "a startup packet's parameters not ended by a NUL");
         if (!p[i]) {
@@ -124,25 +209,41 @@ int pgfe_startup_get(const uint8_t *p, uint32_t len, pgfe_startup *st, imdb_err 
         } else if (IS("database")) {
             if (seen_db || vn >= sizeof st->database) return imdb_fail(e, IMDB_ERR_INVALID, "the startup's database: once, at most 63 bytes");
             memcpy(st->database, v, vn), seen_db = true;
-        } else if (IS("application_name")) {
-            if (seen_app) return imdb_fail(e, IMDB_ERR_INVALID, "the startup's application_name twice");
-            size_t n = vn < sizeof st->application_name - 1 ? vn : sizeof st->application_name - 1; /* cut, as PostgreSQL's NAMEDATALEN */
-            n = imdbw_utf8_fit(v, n, n);
-            memcpy(st->application_name, v, n), seen_app = true;
-        } else if (IS("client_encoding")) {
-            if (seen_enc || !((vn == 4 && !strncasecmp((const char *)v, "UTF8", 4)) || (vn == 5 && !strncasecmp((const char *)v, "UTF-8", 5))))
-                return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "client_encoding: UTF8 alone");
+        } else if (kn == 15 && !strncasecmp((const char *)k, "client_encoding", 15)) { /* a setting's name: any case */
+            char c[16]; /* PostgreSQL's clean rule: its letters and digits alone, any case (asyncpg sends 'utf-8') */
+            size_t cn = 0;
+            for (size_t j = 0; j < vn && cn < sizeof c - 1; j++)
+                if ((v[j] >= 'a' && v[j] <= 'z') || (v[j] >= 'A' && v[j] <= 'Z') || (v[j] >= '0' && v[j] <= '9'))
+                    c[cn++] = (char)(v[j] | 0x20);
+            c[cn] = 0;
+            if (seen_enc || strcmp(c, "utf8")) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "client_encoding: UTF8 alone");
             seen_enc = true;
-        } else if (IS("options") || IS("replication")) {
-            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "the startup parameter %s: not taken", IS("options") ? "options" : "replication");
+        } else if (IS("options")) { /* slice 3b: its -c settings (opts_put, after the pairs) */
+            if (seen_opt) return imdb_fail(e, IMDB_ERR_INVALID, "the startup's options twice");
+            opt = v, optn = vn, seen_opt = true;
+        } else if (IS("replication")) {
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "the startup parameter replication: not taken");
         } else if (kn >= 5 && !memcmp(k, "_pq_.", 5)) {
             return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a protocol extension (_pq_.): not taken");
+        } else { /* slice 3b: a setting (TimeZone, DateStyle, application_name, ...): framed here, decided by the engine */
+            int rs = set_ok(kn, vn, e);
+            if (rs) return rs;
+            if (st->nset >= PGFE_STARTUP_SETS) return imdb_fail(e, IMDB_ERR_LIMIT, "more than %u startup parameters", PGFE_STARTUP_SETS);
+            for (uint8_t j = 0; j < st->nset; j++)
+                if (strlen(st->setn[j]) == kn && !strncasecmp(st->setn[j], (const char *)k, kn))
+                    return imdb_fail(e, IMDB_ERR_INVALID, "a startup parameter named twice");
+            memcpy(st->setn[st->nset], k, kn), st->setn[st->nset][kn] = 0;
+            memcpy(st->setv[st->nset], v, vn), st->setv[st->nset][vn] = 0;
+            st->setvl[st->nset++] = (uint16_t)vn;
         }
-        /* any other name (DateStyle, extra_float_digits, ...): a session setting PostgreSQL would take; slice 1 ignores it */
 #undef IS
         i = (size_t)(vz - p) + 1;
     }
     if (!seen_user) return imdb_fail(e, IMDB_ERR_INVALID, "the startup names no user");
+    if (seen_opt) {
+        int ro = opts_put(st, opt, optn, e);
+        if (ro) return ro;
+    }
     if (!imdbw_user_ok(st->user, strlen(st->user))) return imdb_fail(e, IMDB_ERR_INVALID, "the startup's user is no role name");
     return IMDB_OK;
 }
@@ -684,7 +785,7 @@ bool pgfe_in_pending(const pgfe *f) { return f->win.len > f->win_at; }
 bool pgfe_in_closed(const pgfe *f) { return f->in_closed; }
 bool pgfe_failed(const pgfe *f) { return f->failed || f->vout.err || f->win.err; }
 
-static void put_param(imdbw_buf *b, const char *name, const char *value)
+void pgfe_put_param(imdbw_buf *b, const char *name, const char *value)
 {
     size_t at = msg_begin(b, 'S');
     pstr(b, name), pstr(b, value);
@@ -695,19 +796,19 @@ static void put_param(imdbw_buf *b, const char *name, const char *value)
 static void out_session(pgfe *f)
 {
     imdbw_buf *b = &f->vout;
-    put_param(b, "application_name", f->app);
-    put_param(b, "client_encoding", "UTF8");
-    put_param(b, "DateStyle", "ISO, MDY");
-    put_param(b, "default_transaction_read_only", "off"); /* (PostgreSQL 14's set: a primary, never read-only by default) */
-    put_param(b, "in_hot_standby", "off");
-    put_param(b, "integer_datetimes", "on");
-    put_param(b, "IntervalStyle", "postgres");
-    put_param(b, "is_superuser", f->super ? "on" : "off");
-    put_param(b, "server_encoding", "UTF8");
-    put_param(b, "server_version", "14.0 (imagedb)");
-    put_param(b, "session_authorization", f->user);
-    put_param(b, "standard_conforming_strings", "on");
-    put_param(b, "TimeZone", "UTC");
+    pgfe_put_param(b, "application_name", f->app);
+    pgfe_put_param(b, "client_encoding", "UTF8");
+    pgfe_put_param(b, "DateStyle", "ISO, MDY");
+    pgfe_put_param(b, "default_transaction_read_only", "off"); /* (PostgreSQL 14's set: a primary, never read-only by default) */
+    pgfe_put_param(b, "in_hot_standby", "off");
+    pgfe_put_param(b, "integer_datetimes", "on");
+    pgfe_put_param(b, "IntervalStyle", "postgres");
+    pgfe_put_param(b, "is_superuser", f->super ? "on" : "off");
+    pgfe_put_param(b, "server_encoding", "UTF8");
+    pgfe_put_param(b, "server_version", "14.0 (imagedb)");
+    pgfe_put_param(b, "session_authorization", f->user);
+    pgfe_put_param(b, "standard_conforming_strings", "on");
+    pgfe_put_param(b, "TimeZone", "UTC");
     size_t at = msg_begin(b, 'K');
     p32(b, f->pid), p32(b, f->key);
     msg_end(b, at);

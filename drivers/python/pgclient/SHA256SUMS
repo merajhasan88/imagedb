@@ -1,0 +1,5 @@
+7405140ff1230c310e51dc27b3145b9092d659ce68ff733fb0cefe3ee42be028  ./async_timeout-4.0.3-py3-none-any.whl
+c7255812ac85099a0e1ffb81b10dc477b9973345793776b128a23e60148dd1af  ./asyncpg-0.30.0-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+644d3973fe26908c73d4be746074f6e5224b03c1101d302d9a53bf565ad64907  ./psycopg-3.2.3-py3-none-any.whl
+dc4fa2240c9fceddaa815a58f29212826fafe43ce80ff666d38c4a03fb036955  ./psycopg_binary-3.2.3-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+04e5ca0351e0f3f85c6853954072df659d0d13fac324d0072316b67d7794700d  ./typing_extensions-4.12.2-py3-none-any.whl

@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -5592,6 +5593,9 @@ static size_t b64d(const char *s, size_t n, uint8_t *out)
 
 /* connect and log in: a startup (an SSLRequest first when ssl), SCRAM-SHA-256 by RFC 5802 from the password, then
  * everything to the first ReadyForQuery; -1 with the server's message in err (its SQLSTATE in code) */
+static const char *const *g_pg_set; /* N2a slice 3b: the next pg_open's startup settings (name, value, ...), g_pg_nset pairs */
+static size_t g_pg_nset;
+
 static int pg_open(pgc *c, const char *user, const char *pw, bool ssl, char *err, size_t en, char *code)
 {
     memset(c, 0, sizeof *c);
@@ -5610,8 +5614,10 @@ static int pg_open(pgc *c, const char *user, const char *pw, bool ssl, char *err
     }
     size_t o = 8;
     put32(p + 4, 196608);
-    const char *kv[] = {"user", user, "database", "imagedb", "application_name", "t_server"};
-    for (int i = 0; i < 6; i++) memcpy(p + o, kv[i], strlen(kv[i]) + 1), o += strlen(kv[i]) + 1;
+    const char *kv[6 + 2 * 8] = {"user", user, "database", "imagedb", "application_name", "t_server"};
+    size_t nkv = g_pg_nset ? 4 : 6; /* slice 3b: a test's own startup settings in application_name's place */
+    for (size_t i = 0; i < g_pg_nset && nkv + 2 <= sizeof kv / sizeof *kv; i++) kv[nkv++] = g_pg_set[2 * i], kv[nkv++] = g_pg_set[2 * i + 1];
+    for (size_t i = 0; i < nkv; i++) memcpy(p + o, kv[i], strlen(kv[i]) + 1), o += strlen(kv[i]) + 1;
     p[o++] = 0;
     put32(p, (uint32_t)o);
     if (pg_wr(c->fd, p, o)) return -1;
@@ -5755,6 +5761,16 @@ static void pg_q(pgc *c, const char *sql, char *log, size_t cap, bool slow, uint
             o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "Z[%c]", n ? b[0] : '?');
             free(b);
             return;
+        } else if (t == 'S' && memchr(b, 0, n)) { /* slice 3b: a ParameterStatus, at any time (the protocol's): noted, not logged */
+            size_t ln = strlen((const char *)b);
+            int at = -1;
+            for (int k = 0; k < c->nps && at < 0; k++)
+                if (!strcmp(c->psn[k], (const char *)b)) at = k;
+            if (at < 0 && c->nps < 24) at = c->nps++;
+            if (at >= 0 && ln + 1 < n) {
+                snprintf(c->psn[at], sizeof c->psn[0], "%s", (const char *)b);
+                snprintf(c->psv[at], sizeof c->psv[0], "%.*s", (int)(n - ln - 2), (const char *)b + ln + 1);
+            }
         } else if (t == 't' && g_pg_hex && n >= 2) { /* slice 2b: ParameterDescription's OIDs */
             uint16_t np = (uint16_t)(b[0] << 8 | b[1]);
             o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "t[");
@@ -6371,6 +6387,266 @@ static void t_server_pg_serial(void)
  * TRANSACTION's tag, SET SESSION CHARACTERISTICS, BEGIN READ ONLY and a write through Parse; SHOW through Parse described
  * (one text column) and run, an unknown name refused at the Parse (42704); every ParameterStatus the startup sends is what
  * SHOW answers (but the startup's own: application_name, session_authorization); and over IMDBWIR1 the refusal is code 17 */
+/* slice 3b: the value of the last ParameterStatus a connection heard for name ("" none) */
+static const char *pg_ps(const pgc *c, const char *name)
+{
+    for (int i = 0; i < c->nps; i++)
+        if (!strcmp(c->psn[i], name)) return c->psv[i];
+    return "";
+}
+
+/* slice 3b: SHOW STATS's row name through a v3 session (-1: none) */
+static int64_t pg_stat(pgc *c, const char *name)
+{
+    static char lg[1 << 16];
+    pg_q(c, "SHOW STATS", lg, sizeof lg, false, NULL);
+    char key[96];
+    snprintf(key, sizeof key, "D[%s|", name);
+    const char *at = strstr(lg, key);
+    return at ? strtoll(at + strlen(key), NULL, 10) : -1;
+}
+
+/* slice 3b: a role's login, again until its place (role_conns) is given back by the connection before it (20 ms apart, 2 s) */
+static int pg_open_retry(pgc *c, const char *user, const char *pw, char *err, size_t en, char *code)
+{
+    for (int w = 0; w < 100; w++) {
+        if (!pg_open(c, user, pw, false, err, en, code)) return 0;
+        usleep(20000);
+    }
+    return -1;
+}
+
+/* N2a slice 3b: a StartupMessage's settings, each its SET on the engine thread where the session opens (s3b/PLAN.md):
+ * TimeZone, DateStyle, application_name and extra_float_digits applied, each reported setting's ParameterStatus what SHOW
+ * answers; a bad zone, an unknown name and a superuser's setting from a role a FATAL at the first request, that request
+ * never run, the session gone and its role's place given back (role_conns 1: the role logs in again) */
+static void t_server_pg_startup(void)
+{
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.role_conns = 1;
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, &o);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE ROLE ps LOGIN PASSWORD 'pw-ps'", "C[CREATE ROLE] Z[I]");
+    PGQ(&c, "CREATE TABLE refused_p0 (id INT64 PRIMARY KEY)", "C[CREATE TABLE] Z[I]");
+    close(c.fd);
+    pgc adm;
+    CHECK(pg_open(&adm, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    imdbs_counts k0;
+    imdbs_counts_get(s, &k0);
+    /* the advisor's 5: each startup setting a statement of SET's class (statements.other), counted as the SET it is */
+    int64_t o0 = pg_stat(&adm, "statements.other");
+    static const char *const three[] = {"TimeZone", "Europe/Oslo", "DateStyle", "ISO, YMD", "application_name", "counted"};
+    g_pg_set = three, g_pg_nset = 3;
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    g_pg_set = NULL, g_pg_nset = 0;
+    PGQ(&c, "SELECT 1 AS one", "T[one:20] D[1] C[SELECT 1] Z[I]");
+    close(c.fd);
+    int64_t o1 = pg_stat(&adm, "statements.other");
+    CHECK(o0 >= 0 && o1 == o0 + 3);
+    static const char *const good[] = {"TimeZone", "America/New_York", "datestyle", "ISO, DMY", "application_name",
+                                       "caf\xc3\xa9-app", "EXTRA_FLOAT_DIGITS", "3"};
+    g_pg_set = good, g_pg_nset = 4;
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    g_pg_set = NULL, g_pg_nset = 0;
+    PGQ(&c, "SHOW TimeZone", "T[TimeZone:25] D[America/New_York] C[SHOW] Z[I]");
+    PGQ(&c, "SHOW DateStyle", "T[DateStyle:25] D[ISO, DMY] C[SHOW] Z[I]");
+    PGQ(&c, "SHOW application_name", "T[application_name:25] D[caf?\?-app] C[SHOW] Z[I]");
+    PGQ(&c, "SHOW extra_float_digits", "T[extra_float_digits:25] D[3] C[SHOW] Z[I]");
+    static const char *const rep[][2] = {{"TimeZone", "America/New_York"}, {"DateStyle", "ISO, DMY"},
+                                         {"application_name", "caf?\?-app"}};
+    for (int k = 0; k < 3; k++) { /* the ParameterStatus the engine sent after its apply: the values it decided */
+        bool found = false;
+        for (int i = 0; i < c.nps; i++) found |= !strcmp(c.psn[i], rep[k][0]) && !strcmp(c.psv[i], rep[k][1]);
+        if (!found) test_fail(__FILE__, __LINE__, rep[k][0]);
+    }
+    /* a SET's ParameterStatus before its ReadyForQuery (PostgreSQL 14's ReportChangedGUCOptions): each reported setting */
+    PGQ(&c, "SET TimeZone = 'Europe/Paris'", "C[SET] Z[I]");
+    CHECK(!strcmp(pg_ps(&c, "TimeZone"), "Europe/Paris"));
+    PGQ(&c, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", "C[SET] Z[I]");
+    CHECK(!strcmp(pg_ps(&c, "default_transaction_read_only"), "on"));
+    PGQ(&c, "SET DateStyle = 'ISO, YMD'; SET application_name = 'two'", "C[SET] C[SET] Z[I]");
+    CHECK(!strcmp(pg_ps(&c, "DateStyle"), "ISO, YMD") && !strcmp(pg_ps(&c, "application_name"), "two"));
+    PGQ(&c, "SET application_name = DEFAULT", "E[0A000] Z[I]");
+    PGQ(&c, "SET TIME ZONE DEFAULT", "C[SET] Z[I]");
+    CHECK(!strcmp(pg_ps(&c, "TimeZone"), "UTC"));
+    close(c.fd);
+    /* refusals: each a FATAL at the first request, that request never run (its table never made) */
+    static const char *const bad[][2] = {{"timezone", "Nowhere/Bogus"}, {"nosuch_param", "1"}, {"DateStyle", "SQL"},
+                                         {"extra_float_digits", "0"}, {"is_superuser", "on"}};
+    for (int k = 0; k < 5; k++) {
+        g_pg_set = bad[k], g_pg_nset = 1;
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+        g_pg_set = NULL, g_pg_nset = 0;
+        char lg[512];
+        pg_q(&c, "CREATE TABLE refused_t (id INT64 PRIMARY KEY)", lg, sizeof lg, false, NULL);
+        if (strncmp(lg, "E[", 2) || !strstr(lg, "EOF")) test_fail(__FILE__, __LINE__, lg);
+        close(c.fd);
+    }
+    /* a refused startup's pipeline in one write: no message after the FATAL runs, a Sync between them or not. Queued whole
+     * behind another session's long statement (its client's bytes all read: TIOCOUTQ 0), so the engine meets every message
+     * after the FATAL (unqueued, the FATAL's close could leave them unread and the run would pass unseen) */
+    imdbc *busy = login_runs("admin", "pw-admin");
+    CHECK(busy);
+    if (busy) load_rows(busy, 400);
+    reply br = {0};
+    SOFT(busy && q1(busy, "SET statement_timeout = 30000", &br) == 0 && !br.nerr);
+    static const char slow[] = "SELECT COUNT(*) FROM big2 AS a, big2 AS b WHERE a.v + b.v = 99"; /* 2.56e10 pairs: minutes */
+    imdbc_stmt bst = {slow, sizeof slow - 1, NULL, 0};
+    imdb_err be = {0};
+    uint64_t before = started_now(s);
+    SOFT(busy && imdbc_query(busy, &bst, 1, &be) == 0);
+    wait_started(s, before);
+    static const char *const bz[] = {"TimeZone", "Nowhere/Bogus"};
+    g_pg_set = bz, g_pg_nset = 1;
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    g_pg_set = NULL, g_pg_nset = 0;
+    {
+        int fd = c.fd, sp[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0); /* the messages gathered, then written to the server at once */
+        c.fd = sp[0];
+        const char *sqls[3] = {"CREATE TABLE refused_p1 (id INT64 PRIMARY KEY)", "CREATE TABLE refused_p2 (id INT64 PRIMARY KEY)",
+                               "INSERT INTO refused_p0 VALUES (1)"};
+        for (int k = 0; k < 3; k++) {
+            px_parse(c.fd, "", sqls[k], 0, NULL);
+            px_bind(c.fd, "", "", 0, NULL, 0, 0);
+            px_exec(c.fd, "", 0);
+            pg_send(c.fd, 'S', NULL, 0);
+        }
+        {
+            static const char q3[] = "CREATE TABLE refused_p3 (id INT64 PRIMARY KEY)";
+            pg_send(c.fd, 'Q', q3, sizeof q3);
+        }
+        uint8_t all[4096];
+        ssize_t got = read(sp[1], all, sizeof all);
+        CHECK(got > 0 && pg_wr(fd, all, (size_t)got) == 0);
+        int unread = 1;
+        for (int w = 0; w < 2000 && unread; w++)
+            if (ioctl(fd, TIOCOUTQ, &unread) || unread) usleep(10000);
+        SOFT(!unread);
+        imdbs_test_wake_hold(300); /* its thread late to the FATAL's wake: the engine meets the rest still queued (the mutant's run certain) */
+        canceller k = {.c = busy};
+        atomic_store(&k.stop, false);
+        pthread_t th;
+        SOFT(pthread_create(&th, NULL, cancel_later, &k) == 0);
+        SOFT(read_reply(busy, &br) == 0 && br.err_code == (uint32_t)-IMDB_ERR_CANCELLED); /* the engine free: the pipeline's turn */
+        if (br.err_code != (uint32_t)-IMDB_ERR_CANCELLED) fprintf(stderr, "    the long statement: %u %s, %u rows %s\n", br.err_code, br.err, br.nrows, br.text);
+        atomic_store(&k.stop, true);
+        pthread_join(th, NULL);
+        imdbc_close(busy);
+        close(sp[0]), close(sp[1]);
+        c.fd = fd;
+        char lg[512];
+        pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+        if (strncmp(lg, "E[", 2) || !strstr(lg, "EOF")) test_fail(__FILE__, __LINE__, lg);
+        close(c.fd);
+    }
+    imdbs_test_wake_hold(0);
+    /* a role's startup naming a superuser's setting: refused as its SET would be (42501), its place given back */
+    static const char *const su[] = {"cross_check", "on"};
+    g_pg_set = su, g_pg_nset = 1;
+    CHECK(pg_open_retry(&c, "ps", "pw-ps", err, sizeof err, code) == 0);
+    g_pg_set = NULL, g_pg_nset = 0;
+    PGQ(&c, "SELECT 1 AS one", "E[42501] EOF");
+    close(c.fd);
+    CHECK(pg_open_retry(&c, "ps", "pw-ps", err, sizeof err, code) == 0); /* role_conns 1: the place comes back */
+    PGQ(&c, "SELECT 1 AS one", "T[one:20] D[1] C[SELECT 1] Z[I]");
+    close(c.fd);
+    /* a role's startup name outside an identifier's characters: unknown (42704) before the role check (its 42501) */
+    static const char *const dotted[] = {"my.param", "1"};
+    g_pg_set = dotted, g_pg_nset = 1;
+    CHECK(pg_open_retry(&c, "ps", "pw-ps", err, sizeof err, code) == 0);
+    g_pg_set = NULL, g_pg_nset = 0;
+    PGQ(&c, "SELECT 1 AS one", "E[42704] EOF");
+    close(c.fd);
+    /* the advisor's 6: a role's startup of the settings every role may SET: each taken */
+    static const char *const rs[] = {"application_name", "rolecli", "DateStyle", "ISO, YMD", "extra_float_digits", "2",
+                                     "TimeZone", "Asia/Tokyo", "client_encoding", "UTF8"};
+    g_pg_set = rs, g_pg_nset = 5;
+    CHECK(pg_open_retry(&c, "ps", "pw-ps", err, sizeof err, code) == 0);
+    g_pg_set = NULL, g_pg_nset = 0;
+    PGQ(&c, "SHOW application_name", "T[application_name:25] D[rolecli] C[SHOW] Z[I]");
+    PGQ(&c, "SHOW DateStyle", "T[DateStyle:25] D[ISO, YMD] C[SHOW] Z[I]");
+    PGQ(&c, "SHOW extra_float_digits", "T[extra_float_digits:25] D[2] C[SHOW] Z[I]");
+    PGQ(&c, "SHOW TIME ZONE", "T[TimeZone:25] D[Asia/Tokyo] C[SHOW] Z[I]");
+    close(c.fd);
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_name LIKE 'refused%'", "T[n:20] D[1] C[SELECT 1] Z[I]");
+    PGQ(&c, "SELECT COUNT(*) AS n FROM big", "T[n:20] D[400] C[SELECT 1] Z[I]");
+    PGQ(&c, "SELECT COUNT(*) AS n FROM refused_p0", "T[n:20] D[0] C[SELECT 1] Z[I]");
+    close(c.fd);
+    imdbs_counts k1;
+    for (int w = 0; w < 200; w++) { /* (each counted at its thread's end, after its client read the close) */
+        imdbs_counts_get(s, &k1);
+        if (k1.ends[IMDBS_END_STARTUP] >= k0.ends[IMDBS_END_STARTUP] + 8) break;
+        usleep(10000);
+    }
+    CHECK(k1.ends[IMDBS_END_STARTUP] == k0.ends[IMDBS_END_STARTUP] + 8 && k1.ends[IMDBS_END_GONE] == k0.ends[IMDBS_END_GONE]); /* (a retried login of the role may be refused meanwhile: refused ends not counted here) */
+    if (k1.ends[IMDBS_END_STARTUP] != k0.ends[IMDBS_END_STARTUP] + 8)
+        fprintf(stderr, "    startup ends %llu (want 8), gone %llu\n",
+                (unsigned long long)(k1.ends[IMDBS_END_STARTUP] - k0.ends[IMDBS_END_STARTUP]),
+                (unsigned long long)(k1.ends[IMDBS_END_GONE] - k0.ends[IMDBS_END_GONE]));
+    close(adm.fd);
+    unserve(db, s);
+}
+
+/* slice 3b, the advisor's 4: under group commit, with a group pending (another session's INSERT; no idle sync, the age
+ * bound past the test): a refused startup's FATAL is held with the rest, the session gone, and it still arrives at the
+ * sync (a gone session's held reply waited for, never dropped); the startup's SET (group-neutral) syncs nothing */
+static void t_server_pg_startup_group(void)
+{
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.group_commit = true;
+    g_sync = 1;
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, &o);
+    CHECK(db);
+    if (!db) return;
+    pgc a, f, d;
+    char err[300], code[8];
+    CHECK(pg_open(&a, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&a, "CREATE TABLE gt (id INT64 PRIMARY KEY)", "C[CREATE TABLE] Z[I]");
+    imdb_test_group_age(60000000u);
+    imdbs_test_no_idle_sync(true);
+    imdbs_counts k0, k1;
+    imdbs_counts_get(s, &k0);
+    static const char ins[] = "INSERT INTO gt VALUES (1)";
+    pg_send(a.fd, 'Q', ins, sizeof ins); /* deferred: its reply held to the group's sync */
+    static const char *const bz[] = {"TimeZone", "Nowhere/Bogus"};
+    g_pg_set = bz, g_pg_nset = 1;
+    CHECK(pg_open(&f, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    g_pg_set = NULL, g_pg_nset = 0;
+    static const char sel[] = "SELECT 1";
+    pg_send(f.fd, 'Q', sel, sizeof sel);
+    for (int w = 0; w < 2000; w++) { /* the INSERT's reply and the FATAL held (counted as each is made) */
+        imdbs_counts_get(s, &k1);
+        if (k1.group_held >= k0.group_held + 2) break;
+        usleep(10000);
+    }
+    CHECK(k1.group_syncs == k0.group_syncs && k1.group_held >= k0.group_held + 2);
+    struct pollfd pf = {f.fd, POLLIN, 0};
+    CHECK(poll(&pf, 1, 300) == 0); /* the FATAL held, the session gone: nothing yet, not even its close */
+    CHECK(pg_open(&d, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    char lg[4096];
+    pg_q(&d, "SHOW TABLES", lg, sizeof lg, false, NULL); /* not group-neutral: its start syncs the group */
+    CHECK(strstr(lg, "Z[I]") != NULL);
+    PGQ(&a, NULL, "C[INSERT 0 1] Z[I]");
+    pg_q(&f, NULL, lg, sizeof lg, false, NULL);
+    if (strcmp(lg, "E[22000] EOF")) test_fail(__FILE__, __LINE__, lg);
+    imdbs_counts_get(s, &k1);
+    CHECK(k1.group_syncs == k0.group_syncs + 1);
+    imdb_test_group_age(0);
+    imdbs_test_no_idle_sync(false);
+    close(a.fd), close(f.fd), close(d.fd);
+    unserve(db, s);
+}
+
 static void t_server_pg_ro(void)
 {
     imdbs *s = NULL;
@@ -6887,6 +7163,8 @@ const test_case server_tests[] = {
     {"server_pg_ext", t_server_pg_ext},
     {"server_pg_serial", t_server_pg_serial},
     {"server_pg_ro", t_server_pg_ro},
+    {"server_pg_startup", t_server_pg_startup},
+    {"server_pg_startup_group", t_server_pg_startup_group},
     {"server_pg_ext_kill", t_server_pg_ext_kill},
     {"server_pg_bin", t_server_pg_bin},
     {"server_pg_susp", t_server_pg_susp},

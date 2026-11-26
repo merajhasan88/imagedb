@@ -6228,7 +6228,8 @@ static bool set_open(const char *name)
     static const char *const open[] = {"timezone", "access_path", "join_plan", "identity",
                                        "statement_memory", "statement_row_limit", "transaction_timeout",
                                        "idle_in_transaction_timeout", "statement_timeout", "default_transaction_isolation",
-                                       "min_commit", "default_transaction_read_only"}; /* slice 3a: the last */
+                                       "min_commit", "default_transaction_read_only", /* slice 3a */
+                                       "application_name", "extra_float_digits", "datestyle", "client_encoding"}; /* 3b */
     for (size_t i = 0; i < sizeof open / sizeof open[0]; i++)
         if (!strcmp(name, open[i])) return true;
     return false;
@@ -12391,8 +12392,10 @@ static const char *show_var(const imdb_session *ss, const char *n, const char **
     SV("server_version_num", "140000");
     SV("server_encoding", "UTF8");
     SV("client_encoding", "UTF8");
-    SV("DateStyle", "ISO, MDY");
+    SV("DateStyle", ss->dsorder == 1 ? "ISO, DMY" : ss->dsorder == 2 ? "ISO, YMD" : "ISO, MDY"); /* slice 3b: SET's */
     SV("IntervalStyle", "postgres");
+    SV("application_name", ss->app_name); /* slice 3b */
+    SN("extra_float_digits", "%u", (unsigned)(ss->efd ? ss->efd : 1));
     SV("integer_datetimes", "on");
     SV("standard_conforming_strings", "on");
     SN("max_identifier_length", "%u", (unsigned)IMDB_MAX_IDENT);
@@ -13315,13 +13318,59 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
             if (!strcmp(v, "on") || !strcmp(v, "true") || !strcmp(v, "1") || !strcmp(v, "yes")) ss->default_ro = true;
             else if (!strcmp(v, "off") || !strcmp(v, "false") || !strcmp(v, "0") || !strcmp(v, "no")) ss->default_ro = false;
             else rc = imdb_fail(e, IMDB_ERR_INVALID, "default_transaction_read_only is on or off");
+        } else if (strcmp(st->set_name, "application_name") == 0) { /* N2a slice 3b: the parser applied imdb_app_name */
+            memcpy(ss->app_name, st->set_value, sizeof ss->app_name);
+            ss->app_name[sizeof ss->app_name - 1] = 0;
+        } else if (strcmp(st->set_name, "extra_float_digits") == 0) { /* slice 3b: PostgreSQL 14's text at 1, 2 and 3 */
+            int64_t v;
+            if (imdb_parse_int64(st->set_value, strlen(st->set_value), &v, e)) rc = e->code;
+            else if (v < -15 || v > 3)
+                rc = imdb_fail(e, IMDB_ERR_INVALID, "%lld is outside the valid range for parameter \"extra_float_digits\" (-15 .. 3)",
+                               (long long)v);
+            else if (v < 1)
+                rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "extra_float_digits below 1 (PostgreSQL rounds a float's text there): "
+                                                        "imagedb's float text always reads back, as PostgreSQL's at 1 to 3");
+            else ss->efd = (uint8_t)v;
+        } else if (strcmp(st->set_name, "datestyle") == 0) { /* slice 3b: ISO and an order (imagedb writes ISO alone) */
+            int ord = -1;
+            bool bad = false;
+            const char *v = st->set_value;
+            while (*v && !bad) {
+                while (*v == ' ' || *v == ',') v++;
+                size_t n = strcspn(v, " ,");
+                if (!n) break;
+#define DSW(w) (n == sizeof w - 1 && !memcmp(v, w, n))
+                if (DSW("iso")) {
+                } else if (DSW("mdy") || DSW("us") || DSW("noneuro") || DSW("noneuropean")) ord = 0;
+                else if (DSW("dmy") || DSW("euro") || DSW("european")) ord = 1;
+                else if (DSW("ymd")) ord = 2;
+                else bad = true;
+#undef DSW
+                v += n;
+            }
+            if (bad)
+                rc = imdb_fail(e, IMDB_ERR_INVALID, "invalid value for parameter \"DateStyle\": ISO and an order alone (MDY, DMY, "
+                                                    "YMD): imagedb writes dates as ISO");
+            else if (ord >= 0) ss->dsorder = (uint8_t)ord;
+        } else if (strcmp(st->set_name, "client_encoding") == 0) { /* slice 3b: UTF8 alone, by PostgreSQL's clean rule */
+            char c[16];
+            size_t k = 0;
+            for (const char *v = st->set_value; *v && k < sizeof c - 1; v++)
+                if ((*v >= 'a' && *v <= 'z') || (*v >= '0' && *v <= '9')) c[k++] = *v;
+            c[k] = 0;
+            if (strcmp(c, "utf8")) rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "client_encoding: UTF8 alone");
+        } else if (!strcmp(st->set_name, "is_superuser") || !strcmp(st->set_name, "server_version") ||
+                   !strcmp(st->set_name, "server_version_num") || !strcmp(st->set_name, "server_encoding") ||
+                   !strcmp(st->set_name, "integer_datetimes") || !strcmp(st->set_name, "in_hot_standby") ||
+                   !strcmp(st->set_name, "max_identifier_length")) { /* slice 3b: PostgreSQL's read-only ones (its 55P02; 0A000 here) */
+            rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "parameter \"%s\" cannot be changed", st->set_name);
         } else if (strcmp(st->set_name, "min_commit") == 0) {
             int64_t v;
             if (imdb_parse_int64(st->set_value, strlen(st->set_value), &v, e) || v < 0)
                 rc = imdb_fail(e, IMDB_ERR_INVALID, "min_commit is a commit number (0: no requirement)");
             else ss->min_commit = (uint64_t)v;
         } else {
-            rc = imdb_fail(e, IMDB_ERR_NOTFOUND, "unknown setting %s (cross_check, access_path, join_plan, identity, min_commit, idle_in_transaction_timeout, statement_memory, statement_row_limit, statement_timeout, slow_statement_ms, sync_replicas, transaction_timeout, sync_timeout_ms, default_transaction_isolation, default_transaction_read_only)",
+            rc = imdb_fail(e, IMDB_ERR_NOTFOUND, "unknown setting %s (cross_check, access_path, join_plan, identity, min_commit, idle_in_transaction_timeout, statement_memory, statement_row_limit, statement_timeout, slow_statement_ms, sync_replicas, transaction_timeout, sync_timeout_ms, default_transaction_isolation, default_transaction_read_only, application_name, extra_float_digits, DateStyle, client_encoding)",
                            st->set_name);
         }
         if (!rc && ss->enforce) su_note(ss, st->set_name); /* N1e stage two: what demoted_reset may take back */
@@ -13788,6 +13837,68 @@ int imdb_exec_one(imdb_session *ss, const char *sql, size_t len, const imdb_valu
     if (!rc) cwide_check(r);
     imdb_op_leave(db);
     return rc;
+}
+
+/* N2a slice 3b: application_name by PostgreSQL 14's rule (pgro4, raw/raw-pg.out): each byte outside printable ASCII a ?,
+ * then 63 bytes; the one rule SET's parser and the startup's entry apply */
+void imdb_app_name(const uint8_t *in, size_t n, char out[IMDB_MAX_IDENT + 1])
+{
+    size_t k = 0;
+    for (; k < n && k < IMDB_MAX_IDENT; k++) out[k] = in[k] >= 0x20 && in[k] <= 0x7e ? (char)in[k] : '?';
+    out[k] = 0;
+}
+
+/* slice 3b: one setting of a PostgreSQL client's StartupMessage, name and value as they came, run as the SET statement it
+ * is (exec_stmt_body: Gate A's set_open, a role's caps, the failed handle, su_note): never formatted into SQL. A name in
+ * any case (PostgreSQL's); a value lowercased as SET's parser does but a zone's and application_name's; over 63 bytes
+ * refused (a cut zone is another zone) but application_name's, cut by its rule */
+int imdb_session_startup_set(imdb_session *ss, const char *name, size_t nl, const char *val, size_t vl, imdb_err *e)
+{
+    if (!nl || nl > IMDB_MAX_IDENT) return imdb_fail(e, IMDB_ERR_INVALID, "a startup parameter's name of 1 to %u bytes", IMDB_MAX_IDENT);
+    for (size_t k = 0; k < nl; k++) { /* an identifier's characters, as SET's parser gives every handler (a dotted name,
+                                        * PostgreSQL's placeholder, unknown here: 42704) */
+        char ch = name[k];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || (k && ch >= '0' && ch <= '9')))
+            return imdb_fail(e, IMDB_ERR_NOTFOUND, "unknown setting (a startup parameter's name: letters, digits and underscores)");
+    }
+    sql_stmt *st = imdb_alloc(sizeof *st, e);
+    if (!st) return e->code;
+    memset(st, 0, sizeof *st);
+    st->kind = ST_SET;
+    for (size_t k = 0; k < nl; k++) st->set_name[k] = name[k] >= 'A' && name[k] <= 'Z' ? (char)(name[k] + 32) : name[k];
+    bool app = !strcmp(st->set_name, "application_name"), zone = !strcmp(st->set_name, "timezone");
+    int rc = IMDB_OK;
+    if (app) {
+        imdb_app_name((const uint8_t *)val, vl, st->set_value);
+    } else if (vl > IMDB_MAX_IDENT) {
+        rc = imdb_fail(e, IMDB_ERR_INVALID, "invalid value for parameter \"%s\": over %u bytes", st->set_name, IMDB_MAX_IDENT);
+    } else {
+        for (size_t k = 0; k < vl; k++) st->set_value[k] = !zone && val[k] >= 'A' && val[k] <= 'Z' ? (char)(val[k] + 32) : val[k];
+        st->set_zone = zone;
+        if (zone && !vl) rc = imdb_fail(e, IMDB_ERR_INVALID, "invalid value for parameter \"TimeZone\": \"\"");
+    }
+    if (rc) {
+        imdb_free(st);
+        return rc;
+    }
+    imdb_result r;
+    imdb_result_init(&r);
+    imdb_op_enter(ss->db);
+    rc = exec_stmt_body(ss, st, true, "SET", 3, NULL, 0, NULL, &r, e);
+    imdb_op_leave(ss->db);
+    imdb_result_free(&r);
+    return rc;
+}
+
+/* slice 3b: a reported setting's value as the session holds it (a v3 session's ParameterStatus): TimeZone, DateStyle,
+ * application_name, default_transaction_read_only; NULL for another name */
+const char *imdb_session_param(const imdb_session *ss, const char *name)
+{
+    if (!strcmp(name, "TimeZone")) return ss->zone_name[0] ? ss->zone_name : "UTC";
+    if (!strcmp(name, "DateStyle")) return ss->dsorder == 1 ? "ISO, DMY" : ss->dsorder == 2 ? "ISO, YMD" : "ISO, MDY";
+    if (!strcmp(name, "application_name")) return ss->app_name;
+    if (!strcmp(name, "default_transaction_read_only")) return ss->default_ro ? "on" : "off";
+    return NULL;
 }
 
 int imdb_split_statements(const char *s, size_t n, imdb_stmt_cb cb, void *arg, imdb_err *e)

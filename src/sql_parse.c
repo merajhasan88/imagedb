@@ -3171,10 +3171,21 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
             else if (!strcmp(st->set_name, "timezone")) rc = set_zone_value(&p, st); /* P2: SET timezone = x */
             else {
                 const sql_tok *v = &p.t[p.i];
-                /* E3: default_transaction_isolation's value as PostgreSQL writes it, quoted (two words: 'read committed') */
-                bool quoted = v->kind == TK_STR && (!strcmp(st->set_name, "default_transaction_isolation") ||
-                                                    !strcmp(st->set_name, "default_transaction_read_only")); /* slice 3a */
-                if (((v->kind == TK_IDENT || v->kind == TK_INT) || quoted) && v->len <= IMDB_MAX_IDENT) {
+                /* E3: a value as PostgreSQL writes it, quoted too ('read committed'); slice 3b: any name's, as PostgreSQL's;
+                 * application_name's case kept, its quotes unescaped and its bytes by PostgreSQL's rule (imdb_app_name) */
+                bool quoted = v->kind == TK_STR;
+                if (quoted && !strcmp(st->set_name, "application_name")) {
+                    char raw[IMDB_MAX_IDENT * 4 + 1];
+                    size_t rn = 0;
+                    for (uint32_t k = 0; k < v->len && rn < sizeof raw - 1; k++) { /* '' is one ' (the lexer kept both) */
+                        raw[rn++] = s[v->off + k];
+                        if (s[v->off + k] == '\'' && k + 1 < v->len && s[v->off + k + 1] == '\'') k++;
+                    }
+                    imdb_app_name((const uint8_t *)raw, rn, st->set_value);
+                    p.i++;
+                } else if (!quoted && !strcmp(st->set_name, "application_name") && tok_is_kw(&p, p.i, "default")) {
+                    rc = imdb_fail(p.e, IMDB_ERR_UNSUPPORTED, "SET application_name = DEFAULT (and RESET): not taken"); /* PostgreSQL's: the startup's */
+                } else if (((v->kind == TK_IDENT || v->kind == TK_INT) || quoted) && v->len <= IMDB_MAX_IDENT) {
                     for (uint32_t k = 0; k < v->len; k++) {
                         char c = s[v->off + k];
                         st->set_value[k] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
