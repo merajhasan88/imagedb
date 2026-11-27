@@ -473,24 +473,39 @@ static void civil(int64_t z, int *y, int *m, int *d)
     *m = (int)(mp < 10 ? mp + 3 : mp - 9);
     *y = (int)(yoe + era * 400 + (*m <= 2));
 }
-static void put_date(imdbw_buf *b, int64_t days)
+/* a date, and whether it is BC: year 0 and before (astronomical) PostgreSQL writes as 1 - y with " BC" after the value
+ * (s88: a TIMESTAMPTZ's wall clock reaches year 0 under a zone west of UTC; a DATE's range never does) */
+static bool put_date(imdbw_buf *b, int64_t days)
 {
     int y, m, d;
     civil(days, &y, &m, &d);
+    bool bc = y <= 0;
     char s[48];
-    snprintf(s, sizeof s, "%04d-%02d-%02d", y, m, d);
+    snprintf(s, sizeof s, "%04d-%02d-%02d", bc ? 1 - y : y, m, d);
     put_fmt(b, s);
+    return bc;
 }
 static int64_t fdiv(int64_t a, int64_t b) { return a / b - (a % b != 0 && (a < 0) != (b < 0)); }
-static void put_ts(imdbw_buf *b, int64_t us, bool tz)
+static void put_ts(imdbw_buf *b, int64_t us, bool tz, int32_t off)
 {
+    if (tz) us += (int64_t)off * 1000000; /* the wall clock in the session's zone (a TIMESTAMPTZ's range far inside int64) */
     int64_t days = fdiv(us, 86400000000LL), rem = us - days * 86400000000LL;
-    put_date(b, days);
+    bool bc = put_date(b, days);
     char s[48];
     snprintf(s, sizeof s, " %02lld:%02lld:", (long long)(rem / 3600000000LL), (long long)(rem / 60000000LL % 60));
     put_fmt(b, s);
     put_secs(b, rem / 1000000 % 60, rem % 1000000);
-    if (tz) put_fmt(b, "+00"); /* the session's zone: UTC in slice 1 */
+    if (tz) { /* PostgreSQL's EncodeTimezone: the hours, then minutes when either rest is not 0, then seconds when not 0 */
+        uint32_t a = off < 0 ? (uint32_t)0 - (uint32_t)off : (uint32_t)off;
+        snprintf(s, sizeof s, "%c%02u", off < 0 ? '-' : '+', a / 3600);
+        put_fmt(b, s);
+        if (a % 3600) {
+            snprintf(s, sizeof s, ":%02u", a / 60 % 60);
+            put_fmt(b, s);
+            if (a % 60) snprintf(s, sizeof s, ":%02u", a % 60), put_fmt(b, s);
+        }
+    }
+    if (bc) put_fmt(b, " BC");
 }
 /* FLOAT64: the shortest digits that read back (PostgreSQL 12's float8out, extra_float_digits 1), positional when the
  * exponent is -4 to 14, else d.ddde+XX */
@@ -556,7 +571,9 @@ static void put_iv(imdbw_buf *b, int32_t mon, int32_t day, int64_t us)
     }
 }
 
-void pgfe_text(const imdbw_value *v, imdbw_buf *b)
+void pgfe_text(const imdbw_value *v, imdbw_buf *b) { pgfe_text_at(v, 0, b); }
+
+void pgfe_text_at(const imdbw_value *v, int32_t tz_off, imdbw_buf *b)
 {
     char s[64];
     switch (v->type) {
@@ -565,9 +582,11 @@ void pgfe_text(const imdbw_value *v, imdbw_buf *b)
     case IMDBW_T_BOOL: put_fmt(b, v->i ? "t" : "f"); break;
     case IMDBW_T_TEXT: case IMDBW_T_ENUM: imdbw_put(b, v->s, v->len); break;
     case IMDBW_T_DECIMAL: put_i128(b, v->d, v->scale); break;
-    case IMDBW_T_TIMESTAMP: put_ts(b, v->i, false); break;
-    case IMDBW_T_TIMESTAMPTZ: put_ts(b, v->i, true); break;
-    case IMDBW_T_DATE: put_date(b, v->day); break;
+    case IMDBW_T_TIMESTAMP: put_ts(b, v->i, false, 0); break;
+    case IMDBW_T_TIMESTAMPTZ: put_ts(b, v->i, true, tz_off); break;
+    case IMDBW_T_DATE:
+        if (put_date(b, v->day)) put_fmt(b, " BC");
+        break;
     case IMDBW_T_TIME: {
         snprintf(s, sizeof s, "%02lld:%02lld:", (long long)(v->i / 3600000000LL), (long long)(v->i / 60000000LL % 60));
         put_fmt(b, s);
@@ -648,6 +667,9 @@ struct pgfe {
     bool has_cols, copy_out, failed, super, skip_t;
     uint16_t nrf;                   /* slice 2b: the next rows' result formats (PGO_FMT), to their DONE */
     uint8_t rfmt[IMDBW_VALUES_MAX];
+    int32_t *tzo;                   /* s88 (J): a PGO_TZ's offsets, pending (tz_pending) for the next ROWS frame */
+    uint32_t ntz, tz_at;
+    bool tz_pending;
     char state; /* the last ReadyForQuery's: I, T or E */
     imdbw_buf vout;
     size_t vout_at;
@@ -674,6 +696,7 @@ void pgfe_free(pgfe *f)
     imdbw_free(f->body);
     if (f->has_cols) imdbw_msg_free(&f->cols);
     imdbw_free(f->cbody);
+    imdbw_free(f->tzo);
     imdbw_free(f);
 }
 
@@ -873,10 +896,18 @@ static void out_rows(pgfe *f, const imdbw_msg *m)
                 p32(b, 0xffffffffu);
                 continue;
             }
+            int32_t off = 0;
+            if (v.type == IMDBW_T_TIMESTAMPTZ) { /* s88 (J): its offset the PGO_TZ before this frame's, in order */
+                if (!f->tz_pending || f->tz_at >= f->ntz) {
+                    f->failed = true;
+                    return;
+                }
+                off = f->tzo[f->tz_at++];
+            }
             size_t vl = b->len;
             p32(b, 0);
             if (f->nrf == 1 ? f->rfmt[0] : c < f->nrf && f->rfmt[c]) pgfe_bin(&v, &f->cols.cols[c], b); /* slice 2b */
-            else pgfe_text(&v, b);
+            else pgfe_text_at(&v, off, b);
             if (!b->err) {
                 uint32_t n = (uint32_t)(b->len - vl - 4);
                 b->p[vl] = (uint8_t)(n >> 24), b->p[vl + 1] = (uint8_t)(n >> 16), b->p[vl + 2] = (uint8_t)(n >> 8), b->p[vl + 3] = (uint8_t)n;
@@ -884,11 +915,46 @@ static void out_rows(pgfe *f, const imdbw_msg *m)
         }
         msg_end(b, at);
     }
+    if (f->tz_pending && f->tz_at != f->ntz) { /* (an offset no value took: the engine thread's bug) */
+        f->failed = true;
+        return;
+    }
+    f->tz_pending = false;
 }
 
 static void out_frame(pgfe *f)
 {
-    if (f->type == PGO_RAW) { /* N2a slice 2: v3 bytes the engine thread made, whole (checked: a stream ends at a message's end) */
+    if (f->tz_pending && f->type != IMDBW_ROWS) { /* s88 (J): a PGO_TZ is its ROWS frame's alone, right after it */
+        f->failed = true;
+        return;
+    }
+    if (f->type == PGO_TZ) { /* s88 (J): u32 n, then n i32 offsets, little-endian, each a zone's */
+        uint32_t n = f->blen >= 4 ? (uint32_t)f->body[0] | (uint32_t)f->body[1] << 8 | (uint32_t)f->body[2] << 16 | (uint32_t)f->body[3] << 24 : 0;
+        if (f->blen < 4 || n > (f->blen - 4) / 4 || f->blen != 4u + 4u * n) {
+            f->failed = true;
+            return;
+        }
+        int32_t *o = imdbw_alloc(n ? n : 1, sizeof *o);
+        if (!o) {
+            f->failed = true;
+            return;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            const uint8_t *q = f->body + 4 + 4 * i;
+            int32_t v = (int32_t)((uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24);
+            if (v < -89999 || v > 93599) {
+                imdbw_free(o);
+                f->failed = true;
+                return;
+            }
+            o[i] = v;
+        }
+        imdbw_free(f->tzo);
+        f->tzo = o, f->ntz = n, f->tz_at = 0, f->tz_pending = true;
+        return;
+    }
+    if (f->type == PGO_RAW) {
+ /* N2a slice 2: v3 bytes the engine thread made, whole (checked: a stream ends at a message's end) */
         for (uint32_t at = 0; at < f->blen;) {
             uint32_t len = f->blen - at >= 5 ? g32(f->body + at + 1) : 0;
             if (len < 4 || len > f->blen - at - 1) {
@@ -1019,7 +1085,7 @@ size_t pgfe_out_feed(pgfe *f, const uint8_t *p, size_t n)
             if (f->hgot < IMDBW_HEAD) break;
             uint32_t len = (uint32_t)f->head[0] | (uint32_t)f->head[1] << 8 | (uint32_t)f->head[2] << 16 | (uint32_t)f->head[3] << 24;
             imdb_err e = {0};
-            if (f->head[4] == PGO_RAW || f->head[4] == PGO_NOT || f->head[4] == PGO_FMT) { /* N2a slice 2: the engine thread's own (never a socket's) */
+            if (f->head[4] == PGO_RAW || f->head[4] == PGO_NOT || f->head[4] == PGO_FMT || f->head[4] == PGO_TZ) { /* N2a slice 2: the engine thread's own (never a socket's) */
                 if (len < 1 || len > IMDBW_FRAME_MAX) {
                     f->failed = true;
                     break;

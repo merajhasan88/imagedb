@@ -22,7 +22,11 @@ int imdbw_value_of(const imdb_result *r, uint64_t row, uint16_t col, const imdbw
 
 /* ROWS frames of the result's rows from *next, each cut at a row's end once past target bytes, appended to b until b
  * holds at least target bytes or the rows end (*next: the next row to send; a caller sends b and calls again) */
-int imdbw_rows_of(const imdb_result *r, const imdbw_msg *cols, uint64_t *next, size_t target, imdbw_buf *b, imdb_err *e);
+/* s88 (J): tz_frame not 0 (a v3 session's, pgfe.h's PGO_TZ), a result whose values may be TIMESTAMPTZs has each ROWS frame
+ * preceded by a frame of that type: u32 n, then the n offsets (imdb_cell.tz_off, i32 seconds east, little-endian) of its
+ * non-NULL TIMESTAMPTZ values in order, so the two travel together through a spool and a portal sent in parts */
+int imdbw_rows_of(const imdb_result *r, const imdbw_msg *cols, uint64_t *next, size_t target, uint8_t tz_frame, imdbw_buf *b,
+                  imdb_err *e);
 
 /* a result's DONE: its status, its count (a write's rows, or the rows it holds), its read point when it has one, its
  * commit when it made one (imdb_result.commit) */

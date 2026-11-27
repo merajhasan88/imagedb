@@ -130,28 +130,78 @@ int imdbw_value_of(const imdb_result *r, uint64_t row, uint16_t col, const imdbw
     return IMDB_OK;
 }
 
-int imdbw_rows_of(const imdb_result *r, const imdbw_msg *cols, uint64_t *next, size_t target, imdbw_buf *b, imdb_err *e)
+/* s88 (J): a result whose values may be TIMESTAMPTZs: a column of that type, or of no known type (res_zone's rule) */
+static bool res_has_tz(const imdb_result *r)
 {
+    for (uint16_t c = 0; c < r->ncols; c++)
+        if (r->ctype[c] == IMDB_T_TIMESTAMPTZ || !r->ctype[c]) return true;
+    return false;
+}
+
+static void le32(uint8_t *q, uint32_t v) { q[0] = (uint8_t)v, q[1] = (uint8_t)(v >> 8), q[2] = (uint8_t)(v >> 16), q[3] = (uint8_t)(v >> 24); }
+
+/* s88 (J): the offsets frame of rows r0 to r1 put before their ROWS frame, which begins at b's at0 and runs to its end:
+ * b grown by the frame's length, the rows moved up, the frame written in their place (no block of its own) */
+static int tz_frame_put(const imdb_result *r, uint64_t r0, uint64_t r1, uint8_t type, size_t at0, imdbw_buf *b, imdb_err *e)
+{
+    uint32_t n = 0;
+    for (uint64_t i = r0 * r->ncols; i < r1 * r->ncols; i++) {
+        const imdb_cell *cl = &r->cells[i];
+        n += !cl->null && !cl->v.null && cl->v.type == IMDB_T_TIMESTAMPTZ;
+    }
+    size_t rl = b->len - at0, l = IMDBW_HEAD + 4u + 4u * (size_t)n;
+    imdbw_put_u8(b, 0); /* l bytes: one, then 2 + n words */
+    for (uint32_t i = 0; i < n + 2u; i++) imdbw_put_u32(b, 0);
+    if (b->err)
+        return b->nomem ? imdb_fail(e, IMDB_ERR_NOMEM, "wire: out of memory")
+                        : imdb_fail(e, IMDB_ERR_LIMIT, "wire: a frame of offsets past what a reply holds");
+    memmove(b->p + at0 + l, b->p + at0, rl);
+    uint8_t *q = b->p + at0;
+    le32(q, (uint32_t)(l - 4u)), q[4] = type, le32(q + 5, n), q += 9; /* IMDBWIR1's head (its type's and body's length) */
+    for (uint64_t i = r0 * r->ncols; i < r1 * r->ncols; i++) {
+        const imdb_cell *cl = &r->cells[i];
+        if (!cl->null && !cl->v.null && cl->v.type == IMDB_T_TIMESTAMPTZ) le32(q, (uint32_t)cl->tz_off), q += 4;
+    }
+    return IMDB_OK;
+}
+
+/* a failure's buffer back to its frame's start, its error cleared and the frame's rows unsent (put_msg's rule: the ERROR
+ * the caller writes next follows whole frames alone; before s88 a failed value left a ROWS frame part way) */
+static int rows_cut(imdbw_buf *b, size_t at0, uint64_t *next, uint64_t r0, int rc)
+{
+    b->len = at0, b->err = b->nomem = false, *next = r0;
+    return rc;
+}
+
+int imdbw_rows_of(const imdb_result *r, const imdbw_msg *cols, uint64_t *next, size_t target, uint8_t tz_frame, imdbw_buf *b,
+                  imdb_err *e)
+{
+    if (b->err) /* an earlier frame in b torn (its allocation failed): nothing more, and nothing cleared (rows_cut) */
+        return b->nomem ? imdb_fail(e, IMDB_ERR_NOMEM, "wire: out of memory") : imdb_fail(e, IMDB_ERR_STATE, "wire: a reply not written");
+    bool tz = tz_frame && res_has_tz(r);
     while (*next < r->nrows && b->len < target) {
+        size_t at0 = b->len;
+        uint64_t r0 = *next;
         imdbw_rows w;
         imdbw_rows_begin(&w, b, cols);
         while (*next < r->nrows) {
             for (uint16_t c = 0; c < r->ncols; c++) {
                 imdbw_value v;
                 int rc = imdbw_value_of(r, *next, c, &cols->cols[c], &v, e);
-                if (rc) return rc;
+                if (rc) return rows_cut(b, at0, next, r0, rc);
                 imdbw_rows_value(&w, &v);
             }
             if (b->err) /* the buffer says which: memory, or a row past what a frame holds (each value fit its column) */
-                return b->nomem ? imdb_fail(e, IMDB_ERR_NOMEM, "wire: out of memory")
-                                : imdb_fail(e, IMDB_ERR_LIMIT, "row %llu: more than a frame holds", (unsigned long long)*next + 1);
+                return rows_cut(b, at0, next, r0, b->nomem ? imdb_fail(e, IMDB_ERR_NOMEM, "wire: out of memory")
+                                : imdb_fail(e, IMDB_ERR_LIMIT, "row %llu: more than a frame holds", (unsigned long long)*next + 1));
             ++*next;
             if (imdbw_rows_len(&w) >= target) break;
         }
         imdbw_rows_end(&w);
         if (b->err)
-            return b->nomem ? imdb_fail(e, IMDB_ERR_NOMEM, "wire: out of memory")
-                            : imdb_fail(e, IMDB_ERR_STATE, "wire: a ROWS frame not written");
+            return rows_cut(b, at0, next, r0, b->nomem ? imdb_fail(e, IMDB_ERR_NOMEM, "wire: out of memory")
+                                                       : imdb_fail(e, IMDB_ERR_STATE, "wire: a ROWS frame not written"));
+        if (tz && tz_frame_put(r, r0, *next, tz_frame, at0, b, e)) return rows_cut(b, at0, next, r0, e->code);
     }
     return IMDB_OK;
 }

@@ -99,7 +99,11 @@ void pgfe_refuse(pgfe *f, const char *msg);
  * v3 bytes passed through whole (PGO_RAW) and the mark before an Execute's rows (PGO_NOT: its RowDescription not sent,
  * PostgreSQL's Execute sends none) */
 enum { PGI_PARSE = 40, PGI_BIND, PGI_DESCRIBE, PGI_EXECUTE, PGI_SYNC, PGI_CLOSE, PGI_FLUSH, PGI_LAST = PGI_FLUSH };
-enum { PGO_RAW = 120, PGO_NOT = 121, PGO_FMT = 122 }; /* PGO_FMT (slice 2b): the next rows' result formats, u16 n then n codes */
+/* PGO_TZ (s88, J): the offsets of the next ROWS frame's TIMESTAMPTZ values in the session's zone (imdb_cell.tz_off: IMDBWIR1's
+ * ROWS carry the instant alone), u32 n then n i32 seconds east, little-endian, each within a zone's bounds (RFC 8536's
+ * -89999 to 93599): the engine thread's (imdbw_rows_of), immediately before its ROWS frame, which takes one a non-NULL
+ * TIMESTAMPTZ value, text or binary, in order, all of them */
+enum { PGO_RAW = 120, PGO_NOT = 121, PGO_FMT = 122, PGO_TZ = 123 }; /* PGO_FMT (slice 2b): the next rows' result formats, u16 n then n codes */
 void pgfe_put_frame(imdbw_buf *b, uint8_t type, const void *body, size_t n); /* IMDBWIR1's head (u32 length, u8 type) */
 void pgfe_put_rowdesc(imdbw_buf *b, const imdbw_msg *cols);             /* RowDescription of COLUMNS' columns */
 /* slice 2b: RowDescription with result format codes (n 0: text; 1: that code for every column; else one a column) */
@@ -117,7 +121,7 @@ uint32_t pgfe_param_oid(uint8_t type, uint8_t width);
  * imagedb's a hole its uses decide */
 void pgfe_oid_type(uint32_t oid, uint8_t *type, uint8_t *width);
 _Static_assert((int)PGI_PARSE > (int)IMDBW_CLIENT_LAST && (int)PGI_LAST < (int)IMDBW_COLUMNS, "the extended messages past every client frame type");
-_Static_assert((int)PGO_RAW > (int)IMDBW_SERVER_LAST && (int)PGO_NOT > (int)IMDBW_SERVER_LAST && (int)PGO_FMT > (int)IMDBW_SERVER_LAST, "the pass-through past every server frame type");
+_Static_assert((int)PGO_RAW > (int)IMDBW_SERVER_LAST && (int)PGO_NOT > (int)IMDBW_SERVER_LAST && (int)PGO_FMT > (int)IMDBW_SERVER_LAST && (int)PGO_TZ > (int)IMDBW_SERVER_LAST, "the pass-through past every server frame type");
 
 /* the extended messages' bodies, decoded strictly through imdb_rd (every field, nothing after; a name UTF-8 of at most 63
  * bytes, a query's text UTF-8): pure, so fuzz_pgfe reaches them */
@@ -148,6 +152,9 @@ int pgfe_execute_get(const uint8_t *b, uint32_t n, char portal[64], int32_t *max
 void pgfe_tag(const char *verb, uint64_t count, char *out, size_t cap);
 /* a wire value in PostgreSQL 14's text output (the session's zone UTC in slice 1) */
 void pgfe_text(const imdbw_value *v, imdbw_buf *b);
+/* s88 (J): a value's text with a TIMESTAMPTZ's offset east of UTC (its wall clock there and PostgreSQL's EncodeTimezone:
+ * +HH, +HH:MM, +HH:MM:SS); pgfe_text is offset 0 */
+void pgfe_text_at(const imdbw_value *v, int32_t tz_off, imdbw_buf *b);
 /* a column's type OID, size and typmod (RowDescription's) */
 uint32_t pgfe_oid(const imdbw_col *c, int16_t *size, int32_t *typmod);
 

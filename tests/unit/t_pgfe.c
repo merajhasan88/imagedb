@@ -569,6 +569,151 @@ static void bin_refused(uint32_t oid, const char *hex, int want, int line)
 }
 #define REFUSED(oid, hex) bin_refused((oid), (hex), IMDB_ERR_INVALID, __LINE__)
 
+/* s88 (J): a TIMESTAMPTZ's text at an offset (PostgreSQL's EncodeTimezone), and PGO_TZ's strictness: each ROWS frame with
+ * TIMESTAMPTZ values takes a PGO_TZ just before it, one offset a non-NULL value, all of them; anything else fails the
+ * connection (the engine thread's bug, never a client's) */
+static void tz_frame(imdbw_buf *w, uint32_t n, const int32_t *off)
+{
+    uint8_t body[4 + 4 * 8];
+    body[0] = (uint8_t)n, body[1] = (uint8_t)(n >> 8), body[2] = (uint8_t)(n >> 16), body[3] = (uint8_t)(n >> 24);
+    for (uint32_t i = 0; i < n && i < 8; i++)
+        for (int k = 0; k < 4; k++) body[4 + 4 * i + (uint32_t)k] = (uint8_t)((uint32_t)off[i] >> (8 * k));
+    pgfe_put_frame(w, PGO_TZ, body, 4u + 4u * (n < 8 ? n : 8));
+}
+
+/* the v3 bytes a stream of reply frames makes, and whether pgfe failed on it */
+static bool tz_run(const imdbw_buf *w, imdbw_buf *out, size_t piece)
+{
+    pgfe *f = pgfe_new(7, 9, "alice", "t", false);
+    if (!f) return false;
+    size_t at = 0;
+    for (int guard = 0; at < w->len && guard < 100000 && !pgfe_failed(f); guard++) {
+        at += pgfe_out_feed(f, w->p + at, piece < w->len - at ? piece : w->len - at);
+        size_t on;
+        const uint8_t *op = pgfe_out_peek(f, &on);
+        imdbw_put(out, op, on);
+        pgfe_out_drop(f, on);
+    }
+    bool failed = pgfe_failed(f);
+    pgfe_free(f);
+    return !failed;
+}
+
+static void t_pgfe_tz(void)
+{
+    imdbw_value z = {.type = IMDBW_T_TIMESTAMPTZ, .i = 1772953199500000LL}; /* 2026-03-08 06:59:59.5 UTC (Unix microseconds) */
+    static const struct { int32_t off; const char *want; } tx[] = {
+        {0, "2026-03-08 06:59:59.5+00"}, {-18000, "2026-03-08 01:59:59.5-05"}, {19800, "2026-03-08 12:29:59.5+05:30"},
+        {-17762, "2026-03-08 02:03:57.5-04:56:02"}, {21208, "2026-03-08 12:53:27.5+05:53:28"}, {-12600, "2026-03-08 03:29:59.5-03:30"},
+        {93599, "2026-03-09 08:59:58.5+25:59:59"}, {-89999, "2026-03-07 06:00:00.5-24:59:59"}, {60, "2026-03-08 07:00:59.5+00:01"},
+        {1, "2026-03-08 07:00:00.5+00:00:01"}};
+    for (size_t i = 0; i < sizeof tx / sizeof *tx; i++) {
+        imdbw_buf b;
+        imdbw_buf_init(&b);
+        pgfe_text_at(&z, tx[i].off, &b);
+        bool ok = !b.err && b.len == strlen(tx[i].want) && !memcmp(b.p, tx[i].want, b.len);
+        if (!ok) fprintf(stderr, "    offset %d: %.*s, want %s\n", tx[i].off, (int)b.len, (const char *)b.p, tx[i].want);
+        CHECK(ok);
+        imdbw_buf_free(&b);
+    }
+    imdbw_value ts = {.type = IMDBW_T_TIMESTAMP, .i = 1772953199500000LL};
+    imdbw_buf b;
+    imdbw_buf_init(&b);
+    pgfe_text_at(&ts, -18000, &b); /* a TIMESTAMP has no zone: its offset unread */
+    CHECK(b.len == 21 && !memcmp(b.p, "2026-03-08 06:59:59.5", 21));
+    imdbw_buf_free(&b);
+    /* the range's ends (the 11:14 review's 2): 0001-01-01 UTC west of UTC is 1 BC, 9999-12-31's last instant east of it
+     * year 10000 (PostgreSQL's text, raw/tzone2.sh's) */
+    static const struct { int64_t us; int32_t off; const char *want; } ends[] = {
+        {-62135596800000000LL, -17762, "0001-12-31 19:03:58-04:56:02 BC"}, {-62135596800000000LL, 0, "0001-01-01 00:00:00+00"},
+        {-62135596800000000LL, 21208, "0001-01-01 05:53:28+05:53:28"}, {253402300799999999LL, 32400, "10000-01-01 08:59:59.999999+09"},
+        {253402300799999999LL, -18000, "9999-12-31 18:59:59.999999-05"}};
+    for (size_t i = 0; i < sizeof ends / sizeof *ends; i++) {
+        imdbw_value ev = {.type = IMDBW_T_TIMESTAMPTZ, .i = ends[i].us};
+        imdbw_buf_init(&b);
+        pgfe_text_at(&ev, ends[i].off, &b);
+        bool ok = !b.err && b.len == strlen(ends[i].want) && !memcmp(b.p, ends[i].want, b.len);
+        if (!ok) fprintf(stderr, "    end %zu: %.*s, want %s\n", i, (int)b.len, (const char *)b.p, ends[i].want);
+        CHECK(ok);
+        imdbw_buf_free(&b);
+    }
+    /* the frames: COLUMNS (id, z), then cases of PGO_TZ and ROWS */
+    imdbw_col cols[2];
+    memset(cols, 0, sizeof cols);
+    snprintf(cols[0].name, sizeof cols[0].name, "id"), cols[0].type = IMDBW_T_INT64;
+    snprintf(cols[1].name, sizeof cols[1].name, "z"), cols[1].type = IMDBW_T_TIMESTAMPTZ;
+    imdbw_msg cm = {.type = IMDBW_COLUMNS, .cols = cols, .ncols = 2};
+    imdbw_value id = {.type = IMDBW_T_INT64, .i = 1}, nz = {.type = IMDBW_T_TIMESTAMPTZ, .null = true};
+    imdbw_msg dn = {.type = IMDBW_DONE, .status = {(const uint8_t *)"SELECT 2", 8}, .count = 2};
+    static const int32_t o2[2] = {-18000, 19800}, o3[3] = {-18000, 19800, 0}, bad[1] = {93600}, badn[1] = {-90000};
+    /* case k: what precedes and follows the ROWS of (1, z) (1, z) [and (1, NULL)] */
+    enum { OK2, OK_NULLS, NONE, SHORT, LONG, AT_DONE, TWICE, PAST, PASTN, LEN };
+    for (int k = OK2; k <= LEN; k++) {
+        imdbw_buf w;
+        imdbw_buf_init(&w);
+        imdbw_msg ses = {.type = IMDBW_SESSION, .sid = 7};
+        imdbw_msg_put(&w, &ses, NULL);
+        imdbw_msg_put(&w, &cm, NULL);
+        if (k == OK2 || k == TWICE) tz_frame(&w, 2, o2);
+        if (k == TWICE) tz_frame(&w, 2, o2);
+        if (k == OK_NULLS) tz_frame(&w, 0, NULL);
+        if (k == SHORT) tz_frame(&w, 1, o2);
+        if (k == LONG || k == AT_DONE) tz_frame(&w, k == LONG ? 3 : 2, k == LONG ? o3 : o2);
+        if (k == PAST) tz_frame(&w, 1, bad);
+        if (k == PASTN) tz_frame(&w, 1, badn);
+        if (k == LEN) { /* a count its body does not hold */
+            static const uint8_t lb[6] = {2, 0, 0, 0, 1, 2};
+            pgfe_put_frame(&w, PGO_TZ, lb, sizeof lb);
+        }
+        if (k != AT_DONE) {
+            imdbw_rows rw;
+            imdbw_rows_begin(&rw, &w, &cm);
+            if (k == OK_NULLS) {
+                imdbw_rows_value(&rw, &id), imdbw_rows_value(&rw, &nz);
+            } else if (k == PAST || k == PASTN) {
+                imdbw_rows_value(&rw, &id), imdbw_rows_value(&rw, &z);
+            } else {
+                imdbw_rows_value(&rw, &id), imdbw_rows_value(&rw, &z), imdbw_rows_value(&rw, &id), imdbw_rows_value(&rw, &z);
+                if (k == OK2) imdbw_rows_value(&rw, &id), imdbw_rows_value(&rw, &nz);
+            }
+            imdbw_rows_end(&rw);
+        }
+        imdbw_msg_put(&w, &dn, NULL);
+        CHECK(!w.err);
+        imdbw_buf out;
+        imdbw_buf_init(&out);
+        bool ok = tz_run(&w, &out, w.len);
+        bool want = k == OK2 || k == OK_NULLS;
+        if (ok != want) fprintf(stderr, "    case %d: %s\n", k, ok ? "taken" : "failed");
+        CHECK(ok == want);
+        if (k == OK2) { /* the two values at their offsets, the NULL none */
+            static const char a[] = "2026-03-08 01:59:59.5-05", c[] = "2026-03-08 12:29:59.5+05:30";
+            bool fa = false, fc = false;
+            for (size_t i = 0; i + sizeof c - 1 <= out.len; i++) {
+                fa |= i + sizeof a - 1 <= out.len && !memcmp(out.p + i, a, sizeof a - 1);
+                fc |= !memcmp(out.p + i, c, sizeof c - 1);
+            }
+            CHECK(fa && fc);
+        }
+        if (k == OK2) { /* the same v3 bytes at every cut of the stream */
+            for (size_t piece = 1; piece < w.len; piece++) {
+                imdbw_buf o2b;
+                imdbw_buf_init(&o2b);
+                bool ok2 = tz_run(&w, &o2b, piece);
+                if (!ok2 || o2b.len != out.len || memcmp(o2b.p, out.p, out.len)) {
+                    fprintf(stderr, "    cut %zu: %s, %zu bytes of %zu\n", piece, ok2 ? "taken" : "failed", o2b.len, out.len);
+                    CHECK(false);
+                    imdbw_buf_free(&o2b);
+                    break;
+                }
+                imdbw_buf_free(&o2b);
+            }
+        }
+        imdbw_buf_free(&out);
+        imdbw_buf_free(&w);
+    }
+}
+
 static void t_pgfe_binary(void)
 {
     imdb_value v;
@@ -691,5 +836,6 @@ const test_case pgfe_tests[] = {
     {"pgfe_scram", t_pgfe_scram}, {"pgfe_scram_plus", t_pgfe_scram_plus},
     {"pgfe_streams", t_pgfe_streams},
     {"pgfe_binary", t_pgfe_binary},
+    {"pgfe_tz", t_pgfe_tz},
 };
 const size_t pgfe_ntests = sizeof pgfe_tests / sizeof *pgfe_tests;

@@ -655,7 +655,7 @@ its own end: the parse is not in it, swapping its session's transaction in is.
 Latencies are read from buckets four to an octave:
 a quantile is at most a quarter above the true one. Under imagedb-server, `SHOW STATS` and the `--stats` export also
 carry the server's own rows after the engine's, `server.*`: connections (accepted, live, and ended by cause:
-`server.connections.ended.left`, `.send`, `.kill`, `.idle`, `.startup` (a PostgreSQL client's startup setting refused) and the rest), logins (ok, refused, a role's refused by its
+`server.connections.ended.left`, `.send`, `.kill`, `.idle`, `.startup` (a PostgreSQL client's startup setting refused), `.cancel` (a CancelRequest's) and the rest), logins (ok, refused, a role's refused by its
 caps, by binding type), requests, statements, cancels and KILLs, the queues' and replies' bounds (`server.replies.*`,
 `server.queue.*`), spilled results (`server.results.*`), COPY (`server.copy.*`), group commit (`server.group.syncs`,
 `.held_replies`, `.failed`), the spools' bytes, and the disk

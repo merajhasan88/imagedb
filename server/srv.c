@@ -162,6 +162,7 @@ struct conn {
     uint32_t pgkey;      /* slice 3b: its BackendKeyData's key (imdb_random's), set under mu once logged in (pgkey_set): a
                           * CancelRequest names the session by its id (BackendKeyData's pid) and this key */
     bool pgkey_set;
+    bool cancelreq;      /* its connection a CancelRequest (pg_login): its end IMDBS_END_CANCEL */
     pgfe_startup *ps;    /* N2a slice 3b: its StartupMessage's settings (framed by its thread at the login, applied and
                           * freed by the engine thread where it opens the session: pg_startup) */
     struct pgx *px;      /* N2a slice 2: its extended protocol's statements and portals (the engine thread's alone) */
@@ -903,7 +904,7 @@ static bool put_result(imdbs *s, conn *c, imdbw_buf *b, const imdb_result *r, ui
         bool wrote = r->has_count || r->has_commit; /* a write's RETURNING: its rows are in the log or its transaction */
         bool ok = put_msg(b, &cols, NULL, index);
         for (uint64_t next = 0; ok && next < r->nrows;) {
-            if (imdbw_rows_of(r, &cols, &next, ROWS_TARGET, b, &e)) {
+            if (imdbw_rows_of(r, &cols, &next, ROWS_TARGET, c->pgv ? PGO_TZ : 0, b, &e)) {
                 put_error(b, (uint32_t)-e.code, index, e.msg);
                 ok = false;
             } else if (b->len >= FLUSH_AT) {
@@ -1697,7 +1698,7 @@ static int pg_rows_part(imdbs *s, conn *c, pgport *p, uint64_t end, imdbw_buf *b
     view.nrows = end;
     uint64_t from = p->sent;
     for (uint64_t next = p->sent; !rc && next < end;) {
-        if (imdbw_rows_of(&view, &cols, &next, ROWS_TARGET, b, e)) {
+        if (imdbw_rows_of(&view, &cols, &next, ROWS_TARGET, PGO_TZ, b, e)) {
             rc = e->code;
         } else if (b->len >= FLUSH_AT) {
             if (!rows_flush(s, c, b, at, wrote, false, e)) rc = e->code;
@@ -2643,7 +2644,7 @@ static void pg_cancel(imdbs *s, uint32_t pid, uint32_t key)
 {
     pthread_mutex_lock(&s->mu);
     for (conn *o = s->conns; o; o = o->next) {
-        if (!o->pgv || !o->pgkey_set || o->id != pid) continue;
+        if (!o->pgv || !o->pgkey_set || (uint32_t)o->id != pid) continue; /* (BackendKeyData's pid: the id's low 32 bits) */
         uint8_t a[4], b[4];
         memcpy(a, &o->pgkey, 4), memcpy(b, &key, 4);
         if (!imdb_ct_eq(a, b, 4)) break;
@@ -2707,6 +2708,7 @@ static bool pg_login(conn *c)
     }
     if (st.code == PGFE_CANCEL_REQUEST) { /* slice 3b: served, never answered (in plaintext or inside TLS: PostgreSQL's) */
         pg_cancel(s, st.cancel_pid, st.cancel_key);
+        c->cancelreq = true; /* (its end its own cause, never unauth: D40 #24) */
         decided = true; /* (not a refused login) */
         goto out;
     }
@@ -3861,7 +3863,7 @@ static void *conn_main(void *arg)
     if (lg) linger_close(c);
     pthread_mutex_lock(&s->mu);
     if (c->cin == CIN_OPEN && !c->cin_end) cin_drop(s, c); /* N1d: its spool still this thread's: freed at once */
-    if (why == IMDBS_END_N) why = !authed ? IMDBS_END_UNAUTH : stop_at ? IMDBS_END_STOP : IMDBS_END_LEFT;
+    if (why == IMDBS_END_N) why = !authed ? (c->cancelreq ? IMDBS_END_CANCEL : IMDBS_END_UNAUTH) : stop_at ? IMDBS_END_STOP : IMDBS_END_LEFT;
     s->n.ends[why]++; /* D34 */
 #undef END_BY
     c->done = true;
@@ -4345,7 +4347,7 @@ static const struct srv_row {
 /* left out: wakeups, started, ticks (the tests' instruments: a loop's turns, a statement's start, the tick's count) */
 enum { SRV_ROWS_LEFT_OUT = 3 };
 static const char *const k_srv_ends[] = {"unauth", "refused", "left", "hup", "nval", "ebadf", "protocol", "terminate",
-                                         "send", "copy_idle", "gone", "kill", "stop", "poll", "idle", "startup"};
+                                         "send", "copy_idle", "gone", "kill", "stop", "poll", "idle", "startup", "cancel"};
 _Static_assert(sizeof k_srv_ends / sizeof *k_srv_ends == IMDBS_END_N, "a connection's end cause without its row's name");
 _Static_assert(sizeof k_srv_rows / sizeof *k_srv_rows + SRV_ROWS_LEFT_OUT + IMDBS_END_N ==
                    sizeof(imdbs_counts) / sizeof(uint64_t),

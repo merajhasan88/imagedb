@@ -2034,6 +2034,7 @@ static void t_server_copy_full(void)
     so.copy_spool = n, so.queue_max = 1, so.copy_ring = 64u << 10;
     imdbs *s;
     imdb_db *db = serve(&s, &so);
+    if (!db) free(d); /* (its buffer not leaked by the CHECK's return: m50's s1 on a full /dev/shm, 11-26) */
     CHECK(db);
     imdbc *a = login("admin", "pw-admin"), *b = login("admin", "pw-admin");
     CHECK(a && b);
@@ -7157,6 +7158,7 @@ static void t_server_pg_tls_preauth(void)
  * answering), each request closed unanswered; over TLS (the twin) the CancelRequest in plaintext on TCP, as pgjdbc and
  * libpq 14 send it */
 static bool g_pg_cancel_tls; /* the next CancelRequests inside TLS (an SSLRequest, S, the handshake: libpq 17's cancel_safe) */
+static unsigned g_pg_cancels_sent; /* CancelRequests the tests sent (each a connection ending as IMDBS_END_CANCEL) */
 static void pg_cancel_req(uint32_t pid, uint32_t key)
 {
     int fd;
@@ -7178,6 +7180,7 @@ static void pg_cancel_req(uint32_t pid, uint32_t key)
     uint8_t p[16], a;
     put32(p, 16), put32(p + 4, 80877102), put32(p + 8, pid), put32(p + 12, key);
     CHECK(fd >= 0 && !pg_wr(fd, p, 16) && pg_rd(fd, &a, 1, false) == 1); /* never answered: closed */
+    g_pg_cancels_sent++;
     if (fd >= 0) close(fd);
 }
 
@@ -7200,6 +7203,7 @@ static void t_server_pg_cancel(void)
     static const char slow[] = "SELECT COUNT(*) FROM big2 AS a, big2 AS b WHERE a.v + b.v = 99"; /* minutes */
     pg_send(c.fd, 'Q', slow, sizeof slow);
     wait_started(s, before);
+    unsigned sent0 = g_pg_cancels_sent;
     pg_cancel_req(c.pid, c.key ^ 1u); /* another key: nothing */
     pg_cancel_req(c.pid + 1000u, c.key); /* another session's id: nothing */
     struct pollfd pf = {c.fd, POLLIN, 0};
@@ -7226,11 +7230,18 @@ static void t_server_pg_cancel(void)
         imdbs_counts_get(s, &k1);
         CHECK(k1.cancels == k0.cancels + 2);
     }
+    for (int w = 0; w < 300; w++) { /* (D40 #24) each CancelRequest's connection ends as a cancel, none as unauth */
+        imdbs_counts_get(s, &k1);
+        if (k1.ends[IMDBS_END_CANCEL] >= k0.ends[IMDBS_END_CANCEL] + (g_pg_cancels_sent - sent0)) break;
+        usleep(10000);
+    }
+    CHECK(k1.ends[IMDBS_END_CANCEL] == k0.ends[IMDBS_END_CANCEL] + (g_pg_cancels_sent - sent0) && k1.ends[IMDBS_END_UNAUTH] == k0.ends[IMDBS_END_UNAUTH]);
     close(c.fd);
     unserve(db, s);
 }
 
-/* N2a slice 3b: a TIMESTAMP parameter's text with a numeric offset after the time (pgjdbc's setTimestamp: the JVM's
+/* N2a slice 3b: a TIMESTAMP parameter's text
+ with a numeric offset after the time (pgjdbc's setTimestamp: the JVM's
  * offset) taken as PostgreSQL's input takes it, the offset ignored; a TIMESTAMPTZ's applied; a zone's name refused */
 static void t_server_pg_ts_offset(void)
 {
@@ -7525,7 +7536,247 @@ static void t_server_pg_bin(void)
     unserve(db, s);
 }
 
-/* slice 2b: a portal fetched in parts (an Execute's row count), held to PostgreSQL 14's own answers (pgx/pgsusp-pg.out, a
+/* s88 (J): the spilled result's rows, quickly (two joins of small tables, not a recursion: TSan's minutes): b0 0..99, nb
+ * its 10,000 pairs; the query 4 rows of tzz times nb's, each with a pad of 100 bytes (about 5 MB: past a 1 MiB room) */
+static void tz_big_setup(pgc *c)
+{
+    char ins[1024];
+    size_t o = (size_t)snprintf(ins, sizeof ins, "INSERT INTO b0 VALUES (0)");
+    for (int k = 1; k < 100; k++) o += (size_t)snprintf(ins + o, sizeof ins - o, ", (%d)", k);
+    PGQ(c, "CREATE TABLE b0 (id INT64 PRIMARY KEY)", "C[CREATE TABLE] Z[I]");
+    PGQ(c, ins, "C[INSERT 0 100] Z[I]");
+    PGQ(c, "CREATE TABLE nb (n INT64 PRIMARY KEY)", "C[CREATE TABLE] Z[I]");
+    PGQ(c, "INSERT INTO nb SELECT a.id * 100 + b.id FROM b0 AS a, b0 AS b", "C[INSERT 0 10000] Z[I]");
+}
+
+/* s88 (J): a hex string of n bytes, and the hex of a v3 binary TIMESTAMPTZ (microseconds since 2000-01-01 UTC) */
+static void hex_of(const void *p, size_t n, char *out)
+{
+    for (size_t i = 0; i < n; i++) snprintf(out + 2 * i, 3, "%02x", ((const uint8_t *)p)[i]);
+}
+
+static void hex_ts(int64_t unix_us, char *out)
+{
+    uint64_t v = (uint64_t)unix_us - 946684800000000ull;
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)(v >> (56 - 8 * i));
+    hex_of(b, 8, out);
+}
+
+/* s88 (J): a TIMESTAMPTZ's text in the session's zone, PostgreSQL 14's (raw/tzone2.sh held imagedb's to postgres:14's byte
+ * for byte: seconds of an LMT, both sides of a DST change, the POSIX rule in 2100, half hours): a Query's rows before and
+ * after a SET; a binary column beside a text one (each value takes its offset in order); a portal fetched in parts, the
+ * second part's rows a NULL alone; a result spilled past its connection's room, every row's text read after its end */
+static void t_server_pg_tz(void)
+{
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.conn_cap = 1u << 20;
+    o.reply_budget = 64u << 20;
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, &o);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE tzz (id INT64 PRIMARY KEY, z TIMESTAMPTZ)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "INSERT INTO tzz VALUES (1, '2026-03-08 06:59:59.5+00'), (2, '2026-03-08 07:00:00+00'), (3, '1850-01-01 00:00:00+00'), (4, NULL)",
+        "C[INSERT 0 4] Z[I]");
+    PGQ(&c, "SELECT id, z FROM tzz ORDER BY id", "T[id:20 z:1184] D[1|2026-03-08 06:59:59.5+00] D[2|2026-03-08 07:00:00+00] "
+                                                "D[3|1850-01-01 00:00:00+00] D[4|~] C[SELECT 4] Z[I]");
+    imdbc *a = login("admin", "pw-admin"); /* IMDBWIR1's rows carry no offsets frame (its client refuses a frame of 123) */
+    CHECK(a);
+    reply rr = {0};
+    SOFT(a && q1(a, "SELECT id, z FROM tzz ORDER BY id", &rr) == 0 && !rr.nerr && rr.nrows == 4);
+    if (a) imdbc_close(a);
+    PGQ(&c, "SET TimeZone = 'America/New_York'", "C[SET] Z[I]");
+    PGQ(&c, "SELECT id, z FROM tzz ORDER BY id", "T[id:20 z:1184] D[1|2026-03-08 01:59:59.5-05] D[2|2026-03-08 03:00:00-04] "
+                                                "D[3|1849-12-31 19:03:58-04:56:02] D[4|~] C[SELECT 4] Z[I]");
+    /* binary then text: the text column's offsets its own rows' */
+    px_parse(c.fd, "q", "SELECT z, z AS z2 FROM tzz WHERE id <= 2 ORDER BY id", 0, NULL);
+    static const uint16_t bt[2] = {1, 0};
+    px_bind_x(c.fd, "", "q", 0, NULL, NULL, 0, NULL, 2, bt);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    char h1[17], h2[17], t1[64], t2[64], want[400];
+    hex_ts(1772953199500000LL, h1), hex_ts(1772953200000000LL, h2);
+    hex_of("2026-03-08 01:59:59.5-05", 24, t1), hex_of("2026-03-08 03:00:00-04", 22, t2);
+    snprintf(want, sizeof want, "1 2 D[x%s|x%s] D[x%s|x%s] C[SELECT 2] Z[I]", h1, t1, h2, t2);
+    g_pg_hex = true;
+    PGQ(&c, NULL, want);
+    g_pg_hex = false;
+    /* a portal in two parts: the second's rows a NULL alone (an offsets frame of none) */
+    px_parse(c.fd, "", "SELECT z FROM tzz ORDER BY id", 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "p", 3);
+    px_exec(c.fd, "p", 3);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[2026-03-08 01:59:59.5-05] D[2026-03-08 03:00:00-04] D[1849-12-31 19:03:58-04:56:02] s D[~] C[SELECT 1] Z[I]");
+    PGQ(&c, "SET TimeZone = 'Asia/Kolkata'", "C[SET] Z[I]");
+    /* spilled: 4 rows times nb's 10,000 with a pad (40,000, about 5 MB: past the 1 MiB room, the spill checked), read only after
+     * the statement's end */
+    tz_big_setup(&c);
+    imdbs_counts c0 = counts_of(s);
+    static const char big[] = "SELECT a.id, a.z, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' AS pad FROM tzz a, nb b";
+    pg_send(c.fd, 'Q', big, (uint32_t)sizeof big);
+    SOFT(requests_past(s, c0.requests));
+    imdbs_counts c1 = counts_of(s);
+    SOFT(c1.res_spilled > c0.res_spilled);
+    static const char *const kz[5] = {NULL, "2026-03-08 12:29:59.5+05:30", "2026-03-08 12:30:00+05:30", "1850-01-01 05:53:28+05:53:28", NULL};
+    uint64_t rows = 0, wrong = 0;
+    for (;;) {
+        char ty;
+        uint8_t *bd = NULL;
+        uint32_t n;
+        if (pg_msg(c.fd, &ty, &bd, &n, false)) {
+            wrong++;
+            break;
+        }
+        if (ty == 'D' && n >= 2) {
+            uint32_t i = 2, l0 = be32(bd + i);
+            char idt[24] = {0};
+            if (l0 < sizeof idt && i + 4 + l0 + 4 <= n) memcpy(idt, bd + i + 4, l0);
+            i += 4 + (l0 == 0xffffffffu ? 0 : l0);
+            uint32_t l1 = i + 4 <= n ? be32(bd + i) : 0;
+            int k = atoi(idt);
+            const char *w = k >= 1 && k <= 4 ? kz[k] : "?";
+            bool ok = w ? l1 == strlen(w) && i + 4 + l1 <= n && !memcmp(bd + i + 4, w, l1) : l1 == 0xffffffffu;
+            wrong += !ok, rows++;
+        }
+        free(bd);
+        if (ty == 'Z') break;
+    }
+    if (rows != 40000 || wrong) fprintf(stderr, "    spilled: %llu rows, %llu wrong\n", (unsigned long long)rows, (unsigned long long)wrong);
+    CHECK(rows == 40000 && !wrong);
+    PGQ(&c, "SELECT 7 AS after", "T[after:20] D[7] C[SELECT 1] Z[I]");
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* s88 (J, the 11:44 review's 2): the spilled TIMESTAMPTZ result read to its end: every DataRow's text its id's in
+ * Asia/Kolkata, then what ended it (Z, an ErrorResponse's code, or EOF) */
+static const char g_tz_big[] = "SELECT a.id, a.z, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' AS pad FROM tzz a, nb b";
+
+static void tz_big_read(pgc *c, uint64_t *rows, uint64_t *wrong, char *end, size_t en, bool to_eof)
+{
+    static const char *const kz[5] = {NULL, "2026-03-08 12:29:59.5+05:30", "2026-03-08 12:30:00+05:30", "1850-01-01 05:53:28+05:53:28", NULL};
+    *rows = *wrong = 0;
+    for (;;) {
+        char ty;
+        uint8_t *bd = NULL;
+        uint32_t n;
+        if (pg_msg(c->fd, &ty, &bd, &n, false)) {
+            size_t l = strlen(end);
+            snprintf(end + l, en - l, "%sEOF", l ? " " : "");
+            return;
+        }
+        if (ty == 'D' && n >= 2) {
+            uint32_t i = 2, l0 = be32(bd + i);
+            char idt[24] = {0};
+            if (l0 < sizeof idt && i + 4 + l0 + 4 <= n) memcpy(idt, bd + i + 4, l0);
+            i += 4 + (l0 == 0xffffffffu ? 0 : l0);
+            uint32_t l1 = i + 4 <= n ? be32(bd + i) : 0;
+            int k = atoi(idt);
+            const char *w = k >= 1 && k <= 4 ? kz[k] : "?";
+            bool ok = w ? l1 == strlen(w) && i + 4 + l1 <= n && !memcmp(bd + i + 4, w, l1) : l1 == 0xffffffffu;
+            *wrong += !ok, ++*rows;
+        } else if (ty == 'E') {
+            char f[16];
+            pg_field(bd, n, 'C', f, sizeof f);
+            snprintf(end, en, "E[%s]", f);
+        } else if (ty == 'Z') {
+            size_t l = strlen(end);
+            snprintf(end + l, en - l, "%sZ", l ? " " : "");
+            if (!to_eof) {
+                free(bd);
+                return;
+            }
+        }
+        free(bd);
+    }
+}
+
+typedef struct { imdb_db *db; imdbs *s; } unserve_arg;
+static void *unserve_thr(void *p)
+{
+    unserve_arg *a = p;
+    unserve(a->db, a->s);
+    return NULL;
+}
+
+/* s88 (J, the 11:44 review's 2): a PGO_TZ is its ROWS frame's alone, so no frame the server writes itself may come between
+ * them: the spilled result unread, then a KILL's terminate (the rows, then its ErrorResponse, then the close), a group
+ * commit server (the result behind a write's held reply: every row, then Z), and the stop (whole rows, then the close) */
+static void t_server_pg_tz_paths(void)
+{
+    for (int shape = 0; shape < 3; shape++) {
+        imdbs_opts o;
+        memset(&o, 0, sizeof o);
+        o.conn_cap = 1u << 20;
+        o.reply_budget = 64u << 20;
+        if (shape == 1) o.group_commit = true, g_sync = 1;
+        imdbs *s = NULL;
+        imdb_db *db = serve_pg(&s, &o);
+        CHECK(db);
+        if (!db) return;
+        pgc c;
+        char err[300], code[8];
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+        PGQ(&c, "CREATE TABLE tzz (id INT64 PRIMARY KEY, z TIMESTAMPTZ)", "C[CREATE TABLE] Z[I]");
+        PGQ(&c, "INSERT INTO tzz VALUES (1, '2026-03-08 06:59:59.5+00'), (2, '2026-03-08 07:00:00+00'), (3, '1850-01-01 00:00:00+00'), (4, NULL)",
+            "C[INSERT 0 4] Z[I]");
+        tz_big_setup(&c);
+        PGQ(&c, "SET TimeZone = 'Asia/Kolkata'", "C[SET] Z[I]");
+        imdbs_counts c0 = counts_of(s);
+        if (shape == 1) { /* a write first in the same Query: its reply and the rows behind it held to its group */
+            char two[300];
+            int tl = snprintf(two, sizeof two, "UPDATE tzz SET z = z WHERE id = 4; %s", g_tz_big);
+            pg_send(c.fd, 'Q', two, (uint32_t)tl + 1);
+        } else {
+            pg_send(c.fd, 'Q', g_tz_big, (uint32_t)sizeof g_tz_big);
+        }
+        SOFT(requests_past(s, c0.requests));
+        SOFT(counts_of(s).res_spilled > c0.res_spilled);
+        uint64_t rows = 0, wrong = 0;
+        char end[32] = {0};
+        if (shape == 0) {
+            imdbc *a = login("admin", "pw-admin");
+            CHECK(a != NULL);
+            if (a) {
+                CHECK(kill_of(a, IMDBW_KILL_TERMINATE, c.pid, IMDBW_KILLED));
+                tz_big_read(&c, &rows, &wrong, end, sizeof end, true);
+                imdbc_close(a);
+            }
+            /* whole rows, each its text, then the close (read at full speed every row, then its ErrorResponse, 57014: three runs;
+             * D40 #25, older than s88: a reader at about 325 KB/s got about 240 KB, then the close, without either) */
+            if (!rows || rows > 40000 || wrong || !strstr(end, "EOF"))
+                fprintf(stderr, "    KILL: %llu rows, %llu wrong, %s\n", (unsigned long long)rows, (unsigned long long)wrong, end);
+            SOFT(rows && rows <= 40000 && !wrong && strstr(end, "EOF"));
+        } else if (shape == 1) {
+            tz_big_read(&c, &rows, &wrong, end, sizeof end, false);
+            if (rows != 40000 || wrong || strcmp(end, "Z"))
+                fprintf(stderr, "    group: %llu rows, %llu wrong, %s\n", (unsigned long long)rows, (unsigned long long)wrong, end);
+            SOFT(rows == 40000 && !wrong && !strcmp(end, "Z"));
+        } else {
+            unserve_arg ua = {db, s};
+            pthread_t th;
+            CHECK(pthread_create(&th, NULL, unserve_thr, &ua) == 0);
+            tz_big_read(&c, &rows, &wrong, end, sizeof end, false);
+            pthread_join(th, NULL);
+            if (wrong || rows > 40000 || (strcmp(end, "EOF") && strcmp(end, "Z")))
+                fprintf(stderr, "    stop: %llu rows, %llu wrong, %s\n", (unsigned long long)rows, (unsigned long long)wrong, end);
+            SOFT(!wrong && rows <= 40000 && (!strcmp(end, "EOF") || !strcmp(end, "Z")));
+            close(c.fd);
+            continue;
+        }
+        close(c.fd);
+        unserve(db, s);
+    }
+}
+
+/* slice 2b: a portal fetched in parts
+ (an Execute's row count), held to PostgreSQL 14's own answers (pgx/pgsusp-pg.out, a
  * raw v3 client against a private postgres:14): each Execute's rows then PortalSuspended, the last its CommandComplete of
  * its own rows, an Execute past the end SELECT 0; a portal gone at a Sync outside a block, kept across one inside, gone
  * at COMMIT; 25P02 after an error in the block; another statement between two Executes of one portal; a portal run
@@ -7864,6 +8115,8 @@ const test_case server_tests[] = {
     {"server_pg_cancel", t_server_pg_cancel},
     {"server_pg_tls_cancel", t_server_pg_cancel_tls},
     {"server_pg_ts_offset", t_server_pg_ts_offset},
+    {"server_pg_tz", t_server_pg_tz},
+    {"server_pg_tz_paths", t_server_pg_tz_paths},
     {"server_pg_declared", t_server_pg_declared},
     {"server_pg_tls_sha384", t_server_pg_tls_sha384},
     {"server_pg_tls_preauth", t_server_pg_tls_preauth},

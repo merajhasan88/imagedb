@@ -154,6 +154,138 @@ public class PgClient {
         }
     }
 
+    /* slice 3b's client survey: pgjdbc's metadata and the usual operations an ORM makes, each its answer or its error */
+    interface Op { Object run() throws Exception; }
+    private static void say(String op, Op f) {
+        try {
+            System.out.println("pgjdbc " + op + " ok " + f.run());
+        } catch (Exception e) {
+            System.out.println("pgjdbc " + op + " FAILED " + err(e));
+        }
+    }
+
+    private static String rows(ResultSet r, String... cols) throws SQLException {
+        StringBuilder sb = new StringBuilder();
+        int n = 0;
+        while (r.next() && n++ < 6) {
+            for (String col : cols) sb.append(r.getString(col)).append('/');
+            sb.append(' ');
+        }
+        r.close();
+        return sb.toString().trim();
+    }
+
+    private static void survey(Connection c) {
+        say("create", () -> { try (Statement s = c.createStatement()) { return s.executeUpdate("CREATE TABLE sv_j (id BIGINT PRIMARY KEY, s VARCHAR(20) NOT NULL, d DECIMAL(10,2))"); } });
+        say("schema", c::getSchema);
+        say("catalogs", () -> rows(c.getMetaData().getCatalogs(), "TABLE_CAT"));
+        say("schemas", () -> rows(c.getMetaData().getSchemas(), "TABLE_SCHEM"));
+        say("tables", () -> rows(c.getMetaData().getTables(null, "public", "sv_%", new String[] {"TABLE"}), "TABLE_SCHEM", "TABLE_NAME"));
+        say("columns", () -> rows(c.getMetaData().getColumns(null, "public", "sv_j", "%"), "COLUMN_NAME", "TYPE_NAME", "NULLABLE"));
+        say("primary_keys", () -> rows(c.getMetaData().getPrimaryKeys(null, "public", "sv_j"), "COLUMN_NAME", "PK_NAME"));
+        say("index_info", () -> rows(c.getMetaData().getIndexInfo(null, "public", "sv_j", false, false), "INDEX_NAME", "COLUMN_NAME"));
+        say("type_info", () -> rows(c.getMetaData().getTypeInfo(), "TYPE_NAME"));
+        say("savepoint", () -> {
+            c.setAutoCommit(false);
+            try (Statement s = c.createStatement()) {
+                s.executeUpdate("INSERT INTO sv_j VALUES (1, 'a', 1.25)");
+                java.sql.Savepoint sp = c.setSavepoint("sp1");
+                s.executeUpdate("INSERT INTO sv_j VALUES (2, 'b', 2.5)");
+                c.rollback(sp);
+                c.commit();
+                return one(c, "SELECT COUNT(*) FROM sv_j");
+            } finally {
+                c.setAutoCommit(true);
+            }
+        });
+        say("batch_keys", () -> {
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO sv_j VALUES (?, ?, ?)", Statement.RETURN_GENERATED_KEYS)) {
+                for (int k = 10; k < 13; k++) { p.setLong(1, k); p.setString(2, "k" + k); p.setBigDecimal(3, new java.math.BigDecimal("0.5")); p.addBatch(); }
+                p.executeBatch();
+                return rows(p.getGeneratedKeys(), "id");
+            }
+        });
+        say("rs_metadata", () -> {
+            try (Statement s = c.createStatement(); ResultSet r = s.executeQuery("SELECT id, s, d FROM sv_j")) {
+                java.sql.ResultSetMetaData m = r.getMetaData();
+                return m.getColumnTypeName(1) + "," + m.getColumnTypeName(2) + "," + m.getColumnTypeName(3) + " precision " + m.getPrecision(3)
+                       + " scale " + m.getScale(3) + " nullable " + m.isNullable(2) + " table " + m.getTableName(1);
+            }
+        });
+    }
+
+    /* the advisor's 10:44 #4: what pgjdbc raises for the errors clients act on, its class and SQLSTATE */
+    private static void errors(Connection c, Connection c2) {
+        say("errors_setup", () -> {
+            try (Statement s = c.createStatement()) {
+                s.executeUpdate("CREATE TABLE er_pj (id BIGINT PRIMARY KEY, v BIGINT)");
+                s.executeUpdate("CREATE TABLE er_cj (id BIGINT PRIMARY KEY, p BIGINT REFERENCES er_pj (id))");
+                return s.executeUpdate("INSERT INTO er_pj VALUES (1, 10), (2, 20)");
+            }
+        });
+        String[][] one = {{"unique", "INSERT INTO er_pj VALUES (1, 11)"}, {"foreign_key", "INSERT INTO er_cj VALUES (1, 99)"},
+                          {"missing_table", "SELECT * FROM er_nosuch"}};
+        for (String[] o : one) {
+            try (Statement s = c.createStatement()) {
+                s.execute(o[1]);
+                System.out.println("pgjdbc " + o[0] + " no error");
+            } catch (SQLException e) {
+                System.out.println("pgjdbc " + o[0] + " " + e.getClass().getSimpleName() + " " + e.getSQLState());
+            }
+        }
+        try {
+            c.setAutoCommit(false); c2.setAutoCommit(false);
+            c.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE); c2.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+            one(c, "SELECT SUM(v) FROM er_pj"); one(c2, "SELECT SUM(v) FROM er_pj");
+            try (Statement s = c.createStatement()) { s.executeUpdate("UPDATE er_pj SET v = v + 1 WHERE id = 1"); }
+            try (Statement s = c2.createStatement()) { s.executeUpdate("UPDATE er_pj SET v = v + 1 WHERE id = 2"); }
+            c.commit();
+            c2.commit();
+            System.out.println("pgjdbc serialization no error");
+        } catch (SQLException e) {
+            System.out.println("pgjdbc serialization " + e.getClass().getSimpleName() + " " + e.getSQLState());
+        }
+    }
+
+    /* s88 (J, the 11:14 review's 4): a TIMESTAMPTZ read by pgjdbc in the JVM's zone (its session's): each value by getString,
+     * getTimestamp and getObject(OffsetDateTime), LMT seconds, a DST change, the range's ends, a NULL; RETURNING through
+     * getGeneratedKeys */
+    private static void tzcheck(Connection c) {
+        try (Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE tzj (id BIGINT PRIMARY KEY, z TIMESTAMPTZ)");
+            s.executeUpdate("INSERT INTO tzj VALUES (1, '2026-03-08 06:59:59.5+00'), (2, '2026-03-08 07:00:00+00'), "
+                            + "(3, '1850-01-01 00:00:00+00'), (4, NULL), (5, '9999-12-31 23:59:59.999999+00'), (6, '0001-01-01 00:00:00+00')");
+        } catch (SQLException e) {
+            System.out.println("pgjdbc tz setup " + err(e));
+            return;
+        }
+        for (int i = 1; i <= 6; i++) {
+            try (PreparedStatement p = c.prepareStatement("SELECT z FROM tzj WHERE id = ?")) {
+                p.setLong(1, i);
+                try (ResultSet r = p.executeQuery()) {
+                    r.next();
+                    String st = r.getString(1);
+                    java.sql.Timestamp ts = r.getTimestamp(1);
+                    Object od = r.getObject(1, java.time.OffsetDateTime.class);
+                    System.out.println("pgjdbc tz " + i + " string=" + st + " ts=" + ts + " ms=" + (ts == null ? "-" : ts.getTime() + "/" + ts.getNanos())
+                                       + " odt=" + od);
+                }
+            } catch (Exception e) {
+                System.out.println("pgjdbc tz " + i + " " + err(e));
+            }
+        }
+        try (PreparedStatement p = c.prepareStatement("INSERT INTO tzj VALUES (7, ?)", Statement.RETURN_GENERATED_KEYS)) {
+            p.setTimestamp(1, java.sql.Timestamp.valueOf("2026-11-26 10:11:12.345678"));
+            p.executeUpdate();
+            try (ResultSet k = p.getGeneratedKeys()) {
+                k.next();
+                System.out.println("pgjdbc returning string=" + k.getString(2) + " ts=" + k.getTimestamp(2));
+            }
+        } catch (Exception e) {
+            System.out.println("pgjdbc returning " + err(e));
+        }
+    }
+
     private static void deep1(Connection c) throws SQLException {
         try (Statement s = c.createStatement()) {
             s.executeUpdate("CREATE TABLE jt (id BIGINT PRIMARY KEY, i INTEGER, d DECIMAL(10,2), ts TIMESTAMP, s TEXT)");
@@ -265,6 +397,11 @@ public class PgClient {
             c.setAutoCommit(true);
             System.out.println("pgjdbc valid=" + c.isValid(2));
             if (a.length > 7 && a[7].equals("deep")) deep(c);
+            if (a.length > 7 && a[7].equals("survey")) survey(c);
+            if (a.length > 7 && a[7].equals("tz")) tzcheck(c);
+            if (a.length > 7 && a[7].equals("errors")) {
+                try (Connection c2 = DriverManager.getConnection(url, p)) { errors(c, c2); }
+            }
         }
     }
 }

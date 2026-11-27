@@ -118,10 +118,11 @@ bool imdbs_wait_failed(imdbs *s, uint32_t ms);
 /* D34: why a connection's thread ended (imdbs_counts.ends): never authenticated, its login refused, its client left
  * (EOF or a failed read or write), hung up (POLLHUP, POLLERR), its descriptor not open (POLLNVAL: closed by another),
  * EBADF on a read or write, a protocol error, TERMINATE, send_timeout, copy_idle, the engine gone, a KILL, the stop, a
- * failed poll, idle, a v3 startup's setting refused (N2a slice 3b: admitted, then ended before its first request) */
+ * failed poll, idle, a v3 startup's setting refused (N2a slice 3b: admitted, then ended before its first request), a v3 CancelRequest's
+ * connection (served or not) */
 enum { IMDBS_END_UNAUTH, IMDBS_END_REFUSED, IMDBS_END_LEFT, IMDBS_END_HUP, IMDBS_END_NVAL, IMDBS_END_EBADF, IMDBS_END_PROTOCOL,
        IMDBS_END_TERMINATE, IMDBS_END_SEND, IMDBS_END_COPY_IDLE, IMDBS_END_GONE, IMDBS_END_KILL, IMDBS_END_STOP,
-       IMDBS_END_POLL, IMDBS_END_IDLE, IMDBS_END_STARTUP, IMDBS_END_N };
+       IMDBS_END_POLL, IMDBS_END_IDLE, IMDBS_END_STARTUP, IMDBS_END_CANCEL, IMDBS_END_N };
 typedef struct imdbs_counts {
     uint64_t accepted;     /* connections taken */
     uint64_t logins;       /* authentications accepted */

@@ -7,6 +7,7 @@
 
 #include "../../cli/netres.h"
 #include "../../server/conv.h"
+#include "../../server/pgfe.h"
 #include "../../src/codec.h"
 #include "../../src/db.h"
 #include "../../src/log.h"
@@ -104,7 +105,7 @@ static bool frames_of(const imdb_result *r, size_t target, const char *sql)
         while (ok && next < r->nrows) {
             imdbw_buf_reset(&b);
             uint64_t from = next;
-            if (imdbw_rows_of(r, &cols, &next, target, &b, &ce)) {
+            if (imdbw_rows_of(r, &cols, &next, target, 0, &b, &ce)) {
                 fprintf(stderr, "    %s: ROWS: %s\n", sql, ce.msg);
                 ok = false;
                 break;
@@ -348,7 +349,7 @@ static bool rebuild(const imdb_result *r, size_t target, const imdb_tz *zone, im
         uint64_t next = 0;
         while (ok && next < r->nrows) {
             imdbw_buf_reset(&b);
-            ok = imdbw_rows_of(r, &cols, &next, target, &b, &ce) == 0;
+            ok = imdbw_rows_of(r, &cols, &next, target, 0, &b, &ce) == 0;
             for (size_t at = 0; ok && at < b.len;) {
                 uint32_t len;
                 uint8_t type;
@@ -720,7 +721,7 @@ static void t_conv_alloc(void)
             uint64_t next = 0;
             while (!rc && !b.err && next < r.nrows) {
                 imdbw_buf_reset(&b);
-                rc = imdbw_rows_of(&r, &cols, &next, 512, &b, &ce);
+                rc = imdbw_rows_of(&r, &cols, &next, 512, 0, &b, &ce);
             }
             if (!rc && b.err) rc = b.nomem ? IMDB_ERR_NOMEM : IMDB_ERR_STATE;
         }
@@ -740,12 +741,183 @@ static void t_conv_alloc(void)
     CHECK(imdbw_live_blocks() == live);
 }
 
-const test_case conv_tests[] = {
+/* s88 (J): a buffer's frames walked: each ROWS frame must follow a PGO_TZ (want_tz) or none may (!want_tz); each PGO_TZ's
+ * count its ROWS frame's non-NULL TIMESTAMPTZ values and each offset the cell's tz_off, in order. The bad findings counted */
+static int tz_walk(const imdb_result *r, const imdbw_msg *cols, const imdbw_buf *b, bool want_tz, uint64_t *row, int *ntz)
+{
+    int bad = 0;
+    const uint8_t *tzb = NULL;
+    uint32_t tzn = 0;
+    for (size_t at = 0; at + IMDBW_HEAD <= b->len;) {
+        const uint8_t *h = b->p + at;
+        uint32_t len = (uint32_t)h[0] | (uint32_t)h[1] << 8 | (uint32_t)h[2] << 16 | (uint32_t)h[3] << 24;
+        const uint8_t *body = h + IMDBW_HEAD;
+        if (len < 1 || at + 4 + len > b->len) return bad + 1;
+        if (h[4] == PGO_TZ) {
+            bad += !want_tz || tzb != NULL || len < 5;
+            tzn = len >= 5 ? (uint32_t)body[0] | (uint32_t)body[1] << 8 | (uint32_t)body[2] << 16 | (uint32_t)body[3] << 24 : 0;
+            bad += len != 5u + 4u * tzn;
+            tzb = body + 4, ++*ntz;
+        } else if (h[4] == IMDBW_ROWS) {
+            bad += want_tz && !tzb;
+            imdbw_msg m;
+            memset(&m, 0, sizeof m);
+            imdb_err e = {0};
+            if (imdbw_msg_get(IMDBW_ROWS, body, len - 1, cols, &m, &e)) return bad + 1;
+            imdb_rd rd;
+            imdbw_span_begin(&m.vals, &rd);
+            uint32_t k = 0;
+            for (uint32_t i = 0; i < m.nsets; i++, ++*row)
+                for (uint16_t c = 0; c < cols->ncols; c++) {
+                    imdbw_value v;
+                    if (!imdbw_span_next(&rd, &v)) return bad + 1;
+                    if (v.null || v.type != IMDBW_T_TIMESTAMPTZ) continue;
+                    if (!tzb || k >= tzn) {
+                        bad += want_tz;
+                        continue;
+                    }
+                    const uint8_t *q = tzb + 4 * k++;
+                    int32_t off = (int32_t)((uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24);
+                    bad += off != r->cells[*row * r->ncols + c].tz_off;
+                }
+            bad += tzb && k != tzn;
+            imdbw_msg_free(&m);
+            tzb = NULL, tzn = 0;
+        } else {
+            bad += tzb != NULL;
+        }
+        at += 4 + len;
+    }
+    return bad + (tzb != NULL);
+}
+
+/* s88 (J): imdbw_rows_of with an offsets frame type: every ROWS frame preceded by its PGO_TZ (its count the frame's
+ * non-NULL TIMESTAMPTZ values, each offset its cell's tz_off, in order; NULLs taking none) at every target, a frame of
+ * one row to all in one; none for a result without such a column, none without the type */
+static void t_conv_tz(void)
+{
+    imdb_db *db = open_fresh();
+    CHECK(db);
+    if (!db) return;
+    imdb_result r;
+    static char ins[400 * 80 + 64];
+    size_t o = (size_t)snprintf(ins, sizeof ins, "INSERT INTO tz VALUES ");
+    for (int g = 1; g <= 400; g++) {
+        char z[48];
+        if (g % 7) snprintf(z, sizeof z, "'2026-%02d-%02d %02d:%02d:00+00'", 1 + g % 12, 1 + g % 28, g % 24, g % 60);
+        else snprintf(z, sizeof z, "NULL");
+        o += (size_t)snprintf(ins + o, sizeof ins - o, "%s(%d, %s, 'x')", g > 1 ? ", " : "", g, z);
+    }
+    o += (size_t)snprintf(ins + o, sizeof ins - o, ", (401, '1850-01-01 00:00:00+00', 'x'), (402, '0001-01-01 00:00:00+00', 'x'), "
+                                                  "(403, '9999-12-31 23:59:59.999999+00', 'x')");
+    const char *setup[] = {"CREATE TABLE tz (id INT64 PRIMARY KEY, z TIMESTAMPTZ, t TEXT)", ins, "SET TIME ZONE 'America/New_York'"};
+    bool set = true;
+    for (size_t i = 0; i < 3; i++) {
+        int rc = exec(setup[i], NULL, 0, &r);
+        if (rc) fprintf(stderr, "    setup %zu: %s\n", i, ce.msg), set = false;
+        else imdb_result_free(&r);
+    }
+    static const char *const qs[2] = {"SELECT id, z, t, z AS z2 FROM tz ORDER BY id", "SELECT id, t FROM tz ORDER BY id"};
+    for (int qi = 0; set && qi < 2; qi++) {
+        if (exec(qs[qi], NULL, 0, &r) || r.nrows != 403) {
+            CHECK(false);
+            break;
+        }
+        bool zone = false;
+        for (uint64_t i = 0; qi == 0 && i < r.nrows; i++) zone |= r.cells[i * r.ncols + 1].tz_off == -18000;
+        CHECK(qi || zone); /* (the cells in the session's zone) */
+        static const size_t targets[] = {1, 64, 512, 4096, 1u << 20};
+        for (size_t ti = 0; ti < sizeof targets / sizeof *targets; ti++)
+            for (int with = 0; with < 2; with++) {
+                imdbw_msg cols;
+                imdbw_buf b;
+                imdbw_buf_init(&b);
+                CHECK(imdbw_columns_of(&r, &cols, &ce) == 0);
+                uint64_t next = 0, row = 0;
+                int bad = 0, ntz = 0, calls = 0;
+                while (next < r.nrows && !bad && calls++ < 2000) {
+                    imdbw_buf_reset(&b);
+                    if (imdbw_rows_of(&r, &cols, &next, targets[ti], with ? PGO_TZ : 0, &b, &ce)) bad++;
+                    else bad += tz_walk(&r, &cols, &b, with && qi == 0, &row, &ntz);
+                }
+                if (bad || row != 403 || (with && qi == 0) != (ntz > 0))
+                    fprintf(stderr, "    %s at %zu, %s: %d bad, %llu rows, %d offsets frames\n", qs[qi], targets[ti],
+                            with ? "with" : "without", bad, (unsigned long long)row, ntz);
+                CHECK(!bad && row == 403 && (with && qi == 0) == (ntz > 0));
+                imdbw_msg_free(&cols);
+                imdbw_buf_free(&b);
+            }
+        imdb_result_free(&r);
+    }
+    /* every allocation failed in turn, the offsets on: NOMEM or the answer, no block left, and every byte a call left in
+     * its buffer whole frames, each ROWS after its PGO_TZ (rows_cut: a failure leaves no frame part way) */
+    static uint8_t acc[1u << 20];
+    int failures = 0;
+    for (int with = 0; with < 2; with++)
+    for (int64_t at = 1; set && at < 100000; at++) {
+        if (exec(qs[0], NULL, 0, &r)) {
+            CHECK(false);
+            break;
+        }
+        int64_t live = imdbw_live_blocks();
+        imdbw_msg cols;
+        imdbw_buf b;
+        imdbw_buf_init(&b);
+        size_t an = 0;
+        imdbw_alloc_fail_at(at);
+        int rc = imdbw_columns_of(&r, &cols, &ce);
+        uint64_t next = 0;
+        bool torn = false;
+        while (!rc && next < r.nrows) {
+            imdbw_buf_reset(&b);
+            rc = imdbw_rows_of(&r, &cols, &next, 512, with ? PGO_TZ : 0, &b, &ce);
+            torn |= b.err; /* a failure leaves b at whole frames, its flag cleared (rows_cut): the caller's ERROR follows them */
+            if (!b.err && b.len && an + b.len <= sizeof acc) memcpy(acc + an, b.p, b.len), an += b.len; /* (b.p NULL when empty) */
+        }
+        imdbw_alloc_fail_at(0);
+        uint64_t row = 0;
+        int bad = 0, ntz = 0;
+        imdbw_buf view = {.p = acc, .len = an};
+        if (an) bad = tz_walk(&r, &cols, &view, with, &row, &ntz);
+        imdbw_msg_free(&cols);
+        imdbw_buf_free(&b);
+        bool ok = imdbw_live_blocks() == live && (rc == 0 || rc == IMDB_ERR_NOMEM) && !bad && !torn && (rc || row == 403);
+        if (!ok) fprintf(stderr, "    allocation %lld: rc %d (%s), %d bad, %llu rows%s\n", (long long)at, rc, ce.msg, bad,
+                         (unsigned long long)row, torn ? ", the buffer left failed" : "");
+        CHECK(ok);
+        imdb_result_free(&r);
+        if (rc == 0) break;
+        failures++;
+    }
+    CHECK(failures >= 6);
+    /* an earlier frame torn (b->err set before the call: pg_rows_part writes PGO_FMT and PGO_NOT unchecked): no row
+     * written, the flag kept, the bytes as they were (rows_cut never clears what it did not set) */
+    if (set && exec(qs[0], NULL, 0, &r) == 0) {
+        imdbw_msg cols;
+        imdbw_buf b;
+        imdbw_buf_init(&b);
+        CHECK(imdbw_columns_of(&r, &cols, &ce) == 0);
+        imdbw_put_u32(&b, 7);
+        b.err = true;
+        size_t len0 = b.len;
+        uint64_t next = 0;
+        int rc = imdbw_rows_of(&r, &cols, &next, 512, PGO_TZ, &b, &ce);
+        CHECK(rc != 0 && b.err && b.len == len0 && next == 0);
+        imdbw_msg_free(&cols);
+        imdbw_buf_free(&b);
+        imdb_result_free(&r);
+    }
+    close_fresh(db);
+}
+
+const test_case conv_tests
+[] = {
     {"conv_counts", t_conv_counts},
     {"conv_alloc", t_conv_alloc},
     {"conv_types", t_conv_types},
     {"conv_results", t_conv_results},
     {"conv_params", t_conv_params},
     {"conv_render", t_conv_render},
+    {"conv_tz", t_conv_tz},
 };
 const size_t conv_ntests = sizeof conv_tests / sizeof *conv_tests;

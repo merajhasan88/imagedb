@@ -158,6 +158,31 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
         put_seed(dir, "server", 3, s, w.len + 1);
     }
     imdbw_buf_free(&w);
+    { /* s88 (J): COLUMNS (id, z TIMESTAMPTZ), a PGO_TZ of -05 and +05:30, its ROWS, DONE */
+        imdbw_buf tb;
+        imdbw_buf_init(&tb);
+        imdbw_col zc[2];
+        memset(zc, 0, sizeof zc);
+        snprintf(zc[0].name, sizeof zc[0].name, "id"), zc[0].type = IMDBW_T_INT64;
+        snprintf(zc[1].name, sizeof zc[1].name, "z"), zc[1].type = IMDBW_T_TIMESTAMPTZ;
+        imdbw_msg cm = {.type = IMDBW_COLUMNS, .cols = zc, .ncols = 2};
+        imdbw_msg_put(&tb, &cm, NULL);
+        static const uint8_t tzb[12] = {2, 0, 0, 0, 0xb0, 0xb9, 0xff, 0xff, 0x58, 0x4d, 0, 0};
+        pgfe_put_frame(&tb, PGO_TZ, tzb, sizeof tzb);
+        imdbw_rows rw;
+        imdbw_rows_begin(&rw, &tb, &cm);
+        imdbw_value id = {.type = IMDBW_T_INT64, .i = 1}, z = {.type = IMDBW_T_TIMESTAMPTZ, .i = 1772953199500000LL};
+        imdbw_rows_value(&rw, &id), imdbw_rows_value(&rw, &z), imdbw_rows_value(&rw, &id), imdbw_rows_value(&rw, &z);
+        imdbw_rows_end(&rw);
+        imdbw_msg dn = {.type = IMDBW_DONE, .status = {(const uint8_t *)"SELECT 2", 8}, .count = 2};
+        imdbw_msg_put(&tb, &dn, NULL);
+        if (!tb.err && tb.len + 1 <= sizeof s) {
+            s[0] = 4;
+            memcpy(s + 1, tb.p, tb.len);
+            put_seed(dir, "server-tz", 3, s, tb.len + 1);
+        }
+        imdbw_buf_free(&tb);
+    }
     /* 8: a binary value by each OID with a form (the index into the mode's table, then PostgreSQL's send bytes) */
     static const struct { uint8_t k, n; uint8_t v[20]; } bin[] = {
         {0, 1, {1}},                                         /* bool */
