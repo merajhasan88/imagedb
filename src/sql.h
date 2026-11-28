@@ -228,6 +228,14 @@ int imdb_describe(imdb_session *s, const char *name, imdb_result *res, imdb_para
                   uint16_t *nparams, imdb_err *e);
 /* N (s91): the tests' count of a chain's steps run with rows (a bind-only pass and a describe run none) */
 uint64_t imdb_sql_chain_steps_run(void);
+/* N slice 2a, tests: every join projected (the keep rule run on joins within 64 columns too; reset before each test), and
+ * the joins run projected */
+void imdb_sql_set_join_project(bool on);
+uint64_t imdb_sql_joins_projected(void);
+/* tests: an ADD COLUMN past a live view's 64-column join taken (the history an older binary could leave; reset per test) */
+void imdb_sql_set_add_unchecked(bool on);
+/* tests: a CREATE VIEW past the 64-column join rule taken (the view a forged log could hold; reset per test) */
+void imdb_sql_set_view_unchecked(bool on);
 /* N2a: imdb_prepare with declared types (the extended protocol's Parse): types[i] declares $(i + 1) as a column's type (a
  * DECIMAL's scale, an INT64's width, an ENUM's id now: kept by its name, resolved again at each run as PREPARE's types
  * are); type 0 leaves it to its uses. Each checked: a column type, each field its type's alone; at most IMDB_MAX_PARAMS */

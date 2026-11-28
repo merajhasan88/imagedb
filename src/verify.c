@@ -2123,8 +2123,10 @@ static int verify_engine(imdb_db *db, const vctx *x, imdb_verify_report *rep, im
         if (v_def_hash(ev->def, h, e)) return e->code;
         if (memcmp(h, w->def_hash, 32) != 0)
             return imdb_fail(e, IMDB_ERR_VERIFY, "verify: view %s's definition differs from the log's", w->name);
-        /* its text against the catalog now: what it reads is live, so unchanged since its commit (no ALTER yet) */
-        int rc = imdb_view_rebind(db, ev->def, e);
+        /* its text against the catalog now: what it reads is live; F1's ALTERs keep every name it reads (their RESTRICT),
+         * and an ADD COLUMN is refused past its join's 64 columns, which an older binary's was not: the width rule is
+         * measured at its own commit (replay's), a join grown past 64 since reading projected (N slice 2a) */
+        int rc = imdb_view_rebind_at(db, ev->def, ev->created_at, e);
         if (rc == IMDB_ERR_CORRUPT) {
             char m[sizeof e->msg];
             snprintf(m, sizeof m, "%s", e->msg);

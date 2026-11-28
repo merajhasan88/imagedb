@@ -1328,7 +1328,9 @@ SELECT c.id FROM customers AS c LEFT JOIN orders AS o ON c.id = o.cust WHERE o.i
   the first table's, the second's under RIGHT, refused under FULL; `SELECT *` with
   USING is refused for now). A NULL
   key matches nothing. Qualify a column by its table or its alias (`AS`) when
-  both tables have it. FOR UPDATE with a join is refused. A join's two tables hold at most 64 columns between them.
+  both tables have it. FOR UPDATE with a join is refused. Two tables may hold more than 64 columns together: such a
+  join carries only the columns the statement reads, 64 at most (SELECT * reads every one; a view of such a join is
+  refused, format 1's binders reading 64).
 - Three or more relations (up to 64: tables, views, derived tables, catalog views), joined left to right as written:
   each JOIN's ON may name any relation before it, `FROM a, b, c` takes its WHERE equalities as each step's keys, and a
   comma binds looser than JOIN, as PostgreSQL's (`a, b LEFT JOIN c ON b.x = c.x` is a x (b LEFT JOIN c): its ON may not
@@ -1336,10 +1338,10 @@ SELECT c.id FROM customers AS c LEFT JOIN orders AS o ON c.id = o.cust WHERE o.i
   step holding every relation it names, unless a RIGHT or FULL JOIN follows (then after it), so `a JOIN b JOIN c WHERE
   a.id = 5` joins one row of a. Each step is the two-table join above, its own plan and cross_check's; the rows of the
   steps before the last are held in memory (the statement's memory limit counts them), carrying only the columns the
-  statement reads (at most 64); each step holds those and every column of its new relation, 64 at most, the first
-  step its two relations whole. A column two relations hold is qualified, a USING column too. Not yet: USING past the
-  second relation, LATERAL, EXPLAIN of such a join, a view of three or more relations (format 1's binders read two),
-  UPDATE ... FROM and DELETE ... USING of more than one other table, a join of tables wider than 64 columns together.
+  statement reads (at most 64); each step reads at most 64 of its two sides' columns. A column two relations hold is
+  qualified, a USING column too. Not yet: USING past the second relation, LATERAL, EXPLAIN of such a join, a view of three
+  or more relations or of a join past 64 columns (format 1's binders read two relations of 64), UPDATE ... FROM and
+  DELETE ... USING of more than one other table or of tables past 64 columns together.
 - Both tables are read at one snapshot (AS OF too). Each uses its own index or
   scan for its own WHERE predicates; a predicate on a table a join NULL-extends (LEFT's second,
   RIGHT's first, FULL's both) applies after the join, so the third query lists the customers

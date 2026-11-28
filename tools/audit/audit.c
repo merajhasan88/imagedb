@@ -6626,9 +6626,16 @@ static int floor_seed(int dirfd, state *S, flr *f)
     memcpy(S->s6_lake, f->m.s6, f->m.n6);
     for (uint32_t i = 0; i < f->m.nv; i++) /* P2 S7: F's views, a live one's definition the replay's rules read */
         view_push(S, f->m.v[i].name, f->m.v[i].created_at, f->m.v[i].dropped_at, f->m.v[i].def);
-    for (uint32_t i = 0; i < f->m.nv; i++) /* P2 S7b: each live one's text against F's catalog, as at its own commit (what
-                                          * it names is live and unchanged since: RESTRICT, no ALTER) */
-        if (f->m.v[i].def && view_bind_check(S, f->m.v[i].def, "the floor's manifest")) return -1;
+    /* P2 S7b: each live one's text against F's catalog, as at its own commit (what it names is live and unchanged since:
+     * RESTRICT); N slice 2a: F's catalog is later than these views' commits, so format 1's 64-column join rule (a view's own
+     * commit's) is not asked here: an older binary's ADD COLUMN may have taken a join past it */
+    ab_set_join_width_rule(false);
+    for (uint32_t i = 0; i < f->m.nv; i++)
+        if (f->m.v[i].def && view_bind_check(S, f->m.v[i].def, "the floor's manifest")) {
+            ab_set_join_width_rule(true);
+            return -1;
+        }
+    ab_set_join_width_rule(true);
     if (f->m.nsq) { /* F2a-2: F's sequences, their states at F */
         S->sq = xcalloc(f->m.nsq, sizeof *S->sq);
         memcpy(S->sq, f->m.sq, f->m.nsq * sizeof *S->sq);

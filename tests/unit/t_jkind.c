@@ -791,10 +791,16 @@ static void t_jkind_chain_types(void)
         SOFT(run("INSERT INTO wc (id, c1) VALUES (1, 7)") == 0);
         /* step 2 holds wa.c1, wb.c1, wa.id and wb.id kept and wc's 60: 64 */
         SOFT(!strcmp(csv("SELECT wa.c1, wb.c1, wc.c1 FROM wa JOIN wb ON wa.id = wb.id JOIN wc ON wc.id = wb.id"), "c1,c1,c1\n5,6,7\n"));
-        /* step 2 holds 8 kept (the keep rule carries what the statement reads anywhere: wa.id, step 1's ON, too) and wc's 60: 68 */
-        const char *g = csv("SELECT wa.c1, wa.c2, wa.c3, wa.c4, wa.c5, wb.c1, wc.c1 FROM wa JOIN wb ON wa.id = wb.id JOIN wc ON "
-                            "wc.id = wb.id");
-        bool ok = !strncmp(g, "ERR ", 4) && strstr(g, "its step 2 (wc) holds 68 columns of its two sides, a join at most 64");
+        /* step 2 holds 68 columns whole (wa and wb's 8 kept and wc's 60): N slice 2a projects it, wc carrying the two it reads */
+        SOFT(!strcmp(csv("SELECT wa.c1, wa.c2, wa.c3, wa.c4, wa.c5, wb.c1, wc.c1 FROM wa JOIN wb ON wa.id = wb.id JOIN wc ON "
+                         "wc.id = wb.id"), "c1,c2,c3,c4,c5,c1,c1\n5,,,,,6,7\n"));
+        /* SELECT * reads every column: step 2 the row set's 20 and wc's 60, refused by its step; two tables' 70 likewise */
+        const char *g = csv("SELECT * FROM wa JOIN wb ON wa.id = wb.id JOIN wc ON wc.id = wb.id");
+        bool ok = !strncmp(g, "ERR ", 4) && strstr(g, "its step 2 (wc) reads 80 columns of its two sides, a join at most 64");
+        const char *g2 = csv("SELECT * FROM wa JOIN wc ON wa.id = wc.id");
+        ok = ok && !strncmp(g2, "ERR ", 4) && strstr(g2, "a join reads at most 64 of its two tables' columns: this one reads 70");
+        if (!ok) fprintf(stderr, "    width2: %.200s\n", g2);
+        SOFT(!strcmp(csv("SELECT COUNT(*), MAX(wc.c1) FROM wa JOIN wc ON wa.id = wc.id"), "count,max_c1\n1,7\n"));
         if (!ok) fprintf(stderr, "    width: %.200s\n", g);
         SOFT(ok);
     }
@@ -904,6 +910,178 @@ static void t_jkind_chain_prepared(void)
         bool eq = strncmp(want, "ERR", 3) && !strcmp(body(got), body(want)) && strchr(body(want), '\n');
         if (!eq) fprintf(stderr, "    case %zu: %.200s\n    want: %.200s\n", i, got, want);
         SOFT(eq);
+    }
+    imdb_session_close(&g_s);
+    imdb_close(db);
+}
+
+/* a query's template filled: each "%s" in turn by arg[0..2] (text, never a format) */
+static void wide_sub(char *out, size_t n, const char *tpl, const char *const arg[3])
+{
+    size_t o = 0;
+    int k = 0;
+    for (const char *p = tpl; *p && o + 1 < n; p++) {
+        if (p[0] == '%' && p[1] == 's' && k < 3) {
+            for (const char *a = arg[k++]; *a && o + 1 < n; a++) out[o++] = *a;
+            p++;
+            continue;
+        }
+        out[o++] = *p;
+    }
+    out[o] = 0;
+}
+
+/* N slice 2a: a join of tables holding more than 64 columns together: wl and wr (40 columns each) against nl and nr, which
+ * hold the columns the queries read with the same values. Each query, its tables substituted, answers its twin's rows, in
+ * memory, from the lake and under cross_check (both plans: wr's k indexed, so the index join too), the wide ones projected
+ * and the twins not; a chain of three wide relations, a derived table as a wide side, a correlated subquery reading wr's
+ * columns, every join kind; prepared and described; SELECT * and 65 columns read refused by name; a view of one refused */
+static void t_jkind_wide(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_open_opts op = {.sync = 0};
+    imdb_db *db = NULL;
+    CHECK(imdb_open(dir, &op, &db, &e) == 0);
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    char ddl[1024];
+    int dn = snprintf(ddl, sizeof ddl, "CREATE TABLE wl (id INT64 PRIMARY KEY");
+    for (int i = 1; i < 40 && dn > 0 && (size_t)dn < sizeof ddl; i++) dn += snprintf(ddl + dn, sizeof ddl - (size_t)dn, ", c%d INT64", i);
+    if (dn > 0 && (size_t)dn < sizeof ddl) snprintf(ddl + dn, sizeof ddl - (size_t)dn, ")");
+    SOFT(run(ddl) == 0);
+    dn = snprintf(ddl, sizeof ddl, "CREATE TABLE wr (id INT64 PRIMARY KEY, k INT64");
+    for (int i = 1; i < 39 && dn > 0 && (size_t)dn < sizeof ddl; i++) dn += snprintf(ddl + dn, sizeof ddl - (size_t)dn, ", c%d TEXT", i);
+    if (dn > 0 && (size_t)dn < sizeof ddl) snprintf(ddl + dn, sizeof ddl - (size_t)dn, ")");
+    SOFT(run(ddl) == 0);
+    SOFT(run("CREATE TABLE nl (id INT64 PRIMARY KEY, c1 INT64, c35 INT64, c39 INT64)") == 0);
+    SOFT(run("CREATE TABLE nr (id INT64 PRIMARY KEY, k INT64, c37 TEXT, c38 TEXT)") == 0);
+    SOFT(run("CREATE INDEX wr_k ON wr (k)") == 0 && run("CREATE INDEX nr_k ON nr (k)") == 0);
+    for (int i = 1; i <= 30; i++) {
+        char v35[24], v38[24], q[256];
+        if (i % 5) snprintf(v35, sizeof v35, "%d", (i * 3) % 11);
+        else snprintf(v35, sizeof v35, "NULL");
+        if (i % 6) snprintf(v38, sizeof v38, "'s%d'", (i * 5) % 13);
+        else snprintf(v38, sizeof v38, "NULL");
+        for (int w = 0; w < 2; w++) {
+            snprintf(q, sizeof q, "INSERT INTO %s (id, c1, c35, c39) VALUES (%d, %d, %s, %d)", w ? "nl" : "wl", i, i % 7, v35, i % 4);
+            SOFT(run(q) == 0);
+            snprintf(q, sizeof q, "INSERT INTO %s (id, k, c37, c38) VALUES (%d, %d, 't%d', %s)", w ? "nr" : "wr", 100 + i, i % 9,
+                     i % 3, v38);
+            SOFT(run(q) == 0);
+        }
+    }
+    /* each a template of %s in the order L, R, L (its relations' tables); the twin the same text over nl, nr */
+    static const char *const qs[] = {
+        "SELECT COUNT(*) FROM %s AS L JOIN %s AS R ON L.id = R.k",
+        "SELECT L.id, R.id, R.c38, L.c35 FROM %s AS L JOIN %s AS R ON L.c1 = R.k WHERE R.c38 > 's3' ORDER BY 1, 2",
+        "SELECT L.id, R.id FROM %s AS L LEFT JOIN %s AS R ON R.k = L.c35 ORDER BY 1, 2",
+        "SELECT L.id, R.id FROM %s AS L RIGHT JOIN %s AS R ON R.k = L.c35 AND L.c39 > 1 ORDER BY 1, 2",
+        "SELECT L.id, R.id FROM %s AS L FULL JOIN %s AS R ON R.k = L.c39 + 5 ORDER BY 1, 2",
+        "SELECT R.c37, SUM(L.c35), COUNT(*) FROM %s AS L JOIN %s AS R ON L.c1 = R.k GROUP BY R.c37 ORDER BY 1",
+        "SELECT DISTINCT L.c39, R.c37 FROM %s AS L JOIN %s AS R ON L.c1 = R.k ORDER BY 1, 2",
+        "SELECT L.id, R.id, SUM(L.c35) OVER (ORDER BY L.id, R.id) FROM %s AS L JOIN %s AS R ON L.c1 = R.k AND L.c35 < 5 ORDER BY 1, 2",
+        "SELECT L.id, (SELECT COUNT(*) FROM nr AS z WHERE z.c38 = R.c38) FROM %s AS L JOIN %s AS R ON L.c39 = R.k ORDER BY 1, 2",
+        "SELECT d.id, R.id FROM (SELECT * FROM %s) AS d JOIN %s AS R ON R.k = d.c1 WHERE d.c39 = 2 ORDER BY 1, 2",
+        "SELECT L.id, R.id, L2.id FROM %s AS L JOIN %s AS R ON L.c1 = R.k JOIN %s AS L2 ON L2.c39 = L.c39 AND L2.id < L.id "
+        "WHERE R.c38 IS NOT NULL ORDER BY 1, 2, 3",
+    };
+    static char want[1 << 16], q[1024], qn[1024];
+    for (int pass = 0; pass < 3; pass++) { /* in memory, from the lake, from the lake under cross_check */
+        for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) {
+            static const char *const na[3] = {"nl", "nr", "nl"}, *const wa[3] = {"wl", "wr", "wl"};
+            wide_sub(qn, sizeof qn, qs[i], na);
+            wide_sub(q, sizeof q, qs[i], wa);
+            uint64_t p0 = imdb_sql_joins_projected();
+            bool kn = getenv("IMDB_JOIN_PROJECT") != NULL; /* the twin never projected (a wrong map would agree with itself) */
+            imdb_sql_set_join_project(false);
+            snprintf(want, sizeof want, "%s", csv(qn));
+            imdb_sql_set_join_project(kn);
+            uint64_t p1 = imdb_sql_joins_projected();
+            const char *got = csv(q);
+            uint64_t p2 = imdb_sql_joins_projected();
+            bool ok = strncmp(want, "ERR", 3) && strchr(body(want), '\n') && !strcmp(body(got), body(want)) &&
+                      p1 == p0 && p2 > p1;
+            if (!ok) fprintf(stderr, "    pass %d query %zu: %.200s\n    want: %.200s\n", pass, i, got, want);
+            SOFT(ok);
+        }
+        if (!pass) SOFT(run("CHECKPOINT") == 0);
+        if (pass == 1) SOFT(run("SET cross_check = on") == 0);
+    }
+    SOFT(run("SET cross_check = off") == 0);
+    /* EXPLAIN of a wide two-table join answers (its plan, each side's path), and a view of 40 columns as a wide side gives the
+     * twin's rows, projected */
+    {
+        const char *xg = csv("EXPLAIN SELECT wl.c1, wr.c38 FROM wl JOIN wr ON wl.c1 = wr.k WHERE wl.c35 > 1");
+        SOFT(strncmp(xg, "ERR", 3) && strstr(xg, "join") && strstr(xg, "wl JOIN wr"));
+        if (!strncmp(xg, "ERR", 3)) fprintf(stderr, "    explain: %.200s\n", xg);
+        char vd[1024];
+        int vn = snprintf(vd, sizeof vd, "CREATE VIEW vwl AS SELECT id");
+        for (int i = 1; i < 40 && vn > 0 && (size_t)vn < sizeof vd; i++) vn += snprintf(vd + vn, sizeof vd - (size_t)vn, ", c%d", i);
+        if (vn > 0 && (size_t)vn < sizeof vd) snprintf(vd + vn, sizeof vd - (size_t)vn, " FROM wl");
+        SOFT(run(vd) == 0);
+        snprintf(want, sizeof want, "%s", csv("SELECT L.id, R.c38 FROM nl AS L JOIN nr AS R ON L.c1 = R.k ORDER BY 1, 2"));
+        uint64_t p0 = imdb_sql_joins_projected();
+        const char *vg = csv("SELECT v.id, R.c38 FROM vwl AS v JOIN wr AS R ON v.c1 = R.k ORDER BY 1, 2");
+        SOFT(strncmp(want, "ERR", 3) && strchr(body(want), '\n') && !strcmp(body(vg), body(want)) && imdb_sql_joins_projected() > p0);
+        if (strcmp(body(vg), body(want))) fprintf(stderr, "    view side: %.200s\n    want: %.200s\n", vg, want);
+    }
+    /* prepared and described: the describe's columns the run's, the rows the twin's */
+    SOFT(run("PREPARE wp AS SELECT L.id, R.c38 FROM wl AS L JOIN wr AS R ON L.c1 = R.k WHERE L.c35 >= $1 ORDER BY 1, 2") == 0);
+    imdb_param_desc pd[IMDB_MAX_PARAMS];
+    uint16_t npd = 0;
+    imdb_result dr;
+    imdb_err_clear(&g_e);
+    int drc = imdb_describe(&g_s, "wp", &dr, pd, &npd, &g_e);
+    SOFT(drc == 0 && npd == 1 && pd[0].type == IMDB_T_INT64);
+    if (!drc) {
+        SOFT(dr.ncols == 2 && dr.ctype[0] == IMDB_T_INT64 && dr.ctype[1] == IMDB_T_TEXT);
+        imdb_result_free(&dr);
+    }
+    snprintf(want, sizeof want, "%s", csv("SELECT L.id, R.c38 FROM nl AS L JOIN nr AS R ON L.c1 = R.k WHERE L.c35 >= 4 ORDER BY 1, 2"));
+    SOFT(strncmp(want, "ERR", 3) && !strcmp(body(csv("EXECUTE wp (4)")), body(want)));
+    /* refused by name: SELECT * of two (80), reading 65 columns; a view of such a join (format 1's binders read 64) */
+    const char *g = csv("SELECT * FROM wl JOIN wr ON wl.id = wr.k");
+    SOFT(!strncmp(g, "ERR ", 4) && strstr(g, "a join reads at most 64 of its two tables' columns: this one reads 80"));
+    char many[4096]; /* 39 items (a SELECT holds 64), 26 more columns read in WHERE, the ON's two: 67 read */
+    int mn = snprintf(many, sizeof many, "SELECT wl.c1");
+    for (int i = 2; i < 40 && mn > 0 && (size_t)mn < sizeof many; i++) mn += snprintf(many + mn, sizeof many - (size_t)mn, ", wl.c%d", i);
+    if (mn > 0 && (size_t)mn < sizeof many) mn += snprintf(many + mn, sizeof many - (size_t)mn, " FROM wl JOIN wr ON wl.id = wr.k WHERE wr.c1 IS NULL");
+    for (int i = 2; i < 27 && mn > 0 && (size_t)mn < sizeof many; i++) mn += snprintf(many + mn, sizeof many - (size_t)mn, " OR wr.c%d IS NULL", i);
+    g = csv(many);
+    SOFT(!strncmp(g, "ERR ", 4) && strstr(g, "this one reads 67"));
+    if (strncmp(g, "ERR ", 4) || !strstr(g, "this one reads 67")) fprintf(stderr, "    many: %.200s\n", g);
+    g = csv("CREATE VIEW wv AS SELECT L.id FROM wl AS L JOIN wr AS R ON L.id = R.k");
+    SOFT(!strncmp(g, "ERR ", 4) && strstr(g, "a view's query joins tables of more than 64 columns together"));
+    /* the 13:5x review #1: a view over a view whose join grew past 64 columns after its CREATE (33 + 31, then an ADD): reading
+     * the inner view answers (projected), a view over it is refused by name (expand_view clears deps, never vbind) */
+    {
+        char d1[1024], d2[1024];
+        int n1 = snprintf(d1, sizeof d1, "CREATE TABLE va (id INT64 PRIMARY KEY");
+        for (int i = 1; i < 33 && n1 > 0 && (size_t)n1 < sizeof d1; i++) n1 += snprintf(d1 + n1, sizeof d1 - (size_t)n1, ", a%d INT64", i);
+        if (n1 > 0 && (size_t)n1 < sizeof d1) snprintf(d1 + n1, sizeof d1 - (size_t)n1, ")");
+        int n2 = snprintf(d2, sizeof d2, "CREATE TABLE vb (id INT64 PRIMARY KEY");
+        for (int i = 1; i < 31 && n2 > 0 && (size_t)n2 < sizeof d2; i++) n2 += snprintf(d2 + n2, sizeof d2 - (size_t)n2, ", b%d INT64", i);
+        if (n2 > 0 && (size_t)n2 < sizeof d2) snprintf(d2 + n2, sizeof d2 - (size_t)n2, ")");
+        SOFT(run(d1) == 0 && run(d2) == 0);
+        SOFT(run("INSERT INTO va (id, a1) VALUES (1, 10), (2, 20)") == 0 && run("INSERT INTO vb (id, b1) VALUES (1, 5), (2, 6)") == 0);
+        SOFT(run("CREATE VIEW vi AS SELECT va.id, va.a1, vb.b1 FROM va JOIN vb ON va.id = vb.id") == 0); /* 64: taken */
+        /* 65: refused (the 14:2x finding: a view's join holds 64), taken under the knob as an older binary took it */
+        const char *add = csv("ALTER TABLE vb ADD COLUMN bx INT64");
+        SOFT(!strncmp(add, "ERR ", 4) && strstr(add, "view vi would join tables of more than 64 columns together"));
+        imdb_sql_set_add_unchecked(true);
+        SOFT(run("ALTER TABLE vb ADD COLUMN bx INT64") == 0);
+        imdb_sql_set_add_unchecked(false);
+        SOFT(!strcmp(body(csv("SELECT id, a1, b1 FROM vi ORDER BY id")), "1,10,5\n2,20,6\n"));
+        const char *vo = csv("CREATE VIEW vo AS SELECT id FROM vi");
+        SOFT(!strncmp(vo, "ERR ", 4) && strstr(vo, "a view's query joins tables of more than 64 columns together"));
+        if (strncmp(vo, "ERR ", 4) || !strstr(vo, "joins tables of more than 64")) fprintf(stderr, "    view over a view: %.200s\n", vo);
+        imdb_verify_report vr; /* VERIFY's re-bind against the catalog as it stands: vi read projected, not refused */
+        memset(&vr, 0, sizeof vr);
+        imdb_err_clear(&g_e);
+        SOFT(imdb_verify(db, &vr, &g_e) == 0);
+        if (g_e.code) fprintf(stderr, "    verify: %.200s\n", g_e.msg);
     }
     imdb_session_close(&g_s);
     imdb_close(db);
@@ -1052,5 +1230,6 @@ const test_case jkind_tests[] = {
     {"jkind_chain_types", t_jkind_chain_types},
     {"jkind_chain_reads", t_jkind_chain_reads},
     {"jkind_chain_prepared", t_jkind_chain_prepared},
+    {"jkind_wide", t_jkind_wide},
 };
 const size_t jkind_ntests = sizeof jkind_tests / sizeof *jkind_tests;

@@ -175,6 +175,10 @@ int main(int argc, char **argv)
             imdb_sql_set_sort_noab(false);         /* sortpg: no image (the old path), no in-order pass, the timers */
             imdb_sql_set_sort_topk(0);             /* topk: the top-k where taken */
             imdb_sql_set_sort_nopre(false);
+            imdb_sql_set_add_unchecked(false);
+            imdb_sql_set_view_unchecked(false);
+            imdb_sql_set_join_project(getenv("IMDB_JOIN_PROJECT") != NULL); /* N slice 2a: projected where its tables pass
+                                                   * 64 columns (IMDB_JOIN_PROJECT: every join, the suite on the map) */
             imdb_sql_sort_time(false);
             imdbs_test_reply_hold(0);
             imdbs_test_count_hold(0);

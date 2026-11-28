@@ -226,6 +226,8 @@ typedef struct xctx {
     imdb_xnode *xn;   /* the statement's trees bound (xbind), parallel to st->ex; NULL until one is */
     const sql_stmt *st;
     const sql_stmt *chain_st; /* N (s91): a FROM of three or more relations while its steps run (x->st a step's copy) */
+    const bool *jkeep[2];     /* N slice 2a: a chain step's sides' kept columns (exec_chain's rule; NULL: every one), read and */
+    bool jkeep_set;           /* cleared by exec_join first (one keep computation, never a second walk) */
     bool fb[IMDB_MAX_PREDICATES]; /* WHERE's plain conjuncts that fell back to residuals (falls_back) */
     uint64_t ticks, next_check;   /* rows passed, and the count at the next check (R1: xcheck) */
     uint64_t tested, row_limit;   /* rows tested and SET statement_row_limit (D8 #4: xtested) */
@@ -283,6 +285,10 @@ typedef struct xctx {
     uint8_t vdepth;               /* P2 S7: the views expanded around this run (expand_view: IMDB_MAX_VIEW_DEPTH) */
     struct xdeps *deps;           /* P2 S7: CREATE VIEW's probe and replay's re-bind: the tables and views read */
     const imdb_table *grow_t;     /* an ADD COLUMN's check (alter_add_views): t counted one column wider by every join */
+    uint64_t vat;                 /* N slice 2a: VERIFY's re-bind: the view's commit, where format 1's 64-column join rule is
+                                   * measured (its base tables' columns then); 0: the catalog as it stands (CREATE, replay) */
+    bool vbind;                   /* N slice 2a: inside a view's probe or re-bind (CREATE VIEW, replay, VERIFY), the views it reads
+                                   * too (expand_view clears deps, never this): its joins within format 1's 64 columns */
     xrset *vown[IMDB_MAX_VIEW_REFS]; /* P2 S7: the views this run expanded, each a row set read by its name, */
     struct sql_stmt *vst[IMDB_MAX_VIEW_REFS]; /* its statement parsed from its text (xfree frees both) */
     uint8_t nvown, nvst;
@@ -1124,6 +1130,8 @@ typedef struct xscope {
     imdb_table *t;           /* one table's statement (one_col) */
     imdb_table *const *jt;   /* a join's two (join_col), else NULL */
     uint16_t nc0;            /* a join: side 0's columns, before side 1's */
+    const int16_t (*jmap)[IMDB_MAX_COLS]; /* N slice 2a: a projected join's side column -> its combined position (-1: not
+                                          * carried); NULL: every column, side 1's at nc0 + c */
     bool cols, aggs;         /* columns may be read; aggregates may stand */
     int group_col;           /* grouped: the only column outside an aggregate, else -1 */
     bool in_agg;
@@ -1135,6 +1143,14 @@ typedef struct xscope {
     uint8_t in_key;          /* inside such a subtree: its columns stand */
     bool no_corr;            /* P2 S4b: a correlated subquery is refused here (UPDATE's SET: computed among the writes) */
 } xscope;
+
+/* N slice 2a: a join side's column at its place in the combined row: side 1's at nc0 + c, or a projected join's where the
+ * keep rule carried it; -1: not carried (each binder fails hard: never "not found", which would let the name fall through
+ * to a statement around of the same name) */
+static int jpos(const xscope *sc, int side, int c)
+{
+    return sc->jmap ? sc->jmap[side][c] : side ? sc->nc0 + c : c;
+}
 
 /* P2 S4b: a correlated subquery of a statement: what its bind-only pass found (the enclosing row's columns it reads,
  * its result's one column), the scope it was bound in (the row's layout when it is computed), and its memo: one answer
@@ -1788,7 +1804,8 @@ static int bind_outer(xctx *x, const xscope *sc, uint16_t k, imdb_err *e)
     int c = -1, side = 0;
     if (os->jt) {
         if (join_col(os->st, os->jt, n->qual, n->col, &side, &c, &e2)) c = -1;
-        else c = side ? os->nc0 + c : c;
+        else if ((c = jpos(os, side, c)) < 0) /* N slice 2a */
+            return imdb_fail(e, IMDB_ERR_STATE, "a join's column %s is not carried through it (its keep rule)", n->col);
     } else if (os->t && os->cols) {
         c = one_col(os->st, os->t, n->qual, n->col, &e2);
     }
@@ -1921,7 +1938,8 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
         if (sc->jt) {
             if (join_col(sc->st, sc->jt, n->qual, n->col, &side, &c, e)) return bind_outer(x, sc, k, e); /* P2 S4b */
             cd = &sc->jt[side]->s.cols[c];
-            c = side ? sc->nc0 + c : c;
+            if ((c = jpos(sc, side, c)) < 0) /* N slice 2a */
+                return imdb_fail(e, IMDB_ERR_STATE, "a join's column %s is not carried through it (its keep rule)", n->col);
         } else if ((c = one_col(sc->st, sc->t, n->qual, n->col, e)) < 0) {
             return bind_outer(x, sc, k, e); /* P2 S4b: a column of the statement around this one, or the error */
         } else {
@@ -2066,7 +2084,7 @@ static int col_quiet(const xscope *sc, const sql_expr *n)
 {
     imdb_err se = {0};
     int c, side;
-    if (sc->jt) return join_col(sc->st, sc->jt, n->qual, n->col, &side, &c, &se) ? -1 : side ? sc->nc0 + c : c;
+    if (sc->jt) return join_col(sc->st, sc->jt, n->qual, n->col, &side, &c, &se) ? -1 : jpos(sc, side, c);
     return (c = one_col(sc->st, sc->t, n->qual, n->col, &se)) < 0 ? -1 : c;
 }
 
@@ -2340,7 +2358,7 @@ static bool corr_pred(xctx *x, const sql_stmt *st, uint16_t i, qspec *q)
     int c = -1, side = 0;
     if (os->jt) {
         if (join_col(os->st, os->jt, out->qual, out->col, &side, &c, &e2)) return false;
-        c = side ? os->nc0 + c : c;
+        if ((c = jpos(os, side, c)) < 0) return false; /* N slice 2a: not carried: the binder's hard error decides */
     } else if (!os->t || !os->cols || (c = one_col(os->st, os->t, out->qual, out->col, &e2)) < 0) {
         return false;
     }
@@ -3316,7 +3334,8 @@ static int run_nested(xctx *x, const sql_stmt *in, imdb_result *r, uint8_t mode,
     xctx s = {.ss = x->ss, .db = x->db, .sql = x->sql, .params = x->params, .nparams = x->nparams, .st = in,
               .row_limit = x->row_limit, .deadline_ns = x->deadline_ns, .deadline_ms = x->deadline_ms,
               .deadline_cap = x->deadline_cap, .row_cap = x->row_cap, .checks = x->checks, .ticks = x->ticks,
-              .next_check = x->next_check, .tested = x->tested, .nested = true, .vdepth = x->vdepth, .deps = x->deps, .grow_t = x->grow_t,
+              .next_check = x->next_check, .tested = x->tested, .nested = true, .vdepth = x->vdepth, .deps = x->deps, .grow_t = x->grow_t, .vbind = x->vbind,
+              .vat = x->vat,
               .root = x->root ? x->root : x, .dpar = x->dpar, .ndpar = x->ndpar, .ddecl = x->ddecl};
     s.env.check = xenv_check;
     s.env.subq = xenv_subq;
@@ -6506,15 +6525,20 @@ static int view_text_plain(const sql_stmt *s, imdb_err *e)
 
 /* the bind-only pass over a view's query q (x->sql its text): its result typed, nothing read, the tables and views it
  * names noted in *deps, sorted */
+static bool g_view_unchecked; /* tests: a CREATE VIEW past the 64-column join rule taken (a forged log's view) */
+
 static int view_probe(xctx *x, const sql_stmt *q, imdb_result *pr, xdeps *deps, imdb_err *e)
 {
     if (view_text_plain(q, e)) return e->code;
     memset(deps, 0, sizeof *deps);
     xdeps *deps0 = x->deps;
     uint8_t vd0 = x->vdepth;
+    bool vb0 = x->vbind;
+    x->vbind = !g_view_unchecked; /* N slice 2a (the tests' knob: a view past the rule, as a forged log holds one) */
     x->deps = deps;
     x->vdepth = 1; /* the view itself is a level: a statement reading it expands one deeper than its creation does */
     int rc = run_nested(x, q, pr, NEST_TPROBE, NULL, NULL, NULL, NULL, e);
+    x->vbind = vb0;
     x->vdepth = vd0;
     x->deps = deps0;
     if (rc) return rc;
@@ -7813,7 +7837,7 @@ int imdb_view_names_col(const imdb_db *db, uint32_t table, const char *col, cons
 
 /* a logged view's text bound against the catalog as it stands (grow: a table counted one column wider, an ADD COLUMN's
  * check) */
-static int view_rebind(imdb_db *db, const imdb_viewdef *def, const imdb_table *grow, imdb_err *e)
+static int view_rebind(imdb_db *db, const imdb_viewdef *def, const imdb_table *grow, uint64_t at, imdb_err *e)
 {
     imdb_session ss;
     imdb_session_init(&ss, db);
@@ -7827,7 +7851,7 @@ static int view_rebind(imdb_db *db, const imdb_viewdef *def, const imdb_table *g
                                                             : imdb_fail(e, IMDB_ERR_CORRUPT, "view %u: its text does not parse",
                                                                         def->id);
     }
-    xctx x = {.ss = &ss, .db = db, .sql = def->text, .st = vs, .grow_t = grow};
+    xctx x = {.ss = &ss, .db = db, .sql = def->text, .st = vs, .grow_t = grow, .vat = at};
     imdb_result pr;
     imdb_result_init(&pr);
     xdeps *deps = xalloc(&x, sizeof *deps, e);
@@ -7854,7 +7878,12 @@ static int view_rebind(imdb_db *db, const imdb_viewdef *def, const imdb_table *g
     return rc;
 }
 
-int imdb_view_rebind(imdb_db *db, const imdb_viewdef *def, imdb_err *e) { return view_rebind(db, def, NULL, e); }
+int imdb_view_rebind(imdb_db *db, const imdb_viewdef *def, imdb_err *e) { return view_rebind(db, def, NULL, 0, e); }
+int imdb_view_rebind_at(imdb_db *db, const imdb_viewdef *def, uint64_t at, imdb_err *e) { return view_rebind(db, def, NULL, at, e); }
+
+static bool g_add_unchecked; /* tests: an ADD COLUMN past a view's 64-column join taken (an older binary's history) */
+void imdb_sql_set_view_unchecked(bool on) { g_view_unchecked = on; }
+void imdb_sql_set_add_unchecked(bool on) { g_add_unchecked = on; }
 
 /* the width rule's refusal in a probe's words (the 64-column join: a two-table join's limit, a view's rule) */
 static bool width_refused(const imdb_err *pe)
@@ -7869,14 +7898,15 @@ static bool width_refused(const imdb_err *pe)
  * other ADD); a probe's allocation failure fails the ADD (closed); any other refusal is not this rule's */
 int imdb_view_add_check(imdb_db *db, const imdb_table *t, imdb_err *e)
 {
+    if (g_add_unchecked) return IMDB_OK; /* tests: an older binary's ADD */
     for (uint32_t i = 0; i < db->nviews; i++) {
         const imdb_view *v = &db->views[i];
         if (v->dropped_at || !v->def) continue;
         imdb_err pg = {0}, pp = {0};
-        int rg = view_rebind(db, v->def, t, &pg);
+        int rg = view_rebind(db, v->def, t, 0, &pg);
         if (rg == IMDB_ERR_NOMEM) return imdb_fail(e, IMDB_ERR_NOMEM, "ALTER TABLE %s ADD COLUMN: view %s: %s", t->s.name, v->name, pg.msg);
         if (!rg || !width_refused(&pg)) continue;
-        int rp = view_rebind(db, v->def, NULL, &pp);
+        int rp = view_rebind(db, v->def, NULL, 0, &pp);
         if (rp == IMDB_ERR_NOMEM) return imdb_fail(e, IMDB_ERR_NOMEM, "ALTER TABLE %s ADD COLUMN: view %s: %s", t->s.name, v->name, pp.msg);
         if (rp && width_refused(&pp)) continue; /* past it already: not this ADD's */
         return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "ALTER TABLE %s ADD COLUMN: view %s would join tables of more than %u "
@@ -7948,6 +7978,10 @@ typedef struct jctx {
     imdb_value nulls0[IMDB_MAX_COLS]; /* P2 S3: side 0 NULL-extended (RIGHT, FULL) */
     qspec post0;                 /* P2 S3: WHERE on side 0 when side 1 is kept, applied to joined rows */
     uint16_t nc[2];
+    bool proj;                        /* N slice 2a: the combined row carries the kept columns alone (past 64 together) */
+    uint16_t m[2];                    /* each side's columns in the combined row (nc[] unless proj) */
+    uint16_t kc[2][IMDB_MAX_COLS];    /* each side's carried columns in column order (identity unless proj) */
+    int16_t jmap[2][IMDB_MAX_COLS];   /* a side's column at its combined position, -1 not carried */
     bool left;
     qspec post;                  /* LEFT: WHERE on side 1, applied to joined rows (np 0: none) */
     int build;                   /* the side hashed; the other probes it */
@@ -8016,6 +8050,24 @@ static int join_rowkey(jctx *j, int side, const imdb_value *vals, imdb_value *k,
     return 1;
 }
 
+/* N slice 2a: the joined row from its two sides' rows (each in its own columns): side 0's carried columns, then side 1's */
+static void join_cv(const jctx *j, imdb_value *cv, const imdb_value *a, const imdb_value *b)
+{
+    if (!j->proj) {
+        memcpy(cv, a, j->nc[0] * sizeof *cv);
+        memcpy(cv + j->nc[0], b, j->nc[1] * sizeof *cv);
+        return;
+    }
+    for (uint16_t i = 0; i < j->m[0]; i++) cv[i] = a[j->kc[0][i]];
+    for (uint16_t i = 0; i < j->m[1]; i++) cv[j->m[0] + i] = b[j->kc[1][i]];
+}
+
+/* a side's column at its combined position (jpos's, for jctx's users), -1 not carried */
+static int jposj(const jctx *j, int side, int c)
+{
+    return j->proj ? j->jmap[side][c] : side ? j->nc[0] + c : c;
+}
+
 /* P2 S3: ON's other conditions on a candidate pair (side 0's row a, side 1's b): its key pairs past the first (plan C
  * probes by that one alone; equal and not NULL), then its other conditions, each TRUE (UNKNOWN fails, as in WHERE) */
 static int join_on(jctx *j, const imdb_value *a, const imdb_value *b, bool *ok, imdb_err *e)
@@ -8030,8 +8082,7 @@ static int join_on(jctx *j, const imdb_value *a, const imdb_value *b, bool *ok, 
     }
     if (!j->nonc) return IMDB_OK;
     imdb_value cv[IMDB_MAX_COLS];
-    memcpy(cv, a, j->nc[0] * sizeof *cv);
-    memcpy(cv + j->nc[0], b, j->nc[1] * sizeof *cv);
+    join_cv(j, cv, a, b);
     xctx *x = j->x;
     imdb_xmark m = imdb_xarena_mark(&x->arena);
     for (uint16_t i = 0; i < j->nonc && *ok; i++) {
@@ -8090,30 +8141,33 @@ static void join_free(jctx *j)
  * with side 1 built, the post-join filter's. Kept pairs read none: the result fetches its rows. */
 static void join_need(jctx *j)
 {
-    bool use[IMDB_MAX_COLS] = {false};
-    int off = j->build ? j->nc[0] : 0, n = j->nc[j->build];
+    bool use[IMDB_MAX_COLS] = {false}; /* the build side's columns */
+    bool usep[IMDB_MAX_COLS] = {false}; /* N slice 2a: its combined positions (off + q), each carried column's */
+    int off = j->build ? j->m[0] : 0, n = j->m[j->build];
     const sql_stmt *st = j->x->st;
     if (!j->rows) {
         const sink *k = j->out;
         for (uint16_t i = 0; i < k->st->nitems; i++) {
-            if (k->item_col[i] >= off && k->item_col[i] < off + n) use[k->item_col[i] - off] = true;
-            x_cols(st, j->x, st->items[i].expr, use, off, n);
+            if (k->item_col[i] >= off && k->item_col[i] < off + n) usep[k->item_col[i] - off] = true;
+            x_cols(st, j->x, st->items[i].expr, usep, off, n);
         }
-        if (k->mode == SINK_GROUP && k->gcol >= off && k->gcol < off + n) use[k->gcol - off] = true;
-        for (uint8_t g = 0; g < k->ngk; g++) x_cols(st, j->x, k->gk_ex[g], use, off, n); /* P2 S2: every key's columns */
-        x_cols(st, j->x, st->having, use, off, n); /* HAVING's aggregates (1e) and ORDER BY's (1d) read it too */
+        if (k->mode == SINK_GROUP && k->gcol >= off && k->gcol < off + n) usep[k->gcol - off] = true;
+        for (uint8_t g = 0; g < k->ngk; g++) x_cols(st, j->x, k->gk_ex[g], usep, off, n); /* P2 S2: every key's columns */
+        x_cols(st, j->x, st->having, usep, off, n); /* HAVING's aggregates (1e) and ORDER BY's (1d) read it too */
         for (uint8_t o = 0; o < st->norder; o++)
-            if (!st->ord_pos[o]) x_cols(st, j->x, st->ord_ex[o], use, off, n);
+            if (!st->ord_pos[o]) x_cols(st, j->x, st->ord_ex[o], usep, off, n);
     }
     for (uint16_t i = 0; i < j->nresid; i++) { /* the trees in WHERE read the joined row, kept pairs' too */
-        x_cols(st, j->x, cmp_root(&st->where[j->resid[i]]), use, off, n);
+        x_cols(st, j->x, cmp_root(&st->where[j->resid[i]]), usep, off, n);
     }
+    for (uint16_t i = 0; i < j->nonc; i++) x_cols(st, j->x, j->onc[i], usep, off, n); /* ON's other conditions */
+    for (int q = 0; q < n; q++) /* N slice 2a: identity unless the join is projected */
+        if (usep[q]) use[j->kc[j->build][q]] = true;
     for (uint16_t i = 0; j->build == 1 && i < j->post.np; i++) use[j->post.p[i].col] = true;
     for (uint16_t i = 0; j->build == 0 && i < j->post0.np; i++) use[j->post0.p[i].col] = true; /* P2 S3 */
-    for (uint16_t i = 0; i < j->nonc; i++) x_cols(st, j->x, j->onc[i], use, off, n); /* ON's other conditions */
     for (uint8_t i = 1; i < j->nkey; i++) use[j->keys[j->build][i]] = true; /* its pairs past the first (join_on) */
     j->nneed = 0;
-    for (int c = 0; c < n; c++)
+    for (int c = 0; c < j->nc[j->build]; c++)
         if (use[c]) j->need[j->nneed++] = (uint16_t)c;
 }
 
@@ -8163,10 +8217,7 @@ static void join_emit(sink *k, uint64_t va, uint64_t vb, const imdb_value *a, co
     if (j->post.never || (j->post.np && !preds_ok(&j->post, b))) return;
     if (j->post0.never || (j->post0.np && !preds_ok(&j->post0, a))) return; /* P2 S3: side 0's under RIGHT, FULL */
     imdb_value cv[IMDB_MAX_COLS];
-    if (!j->rows || j->nresid) {
-        memcpy(cv, a, j->nc[0] * sizeof *cv);
-        memcpy(cv + j->nc[0], b, j->nc[1] * sizeof *cv);
-    }
+    if (!j->rows || j->nresid) join_cv(j, cv, a, b);
     if (j->nresid) { /* WHERE's trees, after the join as SQL says, for kept pairs as for aggregates */
         bool ok;
         if (resid_ok(j->x, j->x->st, j->resid, j->nresid, cv, &ok, k->e)) { /* a side's sink has no st */
@@ -8676,13 +8727,14 @@ static int plan_join_sink(xctx *x, const sql_stmt *st, jctx *j, sink *k, imdb_er
     int side, c, gcol = -1;
     if (st->has_group && st->group_col[0]) {
         if (join_col(st, j->t, st->group_qual, st->group_col, &side, &c, e)) return e->code;
-        gcol = side ? j->nc[0] + c : c;
+        if ((gcol = jposj(j, side, c)) < 0) /* N slice 2a */
+            return imdb_fail(e, IMDB_ERR_STATE, "a join's column %s is not carried through it (its keep rule)", st->group_col);
     }
     bool any_agg = false, any_plain = st->star; /* every column of *, plain: an aggregate in HAVING or ORDER BY is mixing */
-    xscope si = {.st = st, .s = &j->ct->s, .jt = j->t, .nc0 = j->nc[0], .cols = true, .aggs = true, .group_col = gcol,
+    xscope si = {.st = st, .s = &j->ct->s, .jt = j->t, .nc0 = j->nc[0], .jmap = j->proj ? j->jmap : NULL, .cols = true, .aggs = true, .group_col = gcol,
                  .agg_nodes = k->xa_node};
     if (st->has_group && !st->group_col[0]) { /* P2 S2 */
-        xscope sj = {.st = st, .s = &j->ct->s, .jt = j->t, .nc0 = j->nc[0], .cols = true, .group_col = -1};
+        xscope sj = {.st = st, .s = &j->ct->s, .jt = j->t, .nc0 = j->nc[0], .jmap = j->proj ? j->jmap : NULL, .cols = true, .group_col = -1};
         if (bind_keys(x, st, k, &sj, &si, e)) return e->code;
     }
     for (uint16_t i = 0; i < st->nitems; i++) {
@@ -8697,7 +8749,9 @@ static int plan_join_sink(xctx *x, const sql_stmt *st, jctx *j, sink *k, imdb_er
             continue;
         }
         if (join_col(st, j->t, it->qual, it->col, &side, &c, e)) return e->code;
-        int cc = side ? j->nc[0] + c : c;
+        int cc = jposj(j, side, c);
+        if (cc < 0) /* N slice 2a */
+            return imdb_fail(e, IMDB_ERR_STATE, "a join's column %s is not carried through it (its keep rule)", it->col);
         k->item_col[i] = cc;
         if (it->agg == AGG_NONE) {
             any_plain = true;
@@ -8714,7 +8768,7 @@ static int plan_join_sink(xctx *x, const sql_stmt *st, jctx *j, sink *k, imdb_er
         }
     }
     if (bind_having(x, st, k, &si, &any_agg, &any_plain, e) ||
-        bind_order(x, st, k, &si, st->star ? (uint16_t)(j->nc[0] + j->nc[1]) : st->nitems, &any_agg, &any_plain, e) ||
+        bind_order(x, st, k, &si, st->star ? (uint16_t)(j->m[0] + j->m[1]) : st->nitems, &any_agg, &any_plain, e) ||
         iv_items_ok(x, st, k, &j->ct->s, e)) /* F3f */
         return e->code;
     if (alloc_xa(x, k, &si, e)) return e->code;
@@ -8757,6 +8811,16 @@ static int cmp_jkeyed(const void *a, const void *b)
 /* pair i's joined row into cv: side 0's columns, then side 1's (NULL-extended where nothing matched) */
 static int join_pair(xctx *x, jctx *j, const jkeyed *p, imdb_value *cv, imdb_err *e)
 {
+    if (j->proj) { /* N slice 2a: each side's row whole, then its carried columns */
+        imdb_value ra[IMDB_MAX_COLS], rb[IMDB_MAX_COLS];
+        const imdb_value *a = j->nulls0, *b = j->nulls;
+        if (p->va != IMDB_NONE && fetch_row(x, j->t[0], p->va, ra, e)) return e->code;
+        if (p->va != IMDB_NONE) a = ra;
+        if (p->vb != IMDB_NONE && fetch_row(x, j->t[1], p->vb, rb, e)) return e->code;
+        if (p->vb != IMDB_NONE) b = rb;
+        join_cv(j, cv, a, b);
+        return IMDB_OK;
+    }
     if (p->va == IMDB_NONE) memcpy(cv, j->nulls0, j->nc[0] * sizeof *cv); /* P2 S3: RIGHT, FULL */
     else if (fetch_row(x, j->t[0], p->va, cv, e)) return e->code;
     if (p->vb == IMDB_NONE) memcpy(cv + j->nc[0], j->nulls, j->nc[1] * sizeof *cv);
@@ -8767,7 +8831,7 @@ static int join_pair(xctx *x, jctx *j, const jkeyed *p, imdb_value *cv, imdb_err
 static int join_materialize(xctx *x, const sql_stmt *st, jctx *j, sink *k, imdb_result *r, imdb_err *e)
 {
     if (!j->rows) return materialize(x, st, j->ct, k, r, e);
-    uint16_t nc = st->star ? (uint16_t)(j->nc[0] + j->nc[1]) : st->nitems;
+    uint16_t nc = st->star ? (uint16_t)(j->m[0] + j->m[1]) : st->nitems;
     res_cols(r, nc);
     for (uint16_t i = 0; i < nc; i++) col_name(x, st, &j->ct->s, i, r->names[i], sizeof r->names[i]);
     col_types(x, st, k, &j->ct->s, r); /* P2 S4 */
@@ -9176,17 +9240,133 @@ static int join_on_split(jctx *j, const sql_stmt *st, uint16_t k, imdb_err *e)
     return IMDB_OK;
 }
 
+static bool g_join_project;       /* N slice 2a, tests: every join projected (its keep rule run on joins within 64 too) */
+static uint64_t g_joins_projected; /* joins run projected (a bind-only pass and a describe too) */
+void imdb_sql_set_join_project(bool on) { g_join_project = on; }
+uint64_t imdb_sql_joins_projected(void) { return __atomic_load_n(&g_joins_projected, __ATOMIC_RELAXED); }
+
+/* ---- N (s91): the keep rule: the columns a statement reads of each relation of its FROM (a chain's steps; N slice 2a: a
+ * join past 64 columns together) ------------------------------------------------------------------------------------- */
+
+typedef struct chain_rel {
+    const char *name;      /* its range name: the alias, else the table's (a derived SELECT's its name) */
+    const char *table, *alias;
+    imdb_table *t;
+    uint8_t kind;          /* its join to the relations before it (relation 0: none) */
+    uint16_t on_ex;
+    uint8_t item0;         /* its comma item's first relation */
+    bool keep[IMDB_MAX_COLS]; /* its columns the statement reads */
+} chain_rel;
+
+/* the relations a column reference may name: its qualifier's, or each one holding the name; none: every relation (the
+ * final bind's error is the one to give, never a step's) */
+static uint64_t chain_col_mask(const chain_rel *rel, uint8_t n, const char *qual, const char *col)
+{
+    uint64_t m = 0;
+    for (uint8_t i = 0; i < n; i++)
+        if (qual[0] ? !strcmp(qual, rel[i].name) : imdb_schema_col(&rel[i].t->s, col) >= 0) m |= 1ull << i;
+    return m ? m : ~0ull;
+}
+
+/* the relations a tree reads; a nested SELECT or a window anywhere in it: every relation (never pushed) */
+static void chain_refs(const sql_stmt *st, uint16_t k, const chain_rel *rel, uint8_t n, uint64_t *m)
+{
+    if (!k) return;
+    const sql_expr *x = &st->ex[k];
+    if (x->op == EX_COL) {
+        *m |= chain_col_mask(rel, n, x->qual, x->col);
+        return;
+    }
+    if (x->op == EX_SUBQ || x->op == EX_WIN) {
+        *m = ~0ull;
+        return;
+    }
+    chain_refs(st, x->l, rel, n, m); /* height-bounded */
+    chain_refs(st, x->r, rel, n, m);
+    chain_refs(st, x->x3, rel, n, m);
+}
+
+/* a column reference kept: its qualifier's relation's column, or every relation's of that name */
+static void chain_keep(chain_rel *rel, uint8_t n, const char *qual, const char *col)
+{
+    if (!col[0]) return;
+    for (uint8_t i = 0; i < n; i++) {
+        if (qual[0] && strcmp(qual, rel[i].name)) continue;
+        int c = imdb_schema_col(&rel[i].t->s, col);
+        if (c >= 0) rel[i].keep[c] = true;
+    }
+}
+
+/* every column reference of a statement and its nested SELECTs (correlated ones read it), conservatively: every node */
+static void chain_keep_stmt(const sql_stmt *s, chain_rel *rel, uint8_t n)
+{
+    for (uint16_t k = 1; k <= s->nex; k++) /* (nodes 1 to nex: ex_new's ++nex) */
+        if (s->ex[k].op == EX_COL) chain_keep(rel, n, s->ex[k].qual, s->ex[k].col);
+    for (uint16_t i = 0; i < s->nitems; i++) chain_keep(rel, n, s->items[i].qual, s->items[i].col);
+    for (uint16_t i = 0; i < s->nwhere; i++) chain_keep(rel, n, s->where[i].qual, s->where[i].col);
+    chain_keep(rel, n, s->group_qual, s->group_col);
+    for (uint8_t u = 0; u < s->nusing; u++) chain_keep(rel, n, "", s->using_col[u]);
+    for (uint8_t i = 0; i < s->nsub; i++)
+        if (s->sub[i]) chain_keep_stmt(s->sub[i], rel, n);
+}
+
 static int exec_join(xctx *x, const sql_stmt *st, imdb_result *r, xplain *xp, imdb_err *e)
 {
+    /* N slice 2a: a chain step's sides' kept columns (exec_chain's rule), taken first and cleared (a nested statement runs
+     * in its own context; one keep computation) */
+    const bool *ck[2] = {x->jkeep[0], x->jkeep[1]};
+    bool chained = x->jkeep_set;
+    x->jkeep[0] = x->jkeep[1] = NULL;
+    x->jkeep_set = false;
     imdb_table *t[2]; /* each at the read point (1f: a table dropped since, for AS OF before the drop) */
     if (read_table(x, st, st->table, &t[0], e) || read_table(x, st, st->table2, &t[1], e)) return e->code;
     if (st->nusing && st->star) /* P2 S3 */
         return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "SELECT * with USING: name the columns (the merged column of * is a later step)");
     if (strcmp(st->alias[0] ? st->alias : st->table, st->alias2[0] ? st->alias2 : st->table2) == 0)
         return imdb_fail(e, IMDB_ERR_INVALID, "the two sides of a join need two names: give one an alias (AS)");
-    if ((unsigned)t[0]->s.ncols + t[1]->s.ncols + (x->grow_t && t[0] == x->grow_t) + (x->grow_t && t[1] == x->grow_t) >
-        IMDB_MAX_COLS) /* (an ADD COLUMN's check counts its table one wider: alter_add_views) */
-        return imdb_fail(e, IMDB_ERR_LIMIT, "a join reads at most %u columns of its two tables", IMDB_MAX_COLS);
+    /* N slice 2a: past 64 columns together (or the tests' knob), the combined row carries the columns the statement reads
+     * (the keep rule: a chain step's from exec_chain, else chain_keep_stmt over this statement; a side none of whose columns
+     * is read keeps its first), side 0's then side 1's in column order; within 64 every column, side 1's at nc[0] + c. A
+     * view's probe and re-bind refuse it by name: format 1's binders read 64 (a view of such a join is a format step) */
+    bool wide = (unsigned)t[0]->s.ncols + t[1]->s.ncols + (x->grow_t && t[0] == x->grow_t) + (x->grow_t && t[1] == x->grow_t) >
+                IMDB_MAX_COLS; /* (an ADD COLUMN's check counts its table one wider: alter_add_views) */
+    if (x->vbind && (wide || x->vat)) { /* (a view inside it too: expand_view clears deps, never vbind) */
+        /* VERIFY's re-bind measures it at the view's commit whatever the catalog holds now: replay's rule (a view past it then
+         * refused though DROP COLUMNs since brought it within 64; a join an older binary's ADD grew since reads projected) */
+        unsigned then = IMDB_MAX_COLS + 1u;
+        if (x->vat) {
+            const imdb_sver *v0 = imdb_sver_at(t[0], x->vat), *v1 = imdb_sver_at(t[1], x->vat);
+            then = (unsigned)(v0 ? v0->s.ncols : t[0]->s.ncols) + (v1 ? v1->s.ncols : t[1]->s.ncols);
+        }
+        if (then > IMDB_MAX_COLS)
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a view's query joins tables of more than %u columns together (format 1's "
+                             "binders read %u)", IMDB_MAX_COLS, IMDB_MAX_COLS);
+    }
+    bool proj = wide || g_join_project;
+    chain_rel *jr = NULL;
+    if (proj && !chained) {
+        if (!(jr = xalloc(x, 2 * sizeof *jr, e))) return e->code;
+        memset(jr, 0, 2 * sizeof *jr);
+        jr[0].name = st->alias[0] ? st->alias : st->table, jr[0].t = t[0];
+        jr[1].name = st->alias2[0] ? st->alias2 : st->table2, jr[1].t = t[1];
+        if (st->star)
+            for (int s = 0; s < 2; s++)
+                for (uint16_t c = 0; c < t[s]->s.ncols; c++) jr[s].keep[c] = true;
+        else
+            chain_keep_stmt(st, jr, 2);
+        for (int s = 0; s < 2; s++) {
+            bool any = false;
+            for (uint16_t c = 0; c < t[s]->s.ncols; c++) any |= jr[s].keep[c];
+            if (!any && t[s]->s.ncols) jr[s].keep[0] = true;
+        }
+        ck[0] = jr[0].keep, ck[1] = jr[1].keep;
+    }
+    uint16_t m0 = 0, m1 = 0;
+    for (uint16_t c = 0; c < t[0]->s.ncols; c++) m0 += !proj || !ck[0] || ck[0][c];
+    for (uint16_t c = 0; c < t[1]->s.ncols; c++) m1 += !proj || !ck[1] || ck[1][c];
+    if ((unsigned)m0 + m1 > IMDB_MAX_COLS)
+        return imdb_fail(e, IMDB_ERR_LIMIT, "a join reads at most %u of its two tables\x27 columns: this one reads %u (name the "
+                         "columns it reads, not *)", IMDB_MAX_COLS, (unsigned)m0 + m1);
     jctx *j = imdb_alloc(sizeof *j, e);
     if (!j) return e->code;
     int rc = IMDB_OK;
@@ -9195,6 +9375,16 @@ static int exec_join(xctx *x, const sql_stmt *st, imdb_result *r, xplain *xp, im
     j->t[1] = t[1];
     j->nc[0] = t[0]->s.ncols;
     j->nc[1] = t[1]->s.ncols;
+    j->proj = proj;
+    for (int s = 0; s < 2; s++) { /* the map (identity unless projected) */
+        j->m[s] = 0;
+        for (uint16_t c = 0; c < j->nc[s]; c++) {
+            j->jmap[s][c] = -1;
+            if (!proj || !ck[s] || ck[s][c]) j->kc[s][j->m[s]++] = c;
+        }
+        for (uint16_t i = 0; i < j->m[s]; i++) j->jmap[s][j->kc[s][i]] = (int16_t)((s ? j->m[0] : 0) + i);
+    }
+    if (proj) __atomic_add_fetch(&g_joins_projected, 1, __ATOMIC_RELAXED);
     j->left = st->join_left;
     j->keep[0] = st->join_kind == SQL_JOIN_LEFT || st->join_kind == SQL_JOIN_FULL; /* P2 S3 */
     j->keep[1] = st->join_kind == SQL_JOIN_RIGHT || st->join_kind == SQL_JOIN_FULL;
@@ -9202,15 +9392,17 @@ static int exec_join(xctx *x, const sql_stmt *st, imdb_result *r, xplain *xp, im
         imdb_free(j);
         return e->code;
     }
-    j->ct->s.ncols = (uint16_t)(j->nc[0] + j->nc[1]);
-    memcpy(j->ct->s.cols, t[0]->s.cols, j->nc[0] * sizeof *t[0]->s.cols);
-    memcpy(j->ct->s.cols + j->nc[0], t[1]->s.cols, j->nc[1] * sizeof *t[1]->s.cols);
-    for (int s = 0; s < 2; s++) /* a side's columns are NULL where the other is kept and nothing matched */
-        if (j->keep[1 - s])
-            for (uint16_t c = 0; c < j->nc[s]; c++) j->ct->s.cols[(s ? j->nc[0] : 0) + c].flags |= IMDB_COL_NULLABLE;
+    j->ct->s.ncols = (uint16_t)(j->m[0] + j->m[1]); /* N slice 2a: the carried columns (every one unless projected) */
+    for (int s = 0; s < 2; s++)
+        for (uint16_t i = 0; i < j->m[s]; i++) {
+            imdb_column *cd = &j->ct->s.cols[(s ? j->m[0] : 0) + i];
+            *cd = t[s]->s.cols[j->kc[s][i]];
+            if (j->keep[1 - s]) cd->flags |= IMDB_COL_NULLABLE; /* NULL where the other side is kept and nothing matched */
+        }
     snprintf(j->ct->s.name, sizeof j->ct->s.name, "%s", t[0]->s.name);
     const chain_table *chs = chain_of(t[0]); /* N (s91): a chain's side: its columns' own names */
-    for (uint16_t c = 0; chs && c < j->nc[0]; c++) snprintf(j->ct->s.cols[c].name, sizeof j->ct->s.cols[c].name, "%s", chs->col[c]);
+    for (uint16_t i = 0; chs && i < j->m[0]; i++)
+        snprintf(j->ct->s.cols[i].name, sizeof j->ct->s.cols[i].name, "%s", chs->col[j->kc[0][i]]);
     for (uint16_t c = 0; c < j->nc[1]; c++)
         j->nulls[c] = (imdb_value){.type = t[1]->s.cols[c].type, .scale = t[1]->s.cols[c].scale, .null = true};
     for (uint16_t c = 0; c < j->nc[0]; c++) /* P2 S3 */
@@ -9295,7 +9487,7 @@ static int exec_join(xctx *x, const sql_stmt *st, imdb_result *r, xplain *xp, im
             }
         }
     }
-    xscope sc = {.st = st, .s = &j->ct->s, .jt = t, .nc0 = j->nc[0], .cols = true, .group_col = -1};
+    xscope sc = {.st = st, .s = &j->ct->s, .jt = t, .nc0 = j->nc[0], .jmap = j->proj ? j->jmap : NULL, .cols = true, .group_col = -1};
     if (!rc && bind_resid(x, &sc, j->resid, &j->nresid, e)) rc = e->code;
     for (uint16_t i = 0; !rc && i < j->nonc; i++) { /* P2 S3: ON's conditions on the joined row */
         if (xnodes(x, st, e) || xbind(x, &sc, j->onc[i], e)) rc = e->code;
@@ -10395,68 +10587,6 @@ static int exec_window(xctx *x, const sql_stmt *st, imdb_result *r, struct xplai
 
 /* ---- N (s91): a FROM of three or more relations (IMPL.md, NWAY.md 17-18) ---------------------------------------------- */
 
-typedef struct chain_rel {
-    const char *name;      /* its range name: the alias, else the table's (a derived SELECT's its name) */
-    const char *table, *alias;
-    imdb_table *t;
-    uint8_t kind;          /* its join to the relations before it (relation 0: none) */
-    uint16_t on_ex;
-    uint8_t item0;         /* its comma item's first relation */
-    bool keep[IMDB_MAX_COLS]; /* its columns the statement reads */
-} chain_rel;
-
-/* the relations a column reference may name: its qualifier's, or each one holding the name; none: every relation (the
- * final bind's error is the one to give, never a step's) */
-static uint64_t chain_col_mask(const chain_rel *rel, uint8_t n, const char *qual, const char *col)
-{
-    uint64_t m = 0;
-    for (uint8_t i = 0; i < n; i++)
-        if (qual[0] ? !strcmp(qual, rel[i].name) : imdb_schema_col(&rel[i].t->s, col) >= 0) m |= 1ull << i;
-    return m ? m : ~0ull;
-}
-
-/* the relations a tree reads; a nested SELECT or a window anywhere in it: every relation (never pushed) */
-static void chain_refs(const sql_stmt *st, uint16_t k, const chain_rel *rel, uint8_t n, uint64_t *m)
-{
-    if (!k) return;
-    const sql_expr *x = &st->ex[k];
-    if (x->op == EX_COL) {
-        *m |= chain_col_mask(rel, n, x->qual, x->col);
-        return;
-    }
-    if (x->op == EX_SUBQ || x->op == EX_WIN) {
-        *m = ~0ull;
-        return;
-    }
-    chain_refs(st, x->l, rel, n, m); /* height-bounded */
-    chain_refs(st, x->r, rel, n, m);
-    chain_refs(st, x->x3, rel, n, m);
-}
-
-/* a column reference kept: its qualifier's relation's column, or every relation's of that name */
-static void chain_keep(chain_rel *rel, uint8_t n, const char *qual, const char *col)
-{
-    if (!col[0]) return;
-    for (uint8_t i = 0; i < n; i++) {
-        if (qual[0] && strcmp(qual, rel[i].name)) continue;
-        int c = imdb_schema_col(&rel[i].t->s, col);
-        if (c >= 0) rel[i].keep[c] = true;
-    }
-}
-
-/* every column reference of a statement and its nested SELECTs (correlated ones read it), conservatively: every node */
-static void chain_keep_stmt(const sql_stmt *s, chain_rel *rel, uint8_t n)
-{
-    for (uint16_t k = 1; k <= s->nex; k++) /* (nodes 1 to nex: ex_new's ++nex) */
-        if (s->ex[k].op == EX_COL) chain_keep(rel, n, s->ex[k].qual, s->ex[k].col);
-    for (uint16_t i = 0; i < s->nitems; i++) chain_keep(rel, n, s->items[i].qual, s->items[i].col);
-    for (uint16_t i = 0; i < s->nwhere; i++) chain_keep(rel, n, s->where[i].qual, s->where[i].col);
-    chain_keep(rel, n, s->group_qual, s->group_col);
-    for (uint8_t u = 0; u < s->nusing; u++) chain_keep(rel, n, "", s->using_col[u]);
-    for (uint8_t i = 0; i < s->nsub; i++)
-        if (s->sub[i]) chain_keep_stmt(s->sub[i], rel, n);
-}
-
 /* N (s91): a USING column named bare in a join of three or more relations: refused (PostgreSQL merges it into one column;
  * the chain carries each table's own: qualify it) */
 static bool chain_bare_using(const sql_stmt *st, const char *qual, const char *col)
@@ -10631,9 +10761,13 @@ static int exec_chain(xctx *x, const sql_stmt *st, imdb_result *r, struct xplain
             if (rc) break;
         }
         { /* a binary join's two sides hold at most IMDB_MAX_COLS columns together (exec_join's rule), said by its step */
-            unsigned lw = k == 1 ? rel[0].t->s.ncols : prev->t.s.ncols, rw = rel[k].t->s.ncols;
+            unsigned lw = 0, rw = 0; /* N slice 2a: the columns each side carries (a step past 64 together is projected) */
+            for (uint16_t c = 0; c < rel[k].t->s.ncols; c++) rw += rel[k].keep[c];
+            if (k > 1) lw = prev->t.s.ncols;
+            for (uint16_t c = 0; k == 1 && c < rel[0].t->s.ncols; c++) lw += rel[0].keep[c];
+            if ((unsigned)rel[k].t->s.ncols + (k == 1 ? rel[0].t->s.ncols : lw) <= IMDB_MAX_COLS) lw = rw = 0; /* not projected */
             if (lw + rw > IMDB_MAX_COLS) {
-                rc = imdb_fail(e, IMDB_ERR_LIMIT, "a join of three or more relations: its step %u (%s) holds %u columns of its two "
+                rc = imdb_fail(e, IMDB_ERR_LIMIT, "a join of three or more relations: its step %u (%s) reads %u columns of its two "
                                "sides, a join at most %u", (unsigned)k, rel[k].name, lw + rw, IMDB_MAX_COLS);
                 break;
             }
@@ -10642,6 +10776,9 @@ static int exec_chain(xctx *x, const sql_stmt *st, imdb_result *r, struct xplain
         imdb_result_init(&R);
         R.byte_cap = workspace_of(x->ss);
         const sql_stmt *xst0 = x->st; /* the step's own statement: its WHERE's residuals read by index (join_emit's resid_ok) */
+        x->jkeep[0] = k == 1 ? rel[0].keep : NULL; /* N slice 2a: its sides' kept columns, exec_join's (a row set: all) */
+        x->jkeep[1] = rel[k].keep;
+        x->jkeep_set = true;
         x->st = w;
         if (last) {
             x->presence = pres0;

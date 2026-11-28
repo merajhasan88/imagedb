@@ -796,6 +796,9 @@ int imdb_view_rebind(imdb_db *db, const imdb_viewdef *def, imdb_err *e);
 /* the 14:2x finding: ALTER TABLE t ADD COLUMN refused where a live view joins t and the join would then hold more than 64
  * columns (a view's join holds 64 at most: format 1's binders); imdb_alter_table asks it */
 int imdb_view_add_check(imdb_db *db, const imdb_table *t, imdb_err *e);
+/* N slice 2a: VERIFY's: against the catalog as it stands, format 1's 64-column join rule measured at the view's commit
+ * at (its tables' columns then: a join grown past it by an older binary's ADD reads projected) */
+int imdb_view_rebind_at(imdb_db *db, const imdb_viewdef *def, uint64_t at, imdb_err *e);
 /* F1: an ADD COLUMN's rule on the views: *name the first live view that reads table (directly or through views) and
  * whose text holds col as an identifier, NULL when none. A view keeps its text, not a bound tree, and views refuse *:
  * a name its text never holds cannot bind otherwise, but an added column of a name it holds could capture it (a bare

@@ -2124,6 +2124,9 @@ static int bind_cte(ab *b, const aq *q, uint8_t i, int mode, ab_col *cols, uint1
     return 0;
 }
 
+static bool g_width_rule = true; /* N slice 2a: ab_set_join_width_rule */
+void ab_set_join_width_rule(bool on) { g_width_rule = on; }
+
 static int bind_core(ab *b, const aq *q, const scope *up, int mode, ab_col *out, uint16_t *nout)
 {
     scope sc;
@@ -2143,6 +2146,8 @@ static int bind_core(ab *b, const aq *q, const scope *up, int mode, ab_col *out,
         }
         if (!rc) sc.nr = (uint8_t)(s + 1);
     }
+    if (!rc && g_width_rule && mode == M_TYPED && q->nfrom == 2 && (unsigned)sc.r[0].ncols + sc.r[1].ncols > MAX_COLS)
+        rc = fail(b, "a join reads at most %u columns of its two tables", MAX_COLS); /* format 1 (the engine's re-bind) */
     if (!rc && mode == M_TYPED) {
         if (q->star) rc = fail(b, "* in a typed query");
         for (uint16_t i = 0; !rc && i < q->nitems; i++) {

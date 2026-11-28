@@ -631,6 +631,150 @@ static void t_view_lazy_deps(void)
 
 /* past a RETIRE's cut: VERIFY and the auditor seed their views from FLOOR's manifest (a live view, one on it, a
  * tombstone), a replica seeded from it has them, and a view made after the cut keeps its table from a drop */
+/* N slice 2a, the 14:19 review: a view at 64 columns whose join an older binary's ADD COLUMN took to 65 (the tests' knob),
+ * then a RETIRE past the view's commit: VERIFY, the auditor's floor seed, a reopen and a replica seeded past the cut all
+ * take it (F's catalog is later than the view's commit), the view read projected throughout */
+/* the 14:44 review: a view whose join held more than 64 columns at its own commit (the tests' knob: a forged log's view):
+ * after a CHECKPOINT a snapshot open replays no op 20, so VERIFY's re-bind is its check: it measures the rule at the
+ * view's commit and refuses it; a full replay refuses it at its commit; the auditor at its CREATE */
+static void t_view_forged_wide(void)
+{
+    const char *dir;
+    imdb_db *db = open_fresh(&dir);
+    CHECK(db);
+    if (!db) return;
+    char d1[1200], d2[1200];
+    int n1 = snprintf(d1, sizeof d1, "CREATE TABLE fa (id INT64 PRIMARY KEY");
+    for (int i = 1; i < 40 && n1 > 0 && (size_t)n1 < sizeof d1; i++) n1 += snprintf(d1 + n1, sizeof d1 - (size_t)n1, ", a%d INT64", i);
+    if (n1 > 0 && (size_t)n1 < sizeof d1) snprintf(d1 + n1, sizeof d1 - (size_t)n1, ")");
+    int n2 = snprintf(d2, sizeof d2, "CREATE TABLE fb (id INT64 PRIMARY KEY");
+    for (int i = 1; i < 40 && n2 > 0 && (size_t)n2 < sizeof d2; i++) n2 += snprintf(d2 + n2, sizeof d2 - (size_t)n2, ", b%d INT64", i);
+    if (n2 > 0 && (size_t)n2 < sizeof d2) snprintf(d2 + n2, sizeof d2 - (size_t)n2, ")");
+    CHECK(run(d1) == 0 && run(d2) == 0);
+    CHECK(run("INSERT INTO fa (id) VALUES (1)") == 0 && run("INSERT INTO fb (id) VALUES (1)") == 0);
+    imdb_sql_set_view_unchecked(true);
+    CHECK(run("CREATE VIEW fw AS SELECT fa.id, fb.b1 FROM fa JOIN fb ON fa.id = fb.id") == 0); /* 80 at its commit */
+    imdb_sql_set_view_unchecked(false);
+    CHECK(run("CHECKPOINT") == 0);
+    done(db);
+    db = dopen(dir, false); /* the snapshot open: no op 20 replayed */
+    CHECK(db);
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    CHECK(verify_db(db) != 0 && strstr(g_e.msg, "joins tables of more than 64 columns together"));
+    if (!strstr(g_e.msg, "joins tables of more than 64")) fprintf(stderr, "    verify: %.200s\n", g_e.msg);
+    done(db);
+    db = dopen(dir, true); /* a full replay: op 20 re-bound at its commit */
+    CHECK(!db && strstr(g_e.msg, "joins tables of more than 64 columns together"));
+    if (db) imdb_close(db);
+    const char *bin = getenv("IMDB_AUDIT_BIN");
+    if (bin && *bin) CHECK(!audit_ok(dir)); /* the auditor: its rule at the view's CREATE */
+}
+
+/* the 15:13 review: a view of 80 columns at its commit (the knob), 16 columns it never names dropped since (64): VERIFY
+ * under a snapshot open measures the rule at the view's commit and refuses it, as a full replay does */
+static void t_view_forged_dropped(void)
+{
+    const char *dir;
+    imdb_db *db = open_fresh(&dir);
+    CHECK(db);
+    if (!db) return;
+    char d1[1200], d2[1200];
+    int n1 = snprintf(d1, sizeof d1, "CREATE TABLE ga (id INT64 PRIMARY KEY");
+    for (int i = 1; i < 40 && n1 > 0 && (size_t)n1 < sizeof d1; i++) n1 += snprintf(d1 + n1, sizeof d1 - (size_t)n1, ", a%d INT64", i);
+    if (n1 > 0 && (size_t)n1 < sizeof d1) snprintf(d1 + n1, sizeof d1 - (size_t)n1, ")");
+    int n2 = snprintf(d2, sizeof d2, "CREATE TABLE gb (id INT64 PRIMARY KEY");
+    for (int i = 1; i < 40 && n2 > 0 && (size_t)n2 < sizeof d2; i++) n2 += snprintf(d2 + n2, sizeof d2 - (size_t)n2, ", b%d INT64", i);
+    if (n2 > 0 && (size_t)n2 < sizeof d2) snprintf(d2 + n2, sizeof d2 - (size_t)n2, ")");
+    CHECK(run(d1) == 0 && run(d2) == 0);
+    imdb_sql_set_view_unchecked(true);
+    CHECK(run("CREATE VIEW gw AS SELECT ga.id, gb.b1 FROM ga JOIN gb ON ga.id = gb.id") == 0); /* 80 at its commit */
+    imdb_sql_set_view_unchecked(false);
+    for (int i = 1; i <= 16; i++) { /* 24 + 40 = 64 now */
+        char q[64];
+        snprintf(q, sizeof q, "ALTER TABLE ga DROP COLUMN a%d", i);
+        CHECK(run(q) == 0);
+    }
+    CHECK(run("CHECKPOINT") == 0);
+    done(db);
+    db = dopen(dir, false);
+    CHECK(db);
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    CHECK(verify_db(db) != 0 && strstr(g_e.msg, "joins tables of more than 64 columns together"));
+    if (!strstr(g_e.msg, "joins tables of more than 64")) fprintf(stderr, "    verify: %.200s\n", g_e.msg);
+    done(db);
+    db = dopen(dir, true);
+    CHECK(!db && strstr(g_e.msg, "joins tables of more than 64 columns together"));
+    if (db) imdb_close(db);
+}
+
+static void t_view_retire_wide(void)
+{
+    const char *dir;
+    imdb_db *db = open_fresh(&dir);
+    CHECK(db);
+    if (!db) return;
+    db->no_auto_retire = true;
+    char d1[1200], d2[1200];
+    int n1 = snprintf(d1, sizeof d1, "CREATE TABLE wa (id INT64 PRIMARY KEY");
+    for (int i = 1; i < 33 && n1 > 0 && (size_t)n1 < sizeof d1; i++) n1 += snprintf(d1 + n1, sizeof d1 - (size_t)n1, ", a%d INT64", i);
+    if (n1 > 0 && (size_t)n1 < sizeof d1) snprintf(d1 + n1, sizeof d1 - (size_t)n1, ") RETENTION 10 SECONDS");
+    int n2 = snprintf(d2, sizeof d2, "CREATE TABLE wb (id INT64 PRIMARY KEY");
+    for (int i = 1; i < 31 && n2 > 0 && (size_t)n2 < sizeof d2; i++) n2 += snprintf(d2 + n2, sizeof d2 - (size_t)n2, ", b%d INT64", i);
+    if (n2 > 0 && (size_t)n2 < sizeof d2) snprintf(d2 + n2, sizeof d2 - (size_t)n2, ") RETENTION 10 SECONDS");
+    CHECK(run(d1) == 0 && run(d2) == 0);
+    CHECK(run("INSERT INTO wa (id, a1) VALUES (1, 10), (2, 20)") == 0 && run("INSERT INTO wb (id, b1) VALUES (1, 5), (2, 6)") == 0);
+    CHECK(run("CREATE VIEW vw AS SELECT wa.id, wa.a1, wb.b1 FROM wa JOIN wb ON wa.id = wb.id") == 0); /* 64 */
+    imdb_sql_set_add_unchecked(true); /* an older binary's ADD: 65 */
+    CHECK(run("ALTER TABLE wb ADD COLUMN bx INT64") == 0);
+    imdb_sql_set_add_unchecked(false);
+    /* a view already past the rule (an older binary's ADD) blocks no other table's ADD (the 14:44 review) */
+    CHECK(run("CREATE TABLE other (id INT64 PRIMARY KEY) RETENTION 10 SECONDS") == 0 && run("ALTER TABLE other ADD COLUMN z INT64") == 0);
+    CHECK(run("UPDATE wa SET a1 = 11 WHERE id = 1") == 0);
+    CHECK(run("CHECKPOINT") == 0);
+    uint64_t first = db->seq + 1;
+    CHECK(run("UPDATE wa SET a1 = 12 WHERE id = 1") == 0);
+    CHECK(run("CHECKPOINT") == 0);
+    imdb_clock_offset(15 * 1000000ll);
+    CHECK(run("SELECT COUNT(*) FROM wa") == 0 && run("SELECT COUNT(*) FROM wb") == 0); /* the expiry policy's horizons */
+    OK(imdb_retire(db, first - 1, &g_e));
+    CHECK(db->nsegs && db->segs[0] >= first);
+    OK(verify_db(db));
+    static const char want[] = "id,a1,b1\n1,12,5\n2,20,6\n";
+    CHECK(!strcmp(csv_to(&g_s, "SELECT id, a1, b1 FROM vw ORDER BY id", g_out, sizeof g_out), want));
+    done(db);
+    CHECK(audit_ok(dir)); /* the auditor's floor seed: F's views against F's catalog */
+    db = dopen(dir, false);
+    CHECK(db);
+    if (!db) return;
+    OK(verify_db(db)); /* verify_seed: F's views, then the log's from F + 1 */
+    imdb_close(db);
+    char rdir[700], f[760];
+    snprintf(rdir, sizeof rdir, "%s-replica", dir);
+    snprintf(f, sizeof f, "%s-stream", dir);
+    imdb_identity id;
+    OK(imdb_identity_read(dir, &id, NULL, &g_e));
+    OK(imdb_init_replica(rdir, &id, &g_e));
+    OK(ship_to_file(dir, 0, f, &g_e));
+    imdb_db *rdb = dopen(rdir, false);
+    CHECK(rdb);
+    if (!rdb) return;
+    uint64_t applied = 0;
+    OK(apply_file(rdb, f, &applied, &g_e));
+    imdb_close(rdb);
+    rdb = dopen(rdir, false);
+    CHECK(rdb);
+    if (!rdb) return;
+    imdb_session rs;
+    imdb_session_init(&rs, rdb);
+    CHECK(!strcmp(csv_to(&rs, "SELECT id, a1, b1 FROM vw ORDER BY id", g_out, sizeof g_out), want));
+    imdb_session_close(&rs);
+    OK(verify_db(rdb));
+    imdb_close(rdb);
+    CHECK(audit_ok(rdir));
+}
+
 static void t_view_retire(void)
 {
     const char *dir;
@@ -871,6 +1015,9 @@ const test_case view_tests[] = {
     {"view_api_rebind", t_view_api_rebind},
     {"view_lazy_deps", t_view_lazy_deps},
     {"view_retire", t_view_retire},
+    {"view_retire_wide", t_view_retire_wide},
+    {"view_forged_wide", t_view_forged_wide},
+    {"view_forged_dropped", t_view_forged_dropped},
     {"view_alter_wide", t_view_alter_wide},
     {"view_backup", t_view_backup},
     {"view_replica_erase", t_view_replica_erase},

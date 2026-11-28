@@ -40,6 +40,9 @@ typedef struct ab_result {
 
 /* 0 and *r; or -1 and the reason in err (the text refused, as the engine refuses it in a view, or not typed) */
 int ab_bind(const char *text, size_t len, ab_lookup_fn lookup, void *arg, ab_result *r, char *err, size_t errn);
+/* N slice 2a: format 1's rule that a view's join holds 64 columns, at the view's own commit (on by default); off for a
+ * view bound against a later catalog (FLOOR's manifest against F's) */
+void ab_set_join_width_rule(bool on);
 
 /* F1: 1 when the text holds ident as an identifier token (unquoted, folded to lowercase), 0 when not, -1 when it does
  * not lex (the reason in err): an ADD COLUMN's rule on the views that read its table */

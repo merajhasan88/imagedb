@@ -5633,6 +5633,7 @@ static void alter_add(void)
 static bool g_chain = true;
 static unsigned long g_chain_compared, g_chain_prepared, g_chain_rows[14], g_chain_empty[14];
 static long g_chain_prep_k; /* the battery's prepared runs: exec_prepared's mode sequence, apart from g_prep_runs */
+static bool g_chain_wide; /* N slice 2a: --chain-wide: cx, cy, cz padded to 33 columns */
 
 /* a chain query's text (qn), its literal given as text: the digits, or $1 for imagedb's prepared run. 0-11 over the
  * battery's own cx, cy, cz (keys 0-4, NULLs: every join meets in most seeds), 12-13 over t and u as the seed left them */
@@ -5728,12 +5729,16 @@ static int cx_make(unsigned seed)
     for (int d = 0; d < ND; d++) {
         if (!g_eng[d].on) continue;
         for (int t = 0; t < 3; t++) {
-            char ddl[160], drop[48];
+            char ddl[1024], drop[48];
             snprintf(drop, sizeof drop, "DROP TABLE IF EXISTS %s", NM[t]);
-            snprintf(ddl, sizeof ddl, "CREATE TABLE %s (id %s)", NM[t], CXDDL[d]);
+            static const char *const PAD[ND] = {"INT64", "INTEGER", "BIGINT", "BIGINT", "BIGINT", "BIGINT"};
+            int dl = snprintf(ddl, sizeof ddl, "CREATE TABLE %s (id %s", NM[t], CXDDL[d]);
+            for (int p = 1; g_chain_wide && p <= 30 && dl > 0 && (size_t)dl < sizeof ddl; p++)
+                dl += snprintf(ddl + dl, sizeof ddl - (size_t)dl, ", p%d %s", p, PAD[d]);
+            if (dl > 0 && (size_t)dl < sizeof ddl) snprintf(ddl + dl, sizeof ddl - (size_t)dl, ")");
             if (cx_exec(seed, d, drop) || cx_exec(seed, d, ddl)) return -1;
             sb ins = {0};
-            sb_printf(&ins, "INSERT INTO %s VALUES ", NM[t]);
+            sb_printf(&ins, "INSERT INTO %s (id, a, b) VALUES ", NM[t]);
             for (int i = 0; i < nr[t]; i++) {
                 sb_printf(&ins, "%s(%d, ", i ? ", " : "", i + 1);
                 if (av[t][i] < 0) sb_str(&ins, "NULL, ");
@@ -6992,6 +6997,7 @@ int main(int argc, char **argv)
     /* topk: ORDER BY ... LIMIT through the selection (0 its rule, a quarter of the rows or fewer; 2 whenever a LIMIT cuts
      * the rows; 1 never), so the five engines check the rows it keeps: cross_check runs both plans through one sort */
     if (getenv("IMDB_ORACLE_TOPK")) imdb_sql_set_sort_topk(atoi(getenv("IMDB_ORACLE_TOPK")));
+    if (getenv("IMDB_ORACLE_JOIN_PROJECT")) imdb_sql_set_join_project(true); /* N slice 2a */
     unsigned lo = 1, hi = 20;
     int steps = 80;
     bool keep_going = false, ping = false;
@@ -7007,6 +7013,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--no-fns")) g_fns = false;
         else if (!strcmp(argv[i], "--no-views")) g_views = false; /* P2 S7 */
         else if (!strcmp(argv[i], "--no-chain")) g_chain = false; /* N (s91) */
+        else if (!strcmp(argv[i], "--chain-wide")) g_chain_wide = true; /* N slice 2a */
         else if (!strcmp(argv[i], "--ckey")) g_ckey = true; /* P2 F4 */
         else if (!strcmp(argv[i], "--alter")) g_alter = true; /* P2 F1 */
         else if (!strcmp(argv[i], "--defaults")) g_defaults = true; /* F2a */
@@ -7086,6 +7093,8 @@ int main(int argc, char **argv)
            "SQLite; an INT64 overflow: REAL in SQLite; INT64 past 2^53 in FLOAT64: rounded by all; MySQL's INT64_MIN DIV n; SQL Server's INT64_MIN %% -1); %ld both refused "
            "for another reason\n", g_excused, g_eng[D_PG].on ? "" : " (UNGUARDED: PostgreSQL was not run)", g_class_diff);
     printf("oracle: DROP TABLE u made again %ld times on every engine\n", g_drops);
+    printf("oracle: %llu joins ran projected (IMDB_ORACLE_JOIN_PROJECT: %s)\n", (unsigned long long)imdb_sql_joins_projected(),
+           getenv("IMDB_ORACLE_JOIN_PROJECT") ? "on" : "off");
     printf("oracle: %llu ORDER BY sorts took the top-k (IMDB_ORACLE_TOPK: %s)\n", (unsigned long long)imdb_sql_sorts_topk(),
            getenv("IMDB_ORACLE_TOPK") ? getenv("IMDB_ORACLE_TOPK") : "unset, its rule");
     printf("oracle: %ld refusals of a subquery imagedb runs on demand excused (P2 S11: SQL Server, MySQL and MariaDB "

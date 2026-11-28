@@ -783,6 +783,28 @@ done
 echo "   VG (s89) a signed CREATE VIEW whose text holds a block comment, VH one calling version(): outside format 1's grammar
    for a view (the CREATE refuses both at its door), refused by the engine's re-bind by name and by the auditor's binder;
    VI (N, s91) one joining three relations: the same, both refusing it"
+# N slice 2a: VJ, a signed CREATE VIEW joining a table of 40 columns to itself (80 together): a view's join past 64
+# columns is refused at its CREATE (format 1's binders read 64), so the engine's re-bind refuses it by name and the
+# auditor's binder by its rule
+PV=$WORK/view-wide; make_vdb "$PV"
+WCOLS=$(i=1; while [ $i -lt 40 ]; do printf ', c%d INT64' $i; i=$((i + 1)); done)
+"$BIN" sql "$PV" --nosync -c "CREATE TABLE w (id INT64 PRIMARY KEY$WCOLS);" >/dev/null
+"$FORGE" view-lie "$PV" wide
+must_fail "joins tables of more than 64 columns together" "$BIN" verify "$PV"
+must_fail "view lie_wide: its text does not bind" "$AUD" verify "$PV"
+# an honest view over exactly 64 columns (a table of 40 with 6 dropped joined to one of 30): taken by the engine, its replay,
+# VERIFY and the auditor, which counts the live columns at the view's commit as the engine does
+PH=$WORK/view-wide64; make_db "$PH"
+C40=$(i=1; while [ $i -lt 40 ]; do printf ', c%d INT64' $i; i=$((i + 1)); done)
+C30=$(i=1; while [ $i -lt 30 ]; do printf ', d%d INT64' $i; i=$((i + 1)); done)
+"$BIN" sql "$PH" --nosync -c "CREATE TABLE w40 (id INT64 PRIMARY KEY$C40);" -c "CREATE TABLE w30 (id INT64 PRIMARY KEY$C30);" \
+  -c "ALTER TABLE w40 DROP COLUMN c1;" -c "ALTER TABLE w40 DROP COLUMN c2;" -c "ALTER TABLE w40 DROP COLUMN c3;" \
+  -c "ALTER TABLE w40 DROP COLUMN c4;" -c "ALTER TABLE w40 DROP COLUMN c5;" -c "ALTER TABLE w40 DROP COLUMN c6;" \
+  -c "CREATE VIEW v64 AS SELECT a.id, b.d1 FROM w40 AS a JOIN w30 AS b ON a.id = b.id;" >/dev/null || fail "the 64-column view refused"
+"$BIN" verify "$PH" >/dev/null 2>&1 || fail "VERIFY refused an honest view over 64 columns"
+"$AUD" verify "$PH" >/dev/null 2>&1 || fail "the auditor refused an honest view over 64 columns (its count differs from the engine's)"
+echo "   VJ (N slice 2a) a signed CREATE VIEW joining tables of more than 64 columns together: the engine's re-bind and the
+   auditor's binder refuse it (format 1's binders read 64)"
 for kind in catalog public bare; do
   PV=$WORK/view-$kind; make_vdb "$PV"
   "$FORGE" view-lie "$PV" "$kind"
