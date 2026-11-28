@@ -460,7 +460,7 @@ static int uint_lit(parser *p, uint64_t *out)
     int64_t v;
     imdb_err e2 = {0};
     if (imdb_parse_int64(p->s + t->off, t->len, &v, &e2) || v < 0)
-        return imdb_fail(p->e, IMDB_ERR_LIMIT, "integer at offset %u out of range", t->off);
+        return imdb_fail_c(p->e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "integer at offset %u out of range", t->off);
     *out = (uint64_t)v;
     p->i++;
     return IMDB_OK;
@@ -474,12 +474,12 @@ static int int64_lit(parser *p, int64_t *out)
     const sql_tok *t = &p->t[p->i];
     if (t->kind != TK_INT) return fail_at(p, "an integer");
     char buf[32];
-    if (t->len + 1 >= sizeof buf) return imdb_fail(p->e, IMDB_ERR_LIMIT, "integer at offset %u out of range", t->off);
+    if (t->len + 1 >= sizeof buf) return imdb_fail_c(p->e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "integer at offset %u out of range", t->off);
     buf[0] = '-';
     memcpy(buf + 1, p->s + t->off, t->len);
     imdb_err e2 = {0};
     if (imdb_parse_int64(neg ? buf : buf + 1, t->len + neg, out, &e2))
-        return imdb_fail(p->e, IMDB_ERR_LIMIT, "integer at offset %u out of range", t->off);
+        return imdb_fail_c(p->e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "integer at offset %u out of range", t->off);
     p->i++;
     return IMDB_OK;
 }
@@ -951,6 +951,11 @@ static int primary(parser *p, uint16_t *out, unsigned depth)
         if (wf) return window_call(p, wf, out, depth);
         uint8_t fn = fn_named(p, p->i);
         if (fn) return fn_call(p, fn, out, depth);
+        /* L1: a name and its ( that no function, aggregate or form takes: PostgreSQL's 42883, never a syntax error */
+        const sql_tok *ft = &p->t[p->i];
+        char fnm[IMDB_MAX_IDENT + 1];
+        if (!imdb_ident_fold(p->s + ft->off, ft->len, fnm)) return fail_at(p, "a valid identifier");
+        return imdb_fail_c(p->e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION, "function %s does not exist", fnm);
     }
     const sql_tok *t = &p->t[p->i];
     if (t->kind == TK_IDENT && !tok_is_kw(p, p->i, "true") && !tok_is_kw(p, p->i, "false") && !tok_is_kw(p, p->i, "null") &&

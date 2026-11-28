@@ -668,6 +668,7 @@ static void samples(smp *s)
     s->m[s->n++] = (imdbw_msg){.type = IMDBW_DONE, .status = {(const uint8_t *)"", 0}};
     s->m[s->n++] = (imdbw_msg){.type = IMDBW_DONE, .status = {(const uint8_t *)"SELECT 0", 8}, .has_read = true};
     s->m[s->n++] = (imdbw_msg){.type = IMDBW_ERROR, .code = 5, .index = 2, .texts = s->texts + 1, .ntexts = 1};
+    memcpy(s->m[s->n - 1].sqlstate, "23505", 5); /* L2 */
     s->m[s->n++] = (imdbw_msg){.type = IMDBW_WARNING, .texts = s->texts + 2, .ntexts = 1};
     s->m[s->n++] = (imdbw_msg){.type = IMDBW_COPY_IN};
     s->m[s->n++] = (imdbw_msg){.type = IMDBW_COPY_OUT, .data = (const uint8_t *)"1,2\n", .dlen = 4};
@@ -961,7 +962,7 @@ static void t_wire_bounds(void)
     CHECK(body(IMDBW_COLUMNS, "0100 01ff 03 0000 0000", NULL) != 0);              /* a column's name */
     CHECK(body(IMDBW_COLUMNS, "0100 0161 0d 0000 0000 0100 01 80", NULL) != 0);   /* a label */
     CHECK(body(IMDBW_DONE, "0100 ff 0000000000000000 00 00", NULL) != 0);        /* the status */
-    CHECK(body(IMDBW_ERROR, "05000000 00000000 0100 00", NULL) != 0);             /* the message */
+    CHECK(body(IMDBW_ERROR, "05000000 00000000 3233353035 0100 00", NULL) != 0);             /* the message */
     CHECK(body(IMDBW_WARNING, "0200 c0af", NULL) != 0);
     CHECK(body(IMDBW_COPY_DATA, "ff00", NULL) == 0);                              /* COPY's bytes are raw */
     CHECK(body(IMDBW_EXECUTE, "0170 01000000 0101", NULL) != 0);                  /* 257 values */
@@ -1008,9 +1009,15 @@ static void t_wire_bounds(void)
     CHECK(body(IMDBW_DONE, done, NULL) != 0); /* a write at commit 0 */
     snprintf(done, sizeof done, "0002 %0*d 00 00", 1024, 0);
     CHECK(body(IMDBW_DONE, done, NULL) == IMDB_ERR_LIMIT); /* a status of 512 bytes */
-    CHECK(body(IMDBW_ERROR, "05000000 00100000 0000", NULL) != 0);                /* index 4,096 */
-    CHECK(body(IMDBW_ERROR, "00000000 00000000 0000", NULL) != 0);                /* code 0 */
-    CHECK(body(IMDBW_ERROR, "05000000 ff0f0000 0000", NULL) == 0);
+    CHECK(body(IMDBW_ERROR, "05000000 00100000 3233353035 0000", NULL) != 0);     /* index 4,096 */
+    CHECK(body(IMDBW_ERROR, "00000000 00000000 3233353035 0000", NULL) != 0);     /* code 0 */
+    CHECK(body(IMDBW_ERROR, "05000000 ff0f0000 3233353035 0000", NULL) == 0);
+    CHECK(body(IMDBW_ERROR, "05000000 ff0f0000 0000", NULL) != 0);                /* L2: no SQLSTATE */
+    CHECK(body(IMDBW_ERROR, "05000000 ff0f0000 32333530 0000", NULL) != 0);       /* four bytes */
+    CHECK(body(IMDBW_ERROR, "05000000 ff0f0000 3233353061 0000", NULL) != 0);     /* a lowercase letter */
+    CHECK(body(IMDBW_ERROR, "05000000 ff0f0000 3233353000 0000", NULL) != 0);     /* a NUL */
+    CHECK(body(IMDBW_ERROR, "05000000 ff0f0000 3233203035 0000", NULL) != 0);     /* a space */
+    CHECK(body(IMDBW_ERROR, "05000000 ff0f0000 3432503031 0000", NULL) == 0);     /* 42P01 */
     CHECK(body(IMDBW_READY, "03", NULL) != 0);
     CHECK(body(IMDBW_READY, "", NULL) != 0);
     CHECK(body(IMDBW_PING, "00", NULL) != 0);                                     /* a body where none is */
@@ -1245,6 +1252,10 @@ static void t_wire_encoder_refuses(void)
     no[n++] = (imdbw_msg){.type = IMDBW_ERROR, .code = 5, .index = IMDBW_BATCH_MAX, .texts = s.texts + 1, .ntexts = 1};
     no[n++] = (imdbw_msg){.type = IMDBW_ERROR, .code = 0, .texts = s.texts + 1, .ntexts = 1};
     no[n++] = (imdbw_msg){.type = IMDBW_ERROR, .code = 5, .texts = &bad_utf8, .ntexts = 1};
+    for (int q = 1; q <= 3; q++) memcpy(no[n - q].sqlstate, "23505", 5); /* L2: each refused for its own reason */
+    no[n++] = (imdbw_msg){.type = IMDBW_ERROR, .code = 5, .texts = s.texts + 1, .ntexts = 1}; /* L2: no SQLSTATE */
+    no[n] = (imdbw_msg){.type = IMDBW_ERROR, .code = 5, .texts = s.texts + 1, .ntexts = 1}; /* L2: a lowercase one */
+    memcpy(no[n++].sqlstate, "2350a", 5);
     no[n++] = (imdbw_msg){.type = IMDBW_WARNING, .ntexts = 0};
     no[n++] = (imdbw_msg){.type = IMDBW_READY, .state = 3};
     no[n++] = (imdbw_msg){.type = 13};

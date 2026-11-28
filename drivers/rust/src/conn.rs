@@ -216,6 +216,7 @@ impl Connection {
             Msg::Error(se) => Err(Error::Server(ServerError {
                 code: se.code,
                 index: se.index,
+                sqlstate: se.sqlstate,
                 message: format!("the server refused the login: {}", se.message),
             })),
             m => Err(Error::corrupt(format!("the first frame after the verdict is a {}, not a SESSION", wire::frame_name(m.frame_type())))),

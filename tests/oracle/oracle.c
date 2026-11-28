@@ -4743,6 +4743,9 @@ static int run_stmt(unsigned seed, int step, const stmt *q, bool state)
         if (base->err && strstr(base->msg, "syntax error")) /* P2 S3: the generator's fault, never an agreement (two
                                                           * refusals of a broken statement hid every join once) */
             why = "imagedb refused it as a syntax error: the oracle wrote it wrong";
+        else if (base->err && !strncmp(base->msg, "function ", 9) && strstr(base->msg, " does not exist")) /* s90 (L1): no
+                                                          * longer a syntax error: the same fault */
+            why = "imagedb refused an unknown function: the oracle wrote it wrong";
         if (base->err && o->err) { /* both refused: for one reason? Rows are computed in other orders, so a
                                   * statement with two ways to fail may meet another first: counted, not failed */
             int cb = err_class(base->msg), co = err_class(o->msg);

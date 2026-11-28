@@ -47,9 +47,12 @@ export class ServerError extends ImdbError {
     results: unknown[] = [];
     warnings: string[] = [];
     state: TxState | undefined;
-    constructor(code: number, index: number, message: string) {
+    /* L2: the server's SQLSTATE, PostgreSQL's (23505, 42P01, ...); undefined for the driver's own */
+    readonly sqlstate: string | undefined;
+    constructor(code: number, index: number, message: string, sqlstate?: string) {
         super(code, message);
         this.index = index;
+        this.sqlstate = sqlstate;
         this.name = 'ServerError';
     }
 }

@@ -340,15 +340,15 @@ __int128 imdb_pow10_128(int n)
 int imdb_value_check(const imdb_column *c, const imdb_value *v, imdb_err *e)
 {
     if (v->type != c->type)
-        return imdb_fail(e, IMDB_ERR_INVALID, "column %s expects %s, got %s", c->name, imdb_type_name(c->type),
+        return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATATYPE_MISMATCH, "column %s expects %s, got %s", c->name, imdb_type_name(c->type),
                          imdb_type_name(v->type));
     if (v->null)
         return (c->flags & IMDB_COL_NULLABLE) ? IMDB_OK
-                                              : imdb_fail(e, IMDB_ERR_CONSTRAINT, "column %s is NOT NULL", c->name);
+                                              : imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_NOT_NULL_VIOLATION, "column %s is NOT NULL", c->name);
     switch (c->type) {
     case IMDB_T_INT64: /* F3a: SMALLINT's and INTEGER's ranges, the values INT64 everywhere else */
         if (!imdb_int_fits(c->precision, v->i))
-            return imdb_fail(e, IMDB_ERR_LIMIT, "column %s: a value out of %s's range", c->name, imdb_int_name(c->precision));
+            return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "column %s: a value out of %s's range", c->name, imdb_int_name(c->precision));
         return IMDB_OK;
     case IMDB_T_DECIMAL: {
         if (v->scale != c->scale) return imdb_fail(e, IMDB_ERR_INVALID, "column %s: decimal scale mismatch", c->name);
@@ -368,13 +368,13 @@ int imdb_value_check(const imdb_column *c, const imdb_value *v, imdb_err *e)
     case IMDB_T_TIMESTAMP:
     case IMDB_T_TIMESTAMPTZ:
         if (v->i < TS_MIN || v->i > TS_MAX)
-            return imdb_fail(e, IMDB_ERR_LIMIT, "column %s: timestamp out of range", c->name);
+            return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_DATETIME_RANGE, "column %s: timestamp out of range", c->name);
         return IMDB_OK;
     case IMDB_T_DATE: /* F3b: TIMESTAMP's years, so a cast between them never fails */
-        if (v->i < IMDB_DATE_MIN || v->i > IMDB_DATE_MAX) return imdb_fail(e, IMDB_ERR_LIMIT, "column %s: date out of range", c->name);
+        if (v->i < IMDB_DATE_MIN || v->i > IMDB_DATE_MAX) return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_DATETIME_RANGE, "column %s: date out of range", c->name);
         return IMDB_OK;
     case IMDB_T_TIME:
-        if (v->i < 0 || v->i > IMDB_TIME_MAX) return imdb_fail(e, IMDB_ERR_LIMIT, "column %s: time out of range", c->name);
+        if (v->i < 0 || v->i > IMDB_TIME_MAX) return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_DATETIME_RANGE, "column %s: time out of range", c->name);
         return IMDB_OK;
     case IMDB_T_FLOAT64:
         if (!imdb_f64_key_valid(v->i)) return imdb_fail(e, IMDB_ERR_INVALID, "column %s: not a finite FLOAT64", c->name);
@@ -386,7 +386,7 @@ int imdb_value_check(const imdb_column *c, const imdb_value *v, imdb_err *e)
         if (v->len && !imdb_utf8_valid(v->s, v->len, &bad))
             return imdb_fail(e, IMDB_ERR_INVALID, "column %s: invalid UTF-8 at byte %zu", c->name, bad);
         if (imdb_text_max(c) && imdb_utf8_chars(v->s, v->len) > imdb_text_max(c)) /* F3c: characters, not bytes */
-            return imdb_fail(e, IMDB_ERR_LIMIT, "column %s: a value longer than VARCHAR(%u)", c->name, imdb_text_max(c));
+            return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_STRING_TRUNCATION, "column %s: a value longer than VARCHAR(%u)", c->name, imdb_text_max(c));
         return IMDB_OK;
     }
     case IMDB_T_UUID: /* F3d: 16 bytes always */
@@ -694,10 +694,10 @@ int imdb_parse_int64(const char *s, size_t n, int64_t *out, imdb_err *e)
     size_t i = 0;
     bool neg = false;
     if (i < n && (s[i] == '-' || s[i] == '+')) neg = s[i++] == '-';
-    if (i == n) return imdb_fail(e, IMDB_ERR_INVALID, "invalid integer literal");
+    if (i == n) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_INVALID_TEXT, "invalid integer literal");
     uint64_t mag = 0;
     for (; i < n; i++) {
-        if (s[i] < '0' || s[i] > '9') return imdb_fail(e, IMDB_ERR_INVALID, "invalid integer literal");
+        if (s[i] < '0' || s[i] > '9') return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_INVALID_TEXT, "invalid integer literal");
         if (imdb_mul_ovf(mag, (uint64_t)10, &mag) || imdb_add_ovf(mag, (uint64_t)(s[i] - '0'), &mag))
             return imdb_fail(e, IMDB_ERR_LIMIT, "integer literal out of INT64 range");
     }
@@ -731,7 +731,7 @@ int imdb_parse_float64(const char *s, size_t n, int64_t *key, imdb_err *e)
         while (i < n && s[i] >= '0' && s[i] <= '9') i++;
         ok = i > x0;
     }
-    if (!ok || i != n) return imdb_fail(e, IMDB_ERR_INVALID, "invalid FLOAT64 literal");
+    if (!ok || i != n) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_INVALID_TEXT, "invalid FLOAT64 literal");
     char buf[IMDB_MAX_NUMERIC + 1];
     if (n > IMDB_MAX_NUMERIC) return imdb_fail(e, IMDB_ERR_LIMIT, "numeric literal longer than %u bytes", IMDB_MAX_NUMERIC);
     memcpy(buf, s, n);
@@ -740,8 +740,8 @@ int imdb_parse_float64(const char *s, size_t n, int64_t *key, imdb_err *e)
     char *end;
     double d = strtod(buf, &end);
     uselocale(old);
-    if (end != buf + n) return imdb_fail(e, IMDB_ERR_INVALID, "invalid FLOAT64 literal");
-    if (!isfinite(d)) return imdb_fail(e, IMDB_ERR_LIMIT, "FLOAT64 literal out of range");
+    if (end != buf + n) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_INVALID_TEXT, "invalid FLOAT64 literal");
+    if (!isfinite(d)) return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "FLOAT64 literal out of range");
     if (d == 0 && nonzero) return imdb_fail(e, IMDB_ERR_LIMIT, "FLOAT64 literal underflows to zero");
     *key = imdb_f64_key(d);
     return IMDB_OK;
@@ -782,9 +782,9 @@ int imdb_parse_decimal128(const char *s, size_t n, int precision, int scale, __i
         frac_start = ++i;
         while (i < n && s[i] >= '0' && s[i] <= '9') i++;
         frac_digits = i - frac_start;
-        if (frac_digits == 0) return imdb_fail(e, IMDB_ERR_INVALID, "invalid decimal literal");
+        if (frac_digits == 0) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_INVALID_TEXT, "invalid decimal literal");
     }
-    if (i != n || int_digits == 0) return imdb_fail(e, IMDB_ERR_INVALID, "invalid decimal literal");
+    if (i != n || int_digits == 0) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_INVALID_TEXT, "invalid decimal literal");
     if (frac_digits > (size_t)scale) {
         /* trailing zeros beyond the scale are exact and allowed; anything else would round */
         for (size_t j = (size_t)scale; j < frac_digits; j++)
@@ -892,7 +892,7 @@ static int dt_value(const dt_fields *f, int64_t *out, imdb_err *e)
 {
     if (f->Y < 1 || f->M < 1 || f->M > 12 || f->D < 1 || f->D > days_in_month(f->Y, (int)f->M) || f->h > 23 || f->mi > 59 ||
         f->se > 59)
-        return imdb_fail(e, IMDB_ERR_INVALID, "timestamp field out of range");
+        return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATETIME_RANGE, "timestamp field out of range");
     int64_t days = days_from_civil(f->Y, (int)f->M, (int)f->D);
     *out = ((days * 86400 + f->h * 3600 + f->mi * 60 + f->se) * 1000000) + f->us;
     return IMDB_OK;
@@ -905,10 +905,10 @@ int imdb_parse_timestamp(const char *s, size_t n, int64_t *out, imdb_err *e)
 {
     dt_fields f;
     size_t i;
-    if (n > 32) return imdb_fail(e, IMDB_ERR_INVALID, TS_SHAPE);
+    if (n > 32) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATETIME_FORMAT, TS_SHAPE);
     if (scan_dt(s, n, &i, &f, TS_SHAPE, e)) return e->code;
     if (i < n && i > 10 && s[i] == 'Z') i++;
-    if (i < n && i == 10) return imdb_fail(e, IMDB_ERR_INVALID, TS_SHAPE);
+    if (i < n && i == 10) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATETIME_FORMAT, TS_SHAPE);
     if (i != n) return imdb_fail(e, IMDB_ERR_INVALID, "timestamp: only UTC is supported (no offsets)");
     return dt_value(&f, out, e);
 }
@@ -922,8 +922,8 @@ int imdb_parse_date(const char *s, size_t n, int64_t *out, imdb_err *e)
 {
     int64_t Y, M, D;
     if (n != 10 || !digits(s, n, 0, 4, &Y) || s[4] != '-' || !digits(s, n, 5, 2, &M) || s[7] != '-' || !digits(s, n, 8, 2, &D))
-        return imdb_fail(e, IMDB_ERR_INVALID, DATE_SHAPE);
-    if (Y < 1 || M < 1 || M > 12 || D < 1 || D > days_in_month(Y, (int)M)) return imdb_fail(e, IMDB_ERR_INVALID, "date field out of range");
+        return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATETIME_FORMAT, DATE_SHAPE);
+    if (Y < 1 || M < 1 || M > 12 || D < 1 || D > days_in_month(Y, (int)M)) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATETIME_RANGE, "date field out of range");
     *out = days_from_civil(Y, (int)M, (int)D);
     return IMDB_OK;
 }
@@ -933,13 +933,13 @@ int imdb_parse_time(const char *s, size_t n, int64_t *out, imdb_err *e)
     int64_t h, mi, se, fr = 0;
     if (n < 8 || n > 15 || !digits(s, n, 0, 2, &h) || s[2] != ':' || !digits(s, n, 3, 2, &mi) || s[5] != ':' ||
         !digits(s, n, 6, 2, &se))
-        return imdb_fail(e, IMDB_ERR_INVALID, TIME_SHAPE);
+        return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATETIME_FORMAT, TIME_SHAPE);
     if (n > 8) {
         size_t fd = n - 9;
-        if (s[8] != '.' || fd < 1 || !digits(s, n, 9, fd, &fr)) return imdb_fail(e, IMDB_ERR_INVALID, TIME_SHAPE);
+        if (s[8] != '.' || fd < 1 || !digits(s, n, 9, fd, &fr)) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATETIME_FORMAT, TIME_SHAPE);
         for (size_t k = fd; k < 6; k++) fr *= 10;
     }
-    if (h > 23 || mi > 59 || se > 59) return imdb_fail(e, IMDB_ERR_INVALID, "time field out of range");
+    if (h > 23 || mi > 59 || se > 59) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATETIME_RANGE, "time field out of range");
     *out = (h * 3600 + mi * 60 + se) * 1000000 + fr;
     return IMDB_OK;
 }
@@ -1366,7 +1366,7 @@ int imdb_parse_interval(const char *s, size_t n, int32_t *mon, int32_t *day, int
     __int128 months = (__int128)year * 12 + month,
              time = (((__int128)hour * 60 + minute) * 60 + sec) * 1000000 + fsec;
     if (months > INT32_MAX || months < INT32_MIN || mday > INT32_MAX || mday < INT32_MIN || time > INT64_MAX || time < INT64_MIN)
-        return imdb_fail(e, IMDB_ERR_LIMIT, "interval: out of range");
+        return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_DATETIME_RANGE, "interval: out of range");
     *mon = (int32_t)months;
     *day = (int32_t)mday;
     *us = (int64_t)time;

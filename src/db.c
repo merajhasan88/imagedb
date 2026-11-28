@@ -120,7 +120,7 @@ static int read_meta(int dirfd, imdb_identity *id, bool *replica, imdb_err *e)
         if (!rc && root && !(id->has_root = meta_key(&r, &left, "root", id->root)))
             rc = imdb_fail(e, IMDB_ERR_CORRUPT, "META: malformed root key");
         imdb_err ea = {0};
-        if (!rc && meta_alg(&r, &left, &id->digest_alg, &ea)) rc = imdb_fail(e, ea.code, "META: %s", ea.msg);
+        if (!rc && meta_alg(&r, &left, &id->digest_alg, &ea)) rc = imdb_fail_from(e, &ea, "META: %s", ea.msg);
         if (!rc && left) rc = imdb_fail(e, IMDB_ERR_CORRUPT, "META: trailing bytes");
     }
     imdb_free(p);
@@ -582,7 +582,7 @@ int imdb_table_new(imdb_db *db, const imdb_schema *s, imdb_err *e)
     if (db->nt >= IMDB_MAX_TABLES) return imdb_fail(e, IMDB_ERR_LIMIT, "too many tables");
     if (s->id != db->nt) return imdb_fail(e, IMDB_ERR_CORRUPT, "table id %u out of sequence", s->id);
     if (imdb_schema_check(s, e)) return e->code;
-    if (imdb_table_by_name(db, s->name)) return imdb_fail(e, IMDB_ERR_CONSTRAINT, "table %s already exists", s->name);
+    if (imdb_table_by_name(db, s->name)) return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_TABLE, "table %s already exists", s->name);
     imdb_table **nt = imdb_realloc_array(db->t, db->nt, db->nt + 1, sizeof *nt, e);
     if (!nt) return e->code;
     db->t = nt;
@@ -2277,9 +2277,9 @@ int imdb_create_table_ex(imdb_db *db, imdb_schema *s, uint64_t retention_us, imd
     if (!imdb_retention_ok(retention_us))
         return imdb_fail(e, IMDB_ERR_INVALID, "RETENTION is a second to a century, or FOREVER");
     if (imdb_view_by_name(db, s->name)) /* P2 S7: one name space for the live tables, views (and F2a-2's sequences) */
-        return imdb_fail(e, IMDB_ERR_INVALID, "view %s exists already", s->name);
-    if (imdb_seq_by_name(db, s->name)) return imdb_fail(e, IMDB_ERR_INVALID, "sequence %s exists already", s->name);
-    if (imdb_enum_by_name(db, s->name)) return imdb_fail(e, IMDB_ERR_INVALID, "type %s exists already", s->name); /* F3g */
+        return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_TABLE, "view %s exists already", s->name);
+    if (imdb_seq_by_name(db, s->name)) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_TABLE, "sequence %s exists already", s->name);
+    if (imdb_enum_by_name(db, s->name)) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_OBJECT, "type %s exists already", s->name); /* F3g */
     if (imdb_enum_cols_live(db, s, e)) return e->code;
     s->id = db->nt;
     if (imdb_table_new(db, s, e)) return e->code;
@@ -2457,7 +2457,7 @@ int imdb_sver_next(const imdb_schema_hist *h, const imdb_sver *cur, const imdb_o
     if (o->akind != IMDB_ALTER_ADD_COLUMN && o->akind != IMDB_ALTER_RENAME_TABLE && o->akind != IMDB_ALTER_ADD_CHECK &&
         o->akind != IMDB_ALTER_DROP_CHECK && o->akind != IMDB_ALTER_ADD_FK &&
         o->akind != IMDB_ALTER_DROP_FK) { /* F2b-1, F2b-2: a constraint names no position */
-        if (o->apos >= cur->npos || cur->at[o->apos] < 0) return imdb_fail(e, IMDB_ERR_NOTFOUND, "no such column");
+        if (o->apos >= cur->npos || cur->at[o->apos] < 0) return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_COLUMN, "no such column");
         c = cur->at[o->apos];
     }
     imdb_column *col = c >= 0 ? &s->cols[c] : NULL;
@@ -2472,7 +2472,7 @@ int imdb_sver_next(const imdb_schema_hist *h, const imdb_sver *cur, const imdb_o
         if (o->aclock && (!imdb_defk_fits(o->aclock, o->acol.type) || o->adef.null)) /* F2a: the clock's value at the ALTER */
             return imdb_fail(e, IMDB_ERR_INVALID, "column %s: that clock value is not of its type", o->acol.name);
         if (live_col(&cur->s, o->acol.name) >= 0)
-            return imdb_fail(e, IMDB_ERR_CONSTRAINT, "column %s of table %s already exists", o->acol.name, cur->s.name);
+            return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_COLUMN, "column %s of table %s already exists", o->acol.name, cur->s.name);
         s->cols[s->ncols] = o->acol;
         out->pos[s->ncols] = cur->npos;
         out->at[cur->npos] = (int8_t)s->ncols;
@@ -2481,7 +2481,7 @@ int imdb_sver_next(const imdb_schema_hist *h, const imdb_sver *cur, const imdb_o
         return IMDB_OK;
     case IMDB_ALTER_RENAME_COLUMN:
         if (live_col(&cur->s, o->aname) >= 0)
-            return imdb_fail(e, IMDB_ERR_CONSTRAINT, "column %s of table %s already exists", o->aname, cur->s.name);
+            return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_COLUMN, "column %s of table %s already exists", o->aname, cur->s.name);
         snprintf(col->name, sizeof col->name, "%s", o->aname);
         return IMDB_OK;
     case IMDB_ALTER_RENAME_TABLE:
@@ -2491,7 +2491,7 @@ int imdb_sver_next(const imdb_schema_hist *h, const imdb_sver *cur, const imdb_o
         if (col->flags & IMDB_COL_PK)
             return imdb_fail(e, IMDB_ERR_INVALID, "column %s is in the primary key of table %s", col->name, s->name);
         if (h && imdb_fks_name_pos(h, o->apos)) /* F2b-2: RESTRICT, as a CHECK's */
-            return imdb_fail(e, IMDB_ERR_INVALID, "foreign key %s names column %s: drop it first, then drop the column",
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "foreign key %s names column %s: drop it first, then drop the column",
                              imdb_fks_name_pos(h, o->apos), col->name);
         if (c == s->subject)
             return imdb_fail(e, IMDB_ERR_INVALID, "column %s is the SUBJECT of table %s: erasure finds a subject by it",
@@ -2548,7 +2548,7 @@ int imdb_sver_next(const imdb_schema_hist *h, const imdb_sver *cur, const imdb_o
         if (!o->chk || o->nchk != 1 || !imdb_checks_ok(o->chk, 1))
             return imdb_fail(e, IMDB_ERR_INVALID, "ADD CHECK: a name and a text of 1 to %u bytes", IMDB_MAX_CHECK_TEXT);
         if (h && (imdb_hist_check(h, o->chk[0].name) >= 0 || imdb_hist_fk(h, o->chk[0].name) >= 0)) /* F2b-2: one name space */
-            return imdb_fail(e, IMDB_ERR_CONSTRAINT, "constraint %s for table %s already exists", o->chk[0].name, cur->s.name);
+            return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_OBJECT, "constraint %s for table %s already exists", o->chk[0].name, cur->s.name);
         if (h && h->nchk >= IMDB_MAX_CHECKS)
             return imdb_fail(e, IMDB_ERR_LIMIT, "a table has at most %u CHECK constraints", IMDB_MAX_CHECKS);
         if (h && o->chk[0].len > IMDB_MAX_CHECK_TEXT - h->chkbytes)
@@ -2556,7 +2556,7 @@ int imdb_sver_next(const imdb_schema_hist *h, const imdb_sver *cur, const imdb_o
         return IMDB_OK;
     case IMDB_ALTER_DROP_CHECK:
         if (!o->aname || (h && imdb_hist_check(h, o->aname) < 0))
-            return imdb_fail(e, IMDB_ERR_NOTFOUND, "constraint %s of table %s does not exist", o->aname ? o->aname : "?", cur->s.name);
+            return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_OBJECT, "constraint %s of table %s does not exist", o->aname ? o->aname : "?", cur->s.name);
         return IMDB_OK;
     case IMDB_ALTER_ADD_FK: /* F2b-2: catalog state: a name no live constraint holds, within the limit, its columns live
                              * (the parent, its key and the types: imdb_alter_check's, with the catalog; every live row
@@ -2564,7 +2564,7 @@ int imdb_sver_next(const imdb_schema_hist *h, const imdb_sver *cur, const imdb_o
         if (!o->fk || o->nfk != 1 || !imdb_fks_ok(o->fk, 1))
             return imdb_fail(e, IMDB_ERR_INVALID, "ADD FOREIGN KEY: a name, 1 to %u columns, an action", IMDB_MAX_KEY_COLS);
         if (h && (imdb_hist_check(h, o->fk->name) >= 0 || imdb_hist_fk(h, o->fk->name) >= 0))
-            return imdb_fail(e, IMDB_ERR_CONSTRAINT, "constraint %s for table %s already exists", o->fk->name, cur->s.name);
+            return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_OBJECT, "constraint %s for table %s already exists", o->fk->name, cur->s.name);
         if (h && h->nfk >= IMDB_MAX_FKS)
             return imdb_fail(e, IMDB_ERR_LIMIT, "a table has at most %u FOREIGN KEY constraints", IMDB_MAX_FKS);
         for (uint8_t k = 0; k < o->fk->ncols; k++)
@@ -2573,7 +2573,7 @@ int imdb_sver_next(const imdb_schema_hist *h, const imdb_sver *cur, const imdb_o
         return IMDB_OK;
     case IMDB_ALTER_DROP_FK:
         if (!o->aname || (h && imdb_hist_fk(h, o->aname) < 0))
-            return imdb_fail(e, IMDB_ERR_NOTFOUND, "constraint %s of table %s does not exist", o->aname ? o->aname : "?", cur->s.name);
+            return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_OBJECT, "constraint %s of table %s does not exist", o->aname ? o->aname : "?", cur->s.name);
         return IMDB_OK;
     case IMDB_ALTER_SET_TYPE:
         if (col->type == IMDB_T_DECIMAL && o->acol.type == IMDB_T_DECIMAL && o->acol.scale == col->scale &&
@@ -2604,7 +2604,7 @@ static int alter_not_null_check(imdb_table *t, int c, imdb_err *e)
         int rc = imdb_version_key(t, vid, c, &x);
         if (rc) return imdb_fail(e, rc, "SET NOT NULL: a row of table %s could not be read", t->s.name);
         if (x.null)
-            return imdb_fail(e, IMDB_ERR_CONSTRAINT, "column %s of table %s is NULL in a row: give every row a value first",
+            return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_NOT_NULL_VIOLATION, "column %s of table %s is NULL in a row: give every row a value first",
                              t->s.cols[c].name, t->s.name);
     }
     return IMDB_OK;
@@ -2634,11 +2634,11 @@ int imdb_alter_check(imdb_db *db, imdb_table *t, const imdb_op *o, imdb_err *e)
         const char *cn = NULL;
         if (imdb_checks_name_col(&t->hist, name, &cn, e)) return e->code;
         if (cn)
-            return imdb_fail(e, IMDB_ERR_INVALID, "check constraint %s names column %s: drop it first, then %s the column",
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "check constraint %s names column %s: drop it first, then %s the column",
                              cn, name, o->akind == IMDB_ALTER_DROP_COLUMN ? "drop" : "rename");
         if (imdb_gens_name_col(&t->hist, name, o->apos, &cn, e)) return e->code; /* F2c: likewise a generated column's */
         if (cn)
-            return imdb_fail(e, IMDB_ERR_INVALID, "generated column %s names column %s: drop it first, then %s the column",
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "generated column %s names column %s: drop it first, then %s the column",
                              cn, name, o->akind == IMDB_ALTER_DROP_COLUMN ? "drop" : "rename");
     }
     switch (o->akind) {
@@ -2662,26 +2662,26 @@ int imdb_alter_check(imdb_db *db, imdb_table *t, const imdb_op *o, imdb_err *e)
         int vrc = imdb_view_names_col(db, t->s.id, name, &vn, e);
         if (vrc) return vrc;
         if (vn)
-            return imdb_fail(e, IMDB_ERR_INVALID, "view %s reads table %s and names %s: drop it first, then %s the column",
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "view %s reads table %s and names %s: drop it first, then %s the column",
                              vn, t->s.name, name, o->akind == IMDB_ALTER_ADD_COLUMN ? "add" : "drop");
         for (uint32_t k = 0; o->akind == IMDB_ALTER_DROP_COLUMN && k < t->nidx; k++)
             for (uint8_t j = 0; j < t->idx[k].d.ncols; j++)
                 if (t->idx[k].d.cols[j] == (uint16_t)cur->at[o->apos])
-                    return imdb_fail(e, IMDB_ERR_INVALID, "index %s names column %s: drop it first, then the column",
+                    return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "index %s names column %s: drop it first, then the column",
                                      t->idx[k].d.name, name);
         return IMDB_OK;
     }
     case IMDB_ALTER_RENAME_TABLE:
         if (imdb_table_by_name(db, o->aname) || imdb_view_by_name(db, o->aname) || imdb_seq_by_name(db, o->aname) ||
             imdb_enum_by_name(db, o->aname)) /* F3g */
-            return imdb_fail(e, IMDB_ERR_CONSTRAINT, "a table or view %s already exists", o->aname);
+            return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_TABLE, "a table or view %s already exists", o->aname);
         /* fall through */
     case IMDB_ALTER_RENAME_COLUMN: {
         /* a rename: a live view's text names the old name, so its re-bind would fail (PostgreSQL rewrites the view's
          * stored tree; imagedb keeps the text as written, so it refuses: RESTRICT, as DROP is) */
         const imdb_view *dv = imdb_view_dependent(db, IMDB_VIEWDEP_TABLE, t->s.id);
         if (dv)
-            return imdb_fail(e, IMDB_ERR_INVALID, "view %s names table %s: drop it first, then rename", dv->name,
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "view %s names table %s: drop it first, then rename", dv->name,
                              t->s.name);
         return IMDB_OK;
     }
@@ -2898,7 +2898,7 @@ int imdb_drop_table_check(const imdb_db *db, const imdb_table *t, uint64_t reten
 {
     if (t->dropped_at) return imdb_fail(e, IMDB_ERR_NOTFOUND, "table %s was dropped already", t->s.name);
     const imdb_view *dv = restrict_deps ? imdb_view_dependent(db, IMDB_VIEWDEP_TABLE, t->s.id) : NULL; /* P2 S7: PostgreSQL's RESTRICT */
-    if (dv) return imdb_fail(e, IMDB_ERR_INVALID, "view %s names table %s: drop it first", dv->name, t->s.name);
+    if (dv) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "view %s names table %s: drop it first", dv->name, t->s.name);
     for (uint32_t ci = 0; restrict_deps && ci < db->nt; ci++) { /* F2b-2: RESTRICT, as a view's; s89 (M4): a listed child apart */
         const imdb_table *c = db->t[ci];
         if (!c || c->dropped_at || c->s.id == t->s.id) continue; /* a self-reference goes with its table */
@@ -2907,7 +2907,7 @@ int imdb_drop_table_check(const imdb_db *db, const imdb_table *t, uint64_t reten
         if (listed) continue;
         for (uint16_t i = 0; i < c->hist.nfk; i++)
             if (c->hist.fk[i].parent == t->s.id)
-                return imdb_fail(e, IMDB_ERR_INVALID, "foreign key %s references table %s: drop it first", c->hist.fk[i].name, t->s.name);
+                return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "foreign key %s references table %s: drop it first", c->hist.fk[i].name, t->s.name);
     }
     if (retention_us && !imdb_retention_ok(retention_us))
         return imdb_fail(e, IMDB_ERR_INVALID, "RETENTION is a second to a century, or FOREVER");
@@ -3054,10 +3054,10 @@ int imdb_create_view(imdb_db *db, imdb_viewdef *def, imdb_err *e)
     imdb_err e2 = {0};
     if (!db->in_txn) rc = imdb_fail(e, IMDB_ERR_STATE, "no transaction");
     else if (db->ntx || db->ntxseq) rc = imdb_fail(e, IMDB_ERR_STATE, "CREATE VIEW commits on its own");
-    else if (imdb_table_by_name(db, def->name)) rc = imdb_fail(e, IMDB_ERR_INVALID, "table %s exists already", def->name);
-    else if (imdb_view_by_name(db, def->name)) rc = imdb_fail(e, IMDB_ERR_INVALID, "view %s exists already", def->name);
-    else if (imdb_seq_by_name(db, def->name)) rc = imdb_fail(e, IMDB_ERR_INVALID, "sequence %s exists already", def->name);
-    else if (imdb_enum_by_name(db, def->name)) rc = imdb_fail(e, IMDB_ERR_INVALID, "type %s exists already", def->name); /* F3g */
+    else if (imdb_table_by_name(db, def->name)) rc = imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_TABLE, "table %s exists already", def->name);
+    else if (imdb_view_by_name(db, def->name)) rc = imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_TABLE, "view %s exists already", def->name);
+    else if (imdb_seq_by_name(db, def->name)) rc = imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_TABLE, "sequence %s exists already", def->name);
+    else if (imdb_enum_by_name(db, def->name)) rc = imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_OBJECT, "type %s exists already", def->name); /* F3g */
     else if (db->nviews >= IMDB_MAX_VIEWS)
         rc = imdb_fail(e, IMDB_ERR_LIMIT, "a database holds at most %u views, dropped ones counted", IMDB_MAX_VIEWS);
     if (!rc) {
@@ -3088,7 +3088,7 @@ int imdb_drop_view(imdb_db *db, imdb_view *v, imdb_err *e)
     if (db->ntx || db->ntxseq) return imdb_fail(e, IMDB_ERR_STATE, "DROP VIEW commits on its own");
     if (v->dropped_at) return imdb_fail(e, IMDB_ERR_NOTFOUND, "view %s was dropped already", v->name);
     const imdb_view *d = imdb_view_dependent(db, IMDB_VIEWDEP_VIEW, v->id);
-    if (d) return imdb_fail(e, IMDB_ERR_INVALID, "view %s names view %s: drop it first", d->name, v->name);
+    if (d) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "view %s names view %s: drop it first", d->name, v->name);
     imdb_op *op = tx_push(db, e);
     if (!op) return e->code;
     op->code = IMDB_OP_DROP_VIEW;
@@ -3208,10 +3208,10 @@ static int enum_drop_rule(const imdb_db *db, const imdb_enumdef *d, imdb_err *e)
 {
     const imdb_table *t = enum_used_by(db, d->id);
     if (t)
-        return imdb_fail(e, IMDB_ERR_INVALID, "table %s%s has a column of type %s: drop it first", t->s.name,
+        return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "table %s%s has a column of type %s: drop it first", t->s.name,
                          t->dropped_at ? " (dropped, its history still kept)" : "", d->name);
     const imdb_view *v = imdb_view_dependent(db, IMDB_VIEWDEP_TYPE, d->id);
-    if (v) return imdb_fail(e, IMDB_ERR_INVALID, "view %s uses type %s: drop it first", v->name, d->name);
+    if (v) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "view %s uses type %s: drop it first", v->name, d->name);
     return IMDB_OK;
 }
 
@@ -3248,7 +3248,7 @@ int imdb_enum_apply(imdb_db *db, imdb_op *o, uint64_t seq, imdb_err *e)
                          o->eid);
     imdb_enumdef *nd = NULL;
     if (imdb_enumdef_append(en->def, o->aname, len, &nd, &e2))
-        return e2.code == IMDB_ERR_NOMEM ? imdb_fail(e, e2.code, "%s", e2.msg)
+        return e2.code == IMDB_ERR_NOMEM ? imdb_fail_from(e, &e2, "%s", e2.msg)
                                          : imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: ADD VALUE: %s", (unsigned long long)seq, e2.msg);
     imdb_enum_add_install(db, o->eid, nd, seq);
     return IMDB_OK;
@@ -3275,7 +3275,7 @@ int imdb_create_enum(imdb_db *db, const char *name, const char *const *lab, cons
     if (enum_ddl_alone(db, "CREATE TYPE", e)) return e->code;
     if (imdb_enum_name_builtin(name)) return imdb_fail(e, IMDB_ERR_INVALID, "type %s: a built-in type's name", name);
     if (imdb_table_by_name(db, name) || imdb_view_by_name(db, name) || imdb_seq_by_name(db, name) || imdb_enum_by_name(db, name))
-        return imdb_fail(e, IMDB_ERR_INVALID, "a table, view, sequence or type %s exists already", name);
+        return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_OBJECT, "a table, view, sequence or type %s exists already", name);
     if (db->nenums >= IMDB_MAX_ENUMS)
         return imdb_fail(e, IMDB_ERR_LIMIT, "a database holds at most %u ENUM types, dropped ones counted", IMDB_MAX_ENUMS);
     imdb_enumdef *def = NULL;
@@ -3309,7 +3309,7 @@ int imdb_enum_add_value(imdb_db *db, imdb_enum *en, const char *lab, size_t len,
     if (!imdb_enum_label_ok(lab, len))
         return imdb_fail(e, IMDB_ERR_INVALID, "an ENUM label is 0 to %u bytes of UTF-8 without NUL", IMDB_MAX_ENUM_LABEL);
     if (imdb_enumdef_find(en->def, lab, len) >= 0)
-        return if_not_exists ? IMDB_OK : imdb_fail(e, IMDB_ERR_CONSTRAINT, "type %s holds that label already", en->def->name);
+        return if_not_exists ? IMDB_OK : imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_OBJECT, "type %s holds that label already", en->def->name);
     imdb_enumdef *nd = NULL;
     if (imdb_enumdef_append(en->def, lab, len, &nd, e)) return e->code;
     char *a = imdb_alloc(len + 1, e);
@@ -3423,7 +3423,7 @@ int imdb_create_sequence(imdb_db *db, imdb_seqdef *d, imdb_err *e)
     if (!db->in_txn) return imdb_fail(e, IMDB_ERR_STATE, "no transaction");
     if (imdb_table_by_name(db, d->name) || imdb_view_by_name(db, d->name) || imdb_seq_by_name(db, d->name) ||
         imdb_enum_by_name(db, d->name)) /* F3g: one name space with the types */
-        return imdb_fail(e, IMDB_ERR_INVALID, "a table, view or sequence %s exists already", d->name);
+        return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_TABLE, "a table, view or sequence %s exists already", d->name);
     d->id = db->nseqs;
     if (!imdb_seqdef_ok(d))
         return imdb_fail(e, IMDB_ERR_INVALID, "sequence %s: MINVALUE below MAXVALUE, START between them, an INCREMENT, all "
@@ -3829,7 +3829,7 @@ static int unique_build_into(imdb_table *t, const imdb_index *ix, imdb_uidx *u, 
         if (v->end != IMDB_LIVE || !ukey_vals_version(t, vid, ix, vals)) continue;
         if ((rc = ukey(ix, vals, &b, &k, e))) break;
         if (imdb_hmap_get(&u->map, &k))
-            rc = imdb_fail(e, IMDB_ERR_CONSTRAINT, "table %s holds a key of unique index %s twice", t->s.name, ix->d.name);
+            rc = imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_UNIQUE_VIOLATION, "table %s holds a key of unique index %s twice", t->s.name, ix->d.name);
         else /* committed: its chain begins with it, and no link of it is ever read */
             rc = imdb_hmap_put(&u->map, &k, vid, e);
     }
@@ -3912,7 +3912,7 @@ static int unique_check(imdb_db *db, imdb_table *t, const uint8_t *row, size_t l
             const imdb_version *v = imdb_vh(t, vid);
             bool own = v->begin > db->seq;
             if (v->end == IMDB_LIVE && (own || v->begin <= snap))
-                rc = imdb_fail(e, IMDB_ERR_CONSTRAINT, "duplicate key in unique index %s (table %s)", ix->d.name,
+                rc = imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_UNIQUE_VIOLATION, "duplicate key in unique index %s (table %s)", ix->d.name,
                                t->s.name);
             else if (v->end == IMDB_LIVE)
                 rc = imdb_fail(e, IMDB_ERR_CONFLICT,
@@ -4329,7 +4329,7 @@ int imdb_evict(imdb_db *db, uint64_t floor, imdb_err *e)
     int rc = IMDB_OK;
     for (uint32_t i = 0; i < db->nt; i++) {
         imdb_err e2 = {0};
-        if (evict_table(db->t[i], floor, &e2) && !rc) rc = imdb_fail(e, e2.code, "%s", e2.msg);
+        if (evict_table(db->t[i], floor, &e2) && !rc) rc = imdb_fail_from(e, &e2, "%s", e2.msg);
     }
     /* every version ended past the floor is still held, whatever a table's pass did: the floor is the reads' */
     db->mem_floor = floor;
@@ -4389,7 +4389,7 @@ int imdb_index_check(const imdb_db *db, const imdb_schema *s, const imdb_index_d
     if (!imdb_index_def_ok(d, s))
         return imdb_fail(e, IMDB_ERR_INVALID, "an index takes 1 to %u distinct columns of table %s", IMDB_MAX_INDEX_COLS,
                          s->name);
-    if (imdb_index_find(db, d->name, NULL)) return imdb_fail(e, IMDB_ERR_INVALID, "index %s exists already", d->name);
+    if (imdb_index_find(db, d->name, NULL)) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_TABLE, "index %s exists already", d->name);
     return IMDB_OK;
 }
 
@@ -4413,7 +4413,7 @@ int imdb_create_index(imdb_db *db, imdb_table *t, const imdb_index_def *d, imdb_
     }
     int rc = index_build(t, &t->idx[at], e);
     if (!rc && (rc = imdb_index_unique_build(t, &t->idx[at], e)) == IMDB_ERR_CONSTRAINT)
-        rc = imdb_fail(e, IMDB_ERR_CONSTRAINT, "could not create unique index %s: two live rows of table %s share a key",
+        rc = imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_UNIQUE_VIOLATION, "could not create unique index %s: two live rows of table %s share a key",
                        d->name, t->s.name);
     if (rc || index_op(db, IMDB_OP_CREATE_INDEX, t, d, e)) {
         uint32_t pos = 0;
@@ -4429,7 +4429,7 @@ int imdb_drop_index(imdb_db *db, const char *name, imdb_err *e)
     if (db->ntx || db->ntxseq) return imdb_fail(e, IMDB_ERR_STATE, "DROP INDEX commits on its own");
     uint32_t pos = 0;
     imdb_table *t = imdb_index_find(db, name, &pos);
-    if (!t) return imdb_fail(e, IMDB_ERR_INVALID, "no index %s", name);
+    if (!t) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_UNDEFINED_OBJECT, "no index %s", name);
     imdb_index_def d = t->idx[pos].d;
     if (index_op(db, IMDB_OP_DROP_INDEX, t, &d, e)) return e->code;
     imdb_index_remove(t, pos);
@@ -4604,8 +4604,8 @@ static int insert_row_body(imdb_db *db, imdb_table *t, const uint8_t *row, size_
     if (dup != IMDB_NONE) {
         char kn[IMDB_MAX_KEY_COLS * (IMDB_MAX_IDENT + 2) + 1];
         imdb_key_names(&t->s, kn, sizeof kn);
-        if (t->s.npk == 1) rc = imdb_fail(e, IMDB_ERR_CONSTRAINT, "duplicate primary key in table %s (column %s)", t->s.name, kn);
-        else rc = imdb_fail(e, IMDB_ERR_CONSTRAINT, "duplicate primary key in table %s (columns %s)", t->s.name, kn);
+        if (t->s.npk == 1) rc = imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_UNIQUE_VIOLATION, "duplicate primary key in table %s (column %s)", t->s.name, kn);
+        else rc = imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_UNIQUE_VIOLATION, "duplicate primary key in table %s (columns %s)", t->s.name, kn);
         goto out;
     }
     if (head && imdb_vh(t, *head)->end == IMDB_LIVE) {
@@ -6395,7 +6395,7 @@ int imdb_open(const char *path, const imdb_open_opts *o, imdb_db **out, imdb_err
         bool mrep = false;
         imdb_err em = {0};
         if (read_meta(db->dirfd, &mid, &mrep, &em) == IMDB_ERR_UNSUPPORTED) {
-            rc = imdb_fail(e, em.code, "%s", em.msg);
+            rc = imdb_fail_from(e, &em, "%s", em.msg);
             goto fail;
         }
     }
@@ -6417,7 +6417,7 @@ int imdb_open(const char *path, const imdb_open_opts *o, imdb_db **out, imdb_err
     imdb_err ed = {0};
     if (imdb_durable_read(db->dirfd, &db->dur, &db->have_dur, &ed)) {
         if (ed.code == IMDB_ERR_UNSUPPORTED) { /* format 1: a later imagedb's watermark, never republished over */
-            rc = imdb_fail(e, ed.code, "%s", ed.msg);
+            rc = imdb_fail_from(e, &ed, "%s", ed.msg);
             goto fail;
         }
         db->have_dur = false; /* a damaged final frame then counts as damage, not as a torn append */

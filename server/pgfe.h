@@ -73,7 +73,6 @@ int pgfe_scram_final(pgfe_scram *st, const uint8_t *body, size_t len, const uint
 void pgfe_put_auth(imdbw_buf *b, uint32_t code, const void *data, size_t n); /* 'R' */
 void pgfe_put_error(imdbw_buf *b, bool fatal, const char *sqlstate, const char *msg);
 /* an engine error code (IMDB_ERR_*, negative) as a SQLSTATE */
-const char *pgfe_sqlstate(int code);
 
 /* a connection's two streams after the login */
 typedef struct pgfe pgfe;

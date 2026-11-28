@@ -1509,7 +1509,7 @@ static int run_batch(vctx *x, vbatch *b, imdb_lthash *states, uint64_t seg_first
         if (b->f[i].digest_bad)
             return imdb_fail(e, IMDB_ERR_VERIFY, "verify: commit %llu: recorded state digest is wrong",
                              (unsigned long long)b->f[i].c.seq);
-    if (orc) return imdb_fail(e, oe.code, "%s", oe.msg);
+    if (orc) return imdb_fail_from(e, &oe, "%s", oe.msg);
     return IMDB_OK;
 }
 
@@ -2022,7 +2022,7 @@ static int verify_lake(imdb_db *db, const vctx *x, imdb_verify_report *rep, imdb
         if (imdb_lake_read_object(ofd, m.prev_manifest, ".man", &pb, &pl, &e2))
             rc = e2.code == IMDB_ERR_NOTFOUND
                      ? imdb_fail(e, IMDB_ERR_VERIFY, "lake: the retained generation the manifest names is missing")
-                     : imdb_fail(e, e2.code, "%s", e2.msg);
+                     : imdb_fail_from(e, &e2, "%s", e2.msg);
         else if (!(rc = imdb_manifest_parse(pb, pl, &pm, e)))
             rc = add_refs(&refs, &nrefs, &caprefs, m.prev_manifest, &pm, e);
     }
@@ -2037,7 +2037,7 @@ static int verify_lake(imdb_db *db, const vctx *x, imdb_verify_report *rep, imdb
         memset(&qm, 0, sizeof qm);
         imdb_err e2 = {0};
         if (imdb_lake_read_object(ofd, x->pin[i], ".man", &qb, &ql, &e2)) {
-            if (e2.code != IMDB_ERR_NOTFOUND) rc = imdb_fail(e, e2.code, "%s", e2.msg); /* gone: nothing kept */
+            if (e2.code != IMDB_ERR_NOTFOUND) rc = imdb_fail_from(e, &e2, "%s", e2.msg); /* gone: nothing kept */
         } else if (!(rc = imdb_manifest_parse(qb, ql, &qm, e))) {
             rc = add_refs(&refs, &nrefs, &caprefs, x->pin[i], &qm, e);
         }

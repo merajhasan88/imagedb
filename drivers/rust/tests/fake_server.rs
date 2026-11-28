@@ -182,7 +182,7 @@ fn rows_need_their_statements_columns() {
 fn an_error_then_the_close_is_the_reason() {
     // a login answered, then refused for a bound: ERROR 3 unasked, then the close (no READY)
     let (p, t) = fake("closed", true, |s| {
-        s.write_all(&frame(&Msg::Error(ServerError { code: 3, index: 0, message: "too many connections for this role".into() }))).unwrap();
+        s.write_all(&frame(&Msg::Error(ServerError { code: 3, index: 0, sqlstate: "54000".into(), message: "too many connections for this role".into() }))).unwrap();
         s.flush().unwrap();
         let _ = s.shutdown(std::net::Shutdown::Write);
         let _ = read_frame(s); // the lingering close: read what the client sends, then close
@@ -193,7 +193,7 @@ fn an_error_then_the_close_is_the_reason() {
     t.join().unwrap();
     // the failed send's path: the server gone whole, its last frame an ERROR
     let (p, t) = fake("closed2", true, |s| {
-        s.write_all(&frame(&Msg::Error(ServerError { code: 15, index: 0, message: "ended by a KILL".into() }))).unwrap();
+        s.write_all(&frame(&Msg::Error(ServerError { code: 15, index: 0, sqlstate: "57014".into(), message: "ended by a KILL".into() }))).unwrap();
     });
     let mut c = Client::connect_unix(&p, "alice", "pencil").unwrap();
     t.join().unwrap(); // the server's socket is closed now
@@ -202,7 +202,7 @@ fn an_error_then_the_close_is_the_reason() {
     assert!(matches!(&e, Error::Closed(se) if se.code == 15), "{e:?}");
     // ... and when the last frame is READY, the plain I/O error
     let (p, t) = fake("closed3", true, |s| {
-        s.write_all(&frame(&Msg::Error(ServerError { code: 4, index: 0, message: "an earlier statement's".into() }))).unwrap();
+        s.write_all(&frame(&Msg::Error(ServerError { code: 4, index: 0, sqlstate: "22000".into(), message: "an earlier statement's".into() }))).unwrap();
         s.write_all(&frame(&Msg::Ready(0))).unwrap();
     });
     let mut c = Client::connect_unix(&p, "alice", "pencil").unwrap();
@@ -222,7 +222,7 @@ fn an_error_then_the_close_is_the_reason() {
     // ... and when the last frame is an ERROR of a code past 64 (not an engine's: client.c:143 gives no reason then),
     // the plain I/O error on the failed send's path and on the read's alike
     let (p, t) = fake("closed4", true, |s| {
-        s.write_all(&frame(&Msg::Error(ServerError { code: 65, index: 0, message: "not an engine's code".into() }))).unwrap();
+        s.write_all(&frame(&Msg::Error(ServerError { code: 65, index: 0, sqlstate: "XX000".into(), message: "not an engine's code".into() }))).unwrap();
     });
     let mut c = Client::connect_unix(&p, "alice", "pencil").unwrap();
     t.join().unwrap();
@@ -244,7 +244,7 @@ fn a_cancel_with_nothing_outstanding_is_never_sent() {
         assert_eq!(ty, wire::QUERY);
         let (ty, _) = read_frame(s).unwrap();
         assert_eq!(ty, wire::CANCEL);
-        s.write_all(&frame(&Msg::Error(ServerError { code: 15, index: 0, message: "canceled".into() }))).unwrap();
+        s.write_all(&frame(&Msg::Error(ServerError { code: 15, index: 0, sqlstate: "57014".into(), message: "canceled".into() }))).unwrap();
         s.write_all(&frame(&Msg::Ready(0))).unwrap();
     });
     let mut c = Client::connect_unix(&p, "alice", "pencil").unwrap();
@@ -293,7 +293,7 @@ fn session_frame_at_the_login() {
         assert!(matches!(e, imagedb::Error::Protocol { .. }), "a protocol error: {e}");
         t.join().unwrap();
     }
-    let er = Msg::Error(imagedb::ServerError { code: 3, index: 0, message: "too many connections for this role".into() });
+    let er = Msg::Error(imagedb::ServerError { code: 3, index: 0, sqlstate: "54000".into(), message: "too many connections for this role".into() });
     let (p, t) = fake_first("sess3", er.encode().unwrap());
     let e = Connection::connect_unix(&p, "alice", PW, Some(Duration::from_secs(10))).err().expect("refused");
     assert!(e.to_string().contains("the server refused the login: too many connections"), "the refusal: {e}");

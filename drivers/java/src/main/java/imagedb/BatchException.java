@@ -12,8 +12,8 @@ public final class BatchException extends ImagedbException {
     private static final long serialVersionUID = 1L;
     private final transient List<Result> done;
 
-    BatchException(int code, int index, String message, List<Result> done) {
-        super(code, index, message, true, null);
+    BatchException(int code, int index, String message, List<Result> done, String sqlState) {
+        super(code, index, message, true, null, sqlState); // L2: the ERROR's SQLSTATE
         this.done = Collections.unmodifiableList(done);
     }
 

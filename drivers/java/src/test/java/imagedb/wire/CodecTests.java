@@ -339,7 +339,7 @@ public final class CodecTests {
             for (int t : new int[] {0, 1, 12, 63, 76, 255}) check(headVerdict(5, t) != 0, "a server type " + t + " refused");
             Object[][] cases = {
                 {Wire.COLUMNS, "0100 01ff 03 0000 0000", -1}, {Wire.COLUMNS, "0100 0161 0d 0000 0000 0100 01 80", -1},
-                {Wire.DONE, "0100 ff 0000000000000000 00 00", -1}, {Wire.ERROR, "05000000 00000000 0100 00", -1},
+                {Wire.DONE, "0100 ff 0000000000000000 00 00", -1}, {Wire.ERROR, "05000000 00000000 3233353035 0100 00", -1},
                 {Wire.WARNING, "0200 c0af", -1}, {Wire.ROWS, "01000000 00", -1}, {Wire.COLUMNS, "0000", -1},
                 {Wire.COLUMNS, "0100 0161 05 2700 0000", -1}, {Wire.COLUMNS, "0100 0161 05 0200 0300", -1},
                 {Wire.COLUMNS, "0100 0161 05 2600 2600", 0}, {Wire.COLUMNS, "0100 0161 01 0800 0000", -1},
@@ -352,8 +352,12 @@ public final class CodecTests {
                 {Wire.COLUMNS, "0100 0165 0d 0000 0000 0200 0161 0161", Wire.E_CORRUPT}, // t_wire.c 856: a label twice
                 {Wire.DONE, "0000 0000000000000000 02 00", -1}, {Wire.DONE, "0000 0000000000000000 00 00", 0},
                 {Wire.DONE, "0000 ffffffffffffffff 00 00", 0}, {Wire.DONE, "0000 00 00", -1},
-                {Wire.ERROR, "05000000 00100000 0000", -1}, {Wire.ERROR, "00000000 00000000 0000", -1},
-                {Wire.ERROR, "05000000 ff0f0000 0000", 0}, {Wire.READY, "03", -1}, {Wire.READY, "", -1},
+                {Wire.ERROR, "05000000 00100000 3233353035 0000", -1}, {Wire.ERROR, "00000000 00000000 3233353035 0000", -1},
+                {Wire.ERROR, "05000000 ff0f0000 0000", -1}, {Wire.ERROR, "05000000 ff0f0000 3233353061 0000", -1},
+                {Wire.ERROR, "05000000 ff0f0000 3233353000 0000", -1},
+                {Wire.ERROR, "05000000 ff0f0000 32333530 0000", -1}, {Wire.ERROR, "05000000 ff0f0000 3233203035 0000", -1},
+                {Wire.ERROR, "05000000 ff0f0000 3432503031 0000", 0},
+                {Wire.ERROR, "05000000 ff0f0000 3233353035 0000", 0}, {Wire.READY, "03", -1}, {Wire.READY, "", -1},
                 {Wire.KILL_DONE, "01 0100000000000000", 0}, {Wire.KILL_DONE, "02 0100000000000000", -1},
                 {Wire.KILL_DONE, "03 0100000000000000", -1}, {Wire.KILL_DONE, "00 0000000000000000", -1},
                 {Wire.SESSION, "0100000000000000", 0}, {Wire.SESSION, "ffffffffffffffff", 0}, {Wire.SESSION, "0000000000000000", -1},

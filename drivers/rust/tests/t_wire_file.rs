@@ -176,5 +176,5 @@ fn body_bounds_from_the_file() {
         }
     }
     eprintln!("t_wire.c's body() bounds: {ok} taken, {no} refused, {lim} refused as LIMIT");
-    assert_eq!((ok, no, lim), (20, 65, 3), "t_wire.c on 2026-11-24 (SESSION's five): 20 literal bodies taken, 65 refused, 3 as LIMIT");
+    assert_eq!((ok, no, lim), (21, 70, 3), "t_wire.c on 2026-11-27 (L2: ERROR's SQLSTATE, one taken and five refused more): 21 literal bodies taken, 70 refused, 3 as LIMIT");
 }

@@ -36,11 +36,11 @@ static unsigned __int128 mag(__int128 v) { return v < 0 ? (unsigned __int128)0 -
 
 static int overflow(imdb_err *e, uint8_t t)
 {
-    return imdb_fail(e, IMDB_ERR_LIMIT, t == IMDB_T_INT64 ? "INT64 overflow in an expression"
+    return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, t == IMDB_T_INT64 ? "INT64 overflow in an expression"
                                                           : "a DECIMAL result of more than 38 digits in an expression");
 }
 
-static int div0(imdb_err *e) { return imdb_fail(e, IMDB_ERR_INVALID, "division by zero"); }
+static int div0(imdb_err *e) { return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DIVISION_BY_ZERO, "division by zero"); }
 
 int imdb_x_type(uint8_t op, uint8_t ta, uint8_t sa, uint8_t tb, uint8_t sb, uint8_t *rt, uint8_t *rs, imdb_err *e)
 {
@@ -126,7 +126,7 @@ void imdb_x_to_iv(const imdb_xval *v, imdb_value *out)
  * interval_justify_hours, timestamp_pl_interval); its answers checked against a postgres:14 container
  * (docs/f3f-design.md). Each field's result past its int32 or int64 is PostgreSQL's "interval out of range" ---- */
 
-static int iv_range(imdb_err *e) { return imdb_fail(e, IMDB_ERR_LIMIT, "an INTERVAL out of range in an expression"); }
+static int iv_range(imdb_err *e) { return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_DATETIME_RANGE, "an INTERVAL out of range in an expression"); }
 
 static int iv_out(__int128 mon, __int128 day, __int128 us, imdb_xval *out, imdb_err *e)
 {
@@ -292,14 +292,14 @@ int imdb_x_arith(uint8_t op, const imdb_xval *a, const imdb_xval *b, uint8_t rt,
             break;
         default: return imdb_fail(e, IMDB_ERR_INVALID, "%% is not defined on FLOAT64");
         }
-        if (!isfinite(r)) return imdb_fail(e, IMDB_ERR_LIMIT, "a FLOAT64 result out of range in an expression");
+        if (!isfinite(r)) return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "a FLOAT64 result out of range in an expression");
         out->f = r;
         return IMDB_OK;
     }
     __int128 x = a->i, y = b->i, r = 0;
     if (rt == IMDB_T_DATE) { /* F3b: days added or taken away; a day past 0001-01-01 or 9999-12-31 an error */
         r = op == EX_ADD ? x + y : x - y; /* both within int64: no overflow in __int128 */
-        if (r < IMDB_DATE_MIN || r > IMDB_DATE_MAX) return imdb_fail(e, IMDB_ERR_LIMIT, "a DATE result out of range");
+        if (r < IMDB_DATE_MIN || r > IMDB_DATE_MAX) return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_DATETIME_RANGE, "a DATE result out of range");
         out->i = r;
         return IMDB_OK;
     }
@@ -443,18 +443,18 @@ int imdb_x_assign(const imdb_column *c, const imdb_xval *v, imdb_value *out, imd
     switch (c->type) {
     case IMDB_T_INT64:
         if (v->type != IMDB_T_INT64)
-            return imdb_fail(e, IMDB_ERR_INVALID, "column %s expects an integer: a DECIMAL or FLOAT64 value is not converted", c->name);
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATATYPE_MISMATCH, "column %s expects an integer: a DECIMAL or FLOAT64 value is not converted", c->name);
         if (v->i < INT64_MIN || v->i > INT64_MAX) return overflow(e, IMDB_T_INT64);
         out->i = (int64_t)v->i;
         break;
     case IMDB_T_DECIMAL: {
         if (v->type != IMDB_T_INT64 && v->type != IMDB_T_DECIMAL)
-            return imdb_fail(e, IMDB_ERR_INVALID, "column %s expects a DECIMAL: a FLOAT64 value is not converted", c->name);
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATATYPE_MISMATCH, "column %s expects a DECIMAL: a FLOAT64 value is not converted", c->name);
         int s = v->type == IMDB_T_DECIMAL ? v->scale : 0;
         __int128 r = v->i;
         if (s < c->scale) {
             if (!rescale(r, s, c->scale, &r))
-                return imdb_fail(e, IMDB_ERR_LIMIT, "column %s: value exceeds DECIMAL(%u,%u)", c->name, c->precision, c->scale);
+                return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "column %s: value exceeds DECIMAL(%u,%u)", c->name, c->precision, c->scale);
         } else if (s > c->scale) { /* PostgreSQL's assignment: half away from zero */
             unsigned __int128 d = p10(s - c->scale), m = mag(r), q = m / d, rem = m % d;
             if (rem >= d - rem) q++;
@@ -462,27 +462,27 @@ int imdb_x_assign(const imdb_column *c, const imdb_xval *v, imdb_value *out, imd
         }
         /* F3e: the precision before the form is taken, so a narrow column's value is never cut to 64 bits */
         if (mag(r) >= p10(c->precision))
-            return imdb_fail(e, IMDB_ERR_LIMIT, "column %s: value exceeds DECIMAL(%u,%u)", c->name, c->precision, c->scale);
+            return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "column %s: value exceeds DECIMAL(%u,%u)", c->name, c->precision, c->scale);
         imdb_dec_set(out, r, imdb_dec_wide(c->precision));
         break;
     }
     case IMDB_T_ENUM: /* F3g: a value of its own type alone (a label is read at binding, values are not converted) */
         if (v->type != IMDB_T_ENUM || v->eid != c->eid)
-            return imdb_fail(e, IMDB_ERR_INVALID, "column %s expects a value of its ENUM type", c->name);
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATATYPE_MISMATCH, "column %s expects a value of its ENUM type", c->name);
         out->i = (int64_t)v->i;
         out->eid = c->eid;
         break;
     case IMDB_T_FLOAT64: {
         double d;
         if (!is_num(v->type))
-            return imdb_fail(e, IMDB_ERR_INVALID, "column %s expects a number", c->name);
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATATYPE_MISMATCH, "column %s expects a number", c->name);
         if (to_f64(v, &d, e)) return e->code;
         out->i = imdb_f64_key(d); /* -0.0 becomes 0.0: one encoding per value */
         break;
     }
     default:
         if (v->type != c->type)
-            return imdb_fail(e, IMDB_ERR_INVALID, "column %s expects a %s", c->name, imdb_type_name(c->type));
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATATYPE_MISMATCH, "column %s expects a %s", c->name, imdb_type_name(c->type));
         if (imdb_type_bytes(c->type)) out->s = v->s, out->len = v->len;
         else if (c->type == IMDB_T_INTERVAL) imdb_x_to_iv(v, out); /* F3f */
         else out->i = (int64_t)v->i;
@@ -1136,14 +1136,14 @@ static bool f64_dec(double f, int s, __int128 *out)
 static int dec_fit(__int128 r, int s, const imdb_column *c, __int128 *out, imdb_err *e)
 {
     if (s < c->scale) {
-        if (!rescale(r, s, c->scale, &r)) return imdb_fail(e, IMDB_ERR_LIMIT, "CAST: the value exceeds DECIMAL(%u,%u)", c->precision, c->scale);
+        if (!rescale(r, s, c->scale, &r)) return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "CAST: the value exceeds DECIMAL(%u,%u)", c->precision, c->scale);
     } else if (s > c->scale) {
         unsigned __int128 d = p10(s - c->scale), m = mag(r), q = m / d, rem = m % d;
         if (rem >= d - rem) q++;
         r = r < 0 ? -(__int128)q : (__int128)q;
     }
     if (mag(r) >= p10(c->precision ? c->precision : 18))
-        return imdb_fail(e, IMDB_ERR_LIMIT, "CAST: the value exceeds DECIMAL(%u,%u)", c->precision, c->scale);
+        return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "CAST: the value exceeds DECIMAL(%u,%u)", c->precision, c->scale);
     *out = r;
     return IMDB_OK;
 }
@@ -1153,16 +1153,19 @@ static int ts_range(int64_t v, imdb_err *e);
 static int x_zone_fn(uint8_t fn, const imdb_xnode *b, const imdb_xval *a, unsigned n, imdb_xenv *env, imdb_xval *out,
                      imdb_err *e);
 
-static int cast_bad(const imdb_column *c, imdb_err *e) /* never the text itself: a row's value (design.md §5) */
+/* never the text itself: a row's value (design.md §5); L1: the parser's condition where it gave one (a date's field out of
+ * range 22008, its shape 22007, a number past its range 22003), else a text of no value of the type (22P02) */
+static int cast_bad(const imdb_column *c, const imdb_err *pe, imdb_err *e)
 {
-    return imdb_fail(e, IMDB_ERR_INVALID, "CAST: a text that is not a valid %s", imdb_type_name(c->type));
+    int cond = pe && pe->cond ? pe->cond : IMDB_COND_INVALID_TEXT;
+    return imdb_fail_c(e, IMDB_ERR_INVALID, cond, "CAST: a text that is not a valid %s", imdb_type_name(c->type));
 }
 
 /* F3a: a CAST's integer within its target's width (SMALLINT, INTEGER), refused past it as PostgreSQL does */
 static int int_width(const imdb_column *c, int64_t v, imdb_err *e)
 {
     if (imdb_int_fits(c->precision, v)) return IMDB_OK;
-    return imdb_fail(e, IMDB_ERR_LIMIT, "CAST: the value exceeds %s", imdb_int_name(c->precision));
+    return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "CAST: the value exceeds %s", imdb_int_name(c->precision));
 }
 
 int imdb_x_cast(const imdb_xval *v, const imdb_column *c, imdb_xenv *env, imdb_xval *out, imdb_err *e)
@@ -1185,7 +1188,7 @@ int imdb_x_cast(const imdb_xval *v, const imdb_column *c, imdb_xenv *env, imdb_x
         if (!d) return imdb_fail(e, IMDB_ERR_STATE, "a CAST to an ENUM type with no labels to read it by");
         int k = imdb_enumdef_find(d, (const char *)v->s, v->len);
         if (k < 0 || k >= imdb_enumdef_count_at(d, env->enum_snap)) /* never the text: a row's value (design.md §5) */
-            return imdb_fail(e, IMDB_ERR_INVALID, "CAST: a text that is not a label of type %s", d->name);
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_INVALID_TEXT, "CAST: a text that is not a label of type %s", d->name);
         out->i = k;
         return IMDB_OK;
     }
@@ -1195,7 +1198,7 @@ int imdb_x_cast(const imdb_xval *v, const imdb_column *c, imdb_xenv *env, imdb_x
         int64_t i;
         switch (c->type) {
         case IMDB_T_INT64:
-            if (imdb_parse_int64(s, v->len, &i, &pe)) return cast_bad(c, e);
+            if (imdb_parse_int64(s, v->len, &i, &pe)) return cast_bad(c, &pe, e);
             out->i = i;
             return int_width(c, (int64_t)out->i, e); /* F3a: SMALLINT's and INTEGER's ranges, as PostgreSQL's */
         case IMDB_T_DECIMAL: {
@@ -1204,29 +1207,29 @@ int imdb_x_cast(const imdb_xval *v, const imdb_column *c, imdb_xenv *env, imdb_x
                 memset(&d, 0, sizeof d);
                 d.i = i;
             } else if (imdb_x_parse_decimal(s, v->len, &d, &pe)) {
-                return cast_bad(c, e);
+                return cast_bad(c, NULL, e);
             }
             return dec_fit(d.i, d.scale, c, &out->i, e);
         }
         case IMDB_T_FLOAT64:
-            if (imdb_parse_float64(s, v->len, &i, &pe)) return cast_bad(c, e);
+            if (imdb_parse_float64(s, v->len, &i, &pe)) return cast_bad(c, &pe, e);
             out->f = imdb_f64_value(i);
             return IMDB_OK;
         case IMDB_T_BOOL:
             if (v->len == 4 && !strncasecmp(s, "true", 4)) out->i = 1;
             else if (v->len == 5 && !strncasecmp(s, "false", 5)) out->i = 0;
-            else return cast_bad(c, e);
+            else return cast_bad(c, NULL, e);
             return IMDB_OK;
         case IMDB_T_TIMESTAMP:
-            if (imdb_parse_timestamp(s, v->len, &i, &pe)) return cast_bad(c, e);
+            if (imdb_parse_timestamp(s, v->len, &i, &pe)) return cast_bad(c, &pe, e);
             out->i = i;
             return IMDB_OK;
         case IMDB_T_DATE: /* F3b: the literal's rules */
-            if (imdb_parse_date(s, v->len, &i, &pe)) return cast_bad(c, e);
+            if (imdb_parse_date(s, v->len, &i, &pe)) return cast_bad(c, &pe, e);
             out->i = i;
             return IMDB_OK;
         case IMDB_T_TIME:
-            if (imdb_parse_time(s, v->len, &i, &pe)) return cast_bad(c, e);
+            if (imdb_parse_time(s, v->len, &i, &pe)) return cast_bad(c, &pe, e);
             out->i = i;
             return IMDB_OK;
         case IMDB_T_TIMESTAMPTZ: /* P2: the literal's rules: its offset, its zone, or the session's zone */
@@ -1278,7 +1281,7 @@ int imdb_x_cast(const imdb_xval *v, const imdb_column *c, imdb_xenv *env, imdb_x
             return dec_fit(v->i, v->type == IMDB_T_DECIMAL ? v->scale : 0, c, &out->i, e);
         if (v->type == IMDB_T_FLOAT64) {
             __int128 r;
-            if (!f64_dec(v->f, c->scale, &r)) return imdb_fail(e, IMDB_ERR_LIMIT, "CAST: the value exceeds DECIMAL(%u,%u)", c->precision, c->scale);
+            if (!f64_dec(v->f, c->scale, &r)) return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "CAST: the value exceeds DECIMAL(%u,%u)", c->precision, c->scale);
             return dec_fit(r, c->scale, c, &out->i, e);
         }
         break;
@@ -1320,7 +1323,7 @@ int imdb_x_cast(const imdb_xval *v, const imdb_column *c, imdb_xenv *env, imdb_x
             int64_t l = (int64_t)v->i;
             if (v->type == IMDB_T_TIMESTAMPTZ) l += (int64_t)imdb_x_tz_off(env, env ? env->zone : NULL, l) * 1000000;
             out->i = l / IMDB_DAY_US - (l % IMDB_DAY_US < 0); /* the floor: a day before 1970 too */
-            return out->i < IMDB_DATE_MIN || out->i > IMDB_DATE_MAX ? imdb_fail(e, IMDB_ERR_LIMIT, "a DATE out of range") : IMDB_OK;
+            return out->i < IMDB_DATE_MIN || out->i > IMDB_DATE_MAX ? imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_DATETIME_RANGE, "a DATE out of range") : IMDB_OK;
         }
         if (v->type != c->type) break;
         out->i = v->i;
@@ -1351,7 +1354,7 @@ int imdb_x_cast(const imdb_xval *v, const imdb_column *c, imdb_xenv *env, imdb_x
     case IMDB_T_TEXT: { /* F3c: CAST(x AS VARCHAR(n)) refuses a longer value (PostgreSQL's cuts it: never guessed here) */
         int rc = cast_to_text(v, env, out, e);
         if (!rc && c->vlen && !out->null && imdb_utf8_chars(out->s, out->len) > c->vlen)
-            return imdb_fail(e, IMDB_ERR_LIMIT, "CAST: the value is longer than VARCHAR(%u)", c->vlen);
+            return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_STRING_TRUNCATION, "CAST: the value is longer than VARCHAR(%u)", c->vlen);
         return rc;
     }
     default: break;

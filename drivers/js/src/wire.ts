@@ -248,6 +248,9 @@ export class Reader {
 }
 
 /* ---- an output buffer: grown by doubling, bounded by a frame (a write past 16 MiB and its head is refused) ---- */
+/* L2: an ERROR's SQLSTATE, PostgreSQL's: five of 0-9 and A-Z */
+const SQLSTATE = /^[0-9A-Z]{5}$/;
+
 export class Writer {
     b: Buffer;
     len = 0;
@@ -807,7 +810,7 @@ export type ServerMsg =
     | { type: 64; columns: WireColumn[] }
     | { type: 65; rows: WireValue[][] }
     | { type: 66; done: DoneMsg }
-    | { type: 67; code: number; index: number; message: string }
+    | { type: 67; code: number; index: number; sqlstate: string; message: string } /* L2: PostgreSQL's SQLSTATE */
     | { type: 68; message: string }
     | { type: 69 }
     | { type: 70; data: Buffer }
@@ -942,7 +945,9 @@ export function decodeServer(type: number, body: Buffer, cols: WireColumn[] | nu
         case F.ERROR: {
             const code = r.u32(), index = r.u32();
             if (!code || index >= BATCH_MAX) bad("an ERROR's code 0 or its statement's index");
-            m = { type: 67, code, index, message: utf8String(textGet(r, 2, 0, MESSAGE_MAX)) };
+            const st = r.bytes(5, 'a SQLSTATE').toString('latin1'); /* L2: five of 0-9 and A-Z */
+            if (!SQLSTATE.test(st)) bad("an ERROR's SQLSTATE (five of 0-9 and A-Z)");
+            m = { type: 67, code, index, sqlstate: st, message: utf8String(textGet(r, 2, 0, MESSAGE_MAX)) };
             break;
         }
         case F.WARNING:
@@ -1065,9 +1070,10 @@ export function encodeServer(m: ServerMsg, cols: WireColumn[] | null = null): Bu
             break;
         }
         case F.ERROR:
-            if (!m.code || m.index >= BATCH_MAX) refuse('an ERROR');
+            if (!m.code || m.index >= BATCH_MAX || typeof m.sqlstate !== 'string' || !SQLSTATE.test(m.sqlstate)) refuse('an ERROR');
             w.u32(m.code);
             w.u32(m.index);
+            w.put(Buffer.from(m.sqlstate, 'latin1')); /* L2 */
             textPut(w, 2, 0, MESSAGE_MAX, str(m.message, 'a message'), 'a message');
             break;
         case F.WARNING:

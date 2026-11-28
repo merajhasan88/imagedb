@@ -224,6 +224,9 @@ test('batches: in order, an ERROR mid-batch ends it (its index), the statements 
     /* a syntax error mid-batch: its code, its index */
     const s = await rejectsWith(c.batch(['SELECT 1', 'SELEKT 2']), ServerError);
     assert.deepStrictEqual([s.index, s.code, s.codeName], [1, ERR.SYNTAX, 'SYNTAX']);
+    assert.strictEqual(s.sqlstate, '42601'); /* L2: PostgreSQL's SQLSTATE, the server's */
+    const u = await rejectsWith(c.query('SELECT * FROM nosuch_l2'), ServerError);
+    assert.strictEqual(u.sqlstate, '42P01');
     /* pipelining: 200 requests sent before any reply is read, each answered in order */
     const ps = [];
     for (let i = 0; i < 200; i++) ps.push(c.query('SELECT $1 AS v', [i]));
@@ -632,7 +635,7 @@ test('the SESSION frame: the id at the login, and what a strict driver refuses t
     await rejectsWith(connect({ socket: path }, fc), ProtocolError, (e) => /SESSION/.test(e.message));
     path = await mk((s) => s.write(w.encodeEmpty(w.F.PONG)));
     await rejectsWith(connect({ socket: path }, fc), ProtocolError, (e) => /not a SESSION/.test(e.message));
-    path = await mk((s) => s.write(w.encodeServer({ type: 67, code: 3, index: 0, message: 'too many connections for this role' })));
+    path = await mk((s) => s.write(w.encodeServer({ type: 67, code: 3, index: 0, sqlstate: '54000', message: 'too many connections for this role' })));
     await rejectsWith(connect({ socket: path }, fc), ServerError, (e) => /the server refused the login: too many/.test(e.message));
     path = await mk((s) => {
         s.write(w.encodeServer({ type: 75, sid: 7n }));
@@ -669,7 +672,7 @@ test('sequences: PONG among a statement\'s frames, WARNINGs, an ERROR after ROWS
             held = s;
         } else if (q === 2) {
             s.write(Buffer.concat([w.encodeServer({ type: 64, columns: cols }), row(7n), w.encodeServer({ type: 68, message: 'w2' }),
-                w.encodeServer({ type: 67, code: 15, index: 0, message: 'cancelled' }), ready]));
+                w.encodeServer({ type: 67, code: 15, index: 0, sqlstate: '57014', message: 'cancelled' }), ready]));
         } else if (q === 3) {
             s.write(Buffer.concat([done('SELECT 1'), ready])); /* a batch of two answered by one DONE */
         } else if (q === 4) { /* one ROWS frame of 1,000,000 one-byte NULLs (§4 lets a frame hold 16 MiB) */

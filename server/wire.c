@@ -883,6 +883,73 @@ void imdbw_msg_free(imdbw_msg *m)
     memset(m, 0, sizeof *m);
 }
 
+/* L2 (s90): the SQLSTATE of an engine failure: its condition's (PostgreSQL 14's for the same statement, s90/errors2.sql and
+ * errors3.sql), else its code's class */
+static const char *cond_state(uint8_t cond)
+{
+    switch (cond) {
+    case IMDB_COND_UNIQUE_VIOLATION: return "23505";
+    case IMDB_COND_FOREIGN_KEY_VIOLATION: return "23503";
+    case IMDB_COND_NOT_NULL_VIOLATION: return "23502";
+    case IMDB_COND_CHECK_VIOLATION: return "23514";
+    case IMDB_COND_UNDEFINED_TABLE: return "42P01";
+    case IMDB_COND_UNDEFINED_COLUMN: return "42703";
+    case IMDB_COND_UNDEFINED_FUNCTION: return "42883";
+    case IMDB_COND_UNDEFINED_OBJECT: return "42704";
+    case IMDB_COND_DUPLICATE_TABLE: return "42P07";
+    case IMDB_COND_DUPLICATE_OBJECT: return "42710";
+    case IMDB_COND_DEPENDENT_OBJECTS: return "2BP01";
+    case IMDB_COND_WRONG_OBJECT_TYPE: return "42809";
+    case IMDB_COND_DIVISION_BY_ZERO: return "22012";
+    case IMDB_COND_NUMERIC_RANGE: return "22003";
+    case IMDB_COND_INVALID_TEXT: return "22P02";
+    case IMDB_COND_STRING_TRUNCATION: return "22001";
+    case IMDB_COND_DATETIME_RANGE: return "22008";
+    case IMDB_COND_AMBIGUOUS_COLUMN: return "42702";
+    case IMDB_COND_DUPLICATE_COLUMN: return "42701";
+    case IMDB_COND_DATETIME_FORMAT: return "22007";
+    case IMDB_COND_DATATYPE_MISMATCH: return "42804";
+    default: return NULL;
+    }
+}
+
+static const char *code_state(int code)
+{
+    switch (code) {
+    case IMDB_ERR_SYNTAX: return "42601";
+    case IMDB_ERR_NOTFOUND: return "42704";
+    case IMDB_ERR_INVALID: return "22000";
+    case IMDB_ERR_CONSTRAINT: return "23000";
+    case IMDB_ERR_CONFLICT: return "40001";
+    case IMDB_ERR_CANCELLED: return "57014";
+    case IMDB_ERR_PRIVILEGE: return "42501";
+    case IMDB_ERR_READ_ONLY: return "25006";
+    case IMDB_ERR_LIMIT: return "54000";
+    case IMDB_ERR_UNSUPPORTED: return "0A000";
+    case IMDB_ERR_STATE: return "25000";
+    case IMDB_ERR_HISTORY: return "22000";
+    case IMDB_ERR_AUTH: return "28P01";
+    case IMDB_ERR_IO: return "58030";
+    case IMDB_ERR_CORRUPT: return "XX001";
+    case IMDB_ERR_NOMEM: return "53200";
+    default: return "XX000";
+    }
+}
+
+void imdbw_sqlstate(uint32_t code, uint8_t cond, uint8_t out[5])
+{
+    const char *s = cond_state(cond);
+    if (!s) s = code_state(code <= 0xffffu ? -(int)code : 0); /* (a u32 past the engine's: an unknown one, XX000) */
+    memcpy(out, s, 5);
+}
+
+bool imdbw_sqlstate_ok(const uint8_t s[5])
+{
+    for (int i = 0; i < 5; i++)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'A' && s[i] <= 'Z'))) return false;
+    return true;
+}
+
 static int one_text(imdb_rd *r, uint32_t lenbytes, uint32_t min, uint32_t max, imdbw_msg *m, imdb_err *e)
 {
     if (!(m->texts = imdbw_alloc(1, sizeof *m->texts))) return nomem(e);
@@ -1036,6 +1103,8 @@ static int body_get(uint8_t type, imdb_rd *r, const imdbw_msg *cols, imdbw_msg *
         m->code = imdb_rd_u32(r);
         m->index = imdb_rd_u32(r);
         if (r->err || !m->code || m->index >= IMDBW_BATCH_MAX) return bad(e, "an ERROR's code 0 or its statement's index");
+        imdb_rd_copy(r, m->sqlstate, 5); /* L2 */
+        if (!r->err && !imdbw_sqlstate_ok(m->sqlstate)) return bad(e, "an ERROR's SQLSTATE (five of 0-9 and A-Z)");
         return one_text(r, 2, 0, IMDBW_MESSAGE_MAX, m, e);
     case IMDBW_READY:
         m->state = imdb_rd_u8(r);
@@ -1140,9 +1209,10 @@ void imdbw_msg_put(imdbw_buf *b, const imdbw_msg *m, const imdbw_msg *cols)
         }
         break;
     case IMDBW_ERROR:
-        if (!m->code || m->index >= IMDBW_BATCH_MAX) b->err = true;
+        if (!m->code || m->index >= IMDBW_BATCH_MAX || !imdbw_sqlstate_ok(m->sqlstate)) b->err = true; /* L2: never an ERROR without one */
         imdbw_put_u32(b, m->code);
         imdbw_put_u32(b, m->index);
+        imdbw_put(b, m->sqlstate, 5);
         one_text_put(b, m, IMDBW_MESSAGE_MAX);
         break;
     case IMDBW_READY:

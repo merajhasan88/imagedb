@@ -92,7 +92,7 @@ def _serve_auth(s, verdict="ok", head=None, pad=False, close_after_hello=False, 
     elif first == "other":
         send_msg(s, w.Msg(w.PONG))
     elif first == "error":
-        send_msg(s, w.Msg(w.ERROR, code=3, index=0, message="too many connections for this role (--role-conns)"))
+        send_msg(s, w.Msg(w.ERROR, code=3, index=0, sqlstate="54000", message="too many connections for this role (--role-conns)"))
 
 
 def pair(timeout=5.0):
@@ -291,7 +291,7 @@ class Frames(unittest.TestCase):
 
     def test_closed_reason_error_last(self):
         """a send that finds the connection closed reports the server's last ERROR when it is the last frame"""
-        send_msg(self.s, w.Msg(w.ERROR, code=15, index=0, message="the session was ended by a KILL"))
+        send_msg(self.s, w.Msg(w.ERROR, code=15, index=0, sqlstate="57014", message="the session was ended by a KILL"))
         self.s.close()
         time.sleep(0.05)
         with self.assertRaises(imagedb.QueryCanceledError) as cm:
@@ -306,7 +306,7 @@ class Frames(unittest.TestCase):
         """an ERROR followed by another frame answered an earlier request: the plain I/O error"""
         self.raw.send_ping()
         read_frame(self.s)
-        send_msg(self.s, w.Msg(w.ERROR, code=15, index=0, message="an earlier statement's"))
+        send_msg(self.s, w.Msg(w.ERROR, code=15, index=0, sqlstate="57014", message="an earlier statement's"))
         send_msg(self.s, w.Msg(w.PONG))
         self.s.close()
         time.sleep(0.05)
@@ -327,7 +327,7 @@ class Frames(unittest.TestCase):
         """the reply path: an ERROR, then the server's close, met by the read for READY: the ERROR is the reason"""
         conn = imagedb.Connection(self.raw)
         th = threading.Thread(target=lambda: (read_frame(self.s), send_msg(self.s, w.Msg(
-            w.ERROR, code=3, index=0, message="too many connections for this role (--role-conns)")), self.s.close()))
+            w.ERROR, code=3, index=0, sqlstate="54000", message="too many connections for this role (--role-conns)")), self.s.close()))
         th.start()
         with self.assertRaises(imagedb.OperationalError) as cm:
             conn.execute("SELECT 1")
@@ -339,7 +339,7 @@ class Frames(unittest.TestCase):
     def test_login_refused_for_a_bound(self):
         """section 4: a login the verdict accepts refused for a bound, ERROR 3 unasked, then the close: the client's
         first request reports it (by its send or by its read)"""
-        send_msg(self.s, w.Msg(w.ERROR, code=3, index=0, message="the remaining connection slots are reserved"))
+        send_msg(self.s, w.Msg(w.ERROR, code=3, index=0, sqlstate="54000", message="the remaining connection slots are reserved"))
         self.s.close()
         time.sleep(0.05)
         conn = imagedb.Connection(self.raw)
@@ -373,7 +373,7 @@ class CancelRules(unittest.TestCase):
 
         def peer():
             got.append(read_frame(self.s)[0])  # the CANCEL, while the client waits in next()
-            send_msg(self.s, w.Msg(w.ERROR, code=15, index=0, message="canceling statement due to user request"))
+            send_msg(self.s, w.Msg(w.ERROR, code=15, index=0, sqlstate="57014", message="canceling statement due to user request"))
             send_msg(self.s, w.Msg(w.READY, state=0))
         pt = threading.Thread(target=peer)
         pt.start()
@@ -406,7 +406,7 @@ class CancelRules(unittest.TestCase):
                 got.append(t)
                 if t in (w.COPY_DONE, w.COPY_FAIL):
                     break
-            send_msg(self.s, w.Msg(w.ERROR, code=15, index=0, message="COPY ... FROM STDIN cancelled"))
+            send_msg(self.s, w.Msg(w.ERROR, code=15, index=0, sqlstate="57014", message="COPY ... FROM STDIN cancelled"))
             send_msg(self.s, w.Msg(w.READY, state=0))
         pt = threading.Thread(target=peer)
         pt.start()
@@ -433,7 +433,7 @@ class CancelRules(unittest.TestCase):
                 got.append((t, b))
                 if t in (w.COPY_DONE, w.COPY_FAIL):
                     break
-            send_msg(self.s, w.Msg(w.ERROR, code=15, index=0, message="COPY ... FROM STDIN failed by its client"))
+            send_msg(self.s, w.Msg(w.ERROR, code=15, index=0, sqlstate="57014", message="COPY ... FROM STDIN failed by its client"))
             send_msg(self.s, w.Msg(w.READY, state=0))
         pt = threading.Thread(target=peer)
         pt.start()

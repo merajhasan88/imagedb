@@ -27,7 +27,7 @@ public final class ConnectionScripted {
             ScriptedTests.Fake f = ScriptedTests.afterLogin();
             Connection c = over(f);
             f.give(ScriptedTests.cat(ScriptedTests.frame(Wire.COLUMNS, COLS), ScriptedTests.frame(Wire.ROWS, "01000000 01 0700000000000000"),
-                                     ScriptedTests.frame(Wire.ERROR, "03000000 00000000 0600 6120726f772e"), ScriptedTests.frame(Wire.READY, "00")));
+                                     ScriptedTests.frame(Wire.ERROR, "03000000 00000000 3534303030 0600 6120726f772e"), ScriptedTests.frame(Wire.READY, "00")));
             BatchException x = throwsIt(BatchException.class, () -> c.query("SELECT x FROM t"), "the ERROR");
             check(x != null && x.code() == 3 && x.index() == 0 && x.completed().isEmpty(), "ERROR 3 at 0, no result kept: " + x);
             eq(Connection.TxState.IDLE, c.state(), "READY read");
@@ -42,18 +42,18 @@ public final class ConnectionScripted {
             ScriptedTests.Fake f = ScriptedTests.afterLogin();
             Connection c = over(f);
             f.give(ScriptedTests.cat(ScriptedTests.frame(Wire.DONE, DONE), ScriptedTests.frame(Wire.WARNING, "0200 6869"),
-                                     ScriptedTests.frame(Wire.DONE, DONE), ScriptedTests.frame(Wire.ERROR, "06000000 02000000 0000"),
+                                     ScriptedTests.frame(Wire.DONE, DONE), ScriptedTests.frame(Wire.ERROR, "06000000 02000000 3233303030 0000"),
                                      ScriptedTests.frame(Wire.READY, "01")));
             BatchException x = throwsIt(BatchException.class, () -> c.batch(Arrays.asList(Statement.of("a"), Statement.of("b"),
                                                                                             Statement.of("c"), Statement.of("d"))), "the batch");
             check(x != null && x.index() == 2 && x.completed().size() == 2 && x.completed().get(1).warnings().equals(Arrays.asList("hi")),
                   "two answers, the second's WARNING, the ERROR at 2: " + x);
             eq(Connection.TxState.IN_TRANSACTION, c.state(), "READY 1");
-            f.give(ScriptedTests.cat(ScriptedTests.frame(Wire.ERROR, "0e000000 00000000 0000"), ScriptedTests.frame(Wire.READY, "02")));
+            f.give(ScriptedTests.cat(ScriptedTests.frame(Wire.ERROR, "0e000000 00000000 3430303031 0000"), ScriptedTests.frame(Wire.READY, "02")));
             ImagedbException d = throwsIt(ImagedbException.class, () -> c.query("x"), "doomed");
             check(d != null && d.isRetryable(), "ERROR 14: retry the transaction");
             eq(Connection.TxState.DOOMED, c.state(), "READY 2");
-            f.give(ScriptedTests.frame(Wire.ERROR, "63000000 00000000 0000")); // a code a later imagedb may add
+            f.give(ScriptedTests.frame(Wire.ERROR, "63000000 00000000 5858303030 0000")); // a code a later imagedb may add
             f.give(ScriptedTests.frame(Wire.READY, "00"));
             ImagedbException u = throwsIt(ImagedbException.class, () -> c.query("x"), "code 99");
             check(u != null && u.code() == 99 && u.kind() == ImagedbException.Kind.OTHER, "an unknown code: no class: " + u);
@@ -68,14 +68,14 @@ public final class ConnectionScripted {
             check(c.isClosed(), "the connection closed");
             ScriptedTests.Fake g = ScriptedTests.afterLogin();
             Connection d = over(g);
-            g.give(ScriptedTests.frame(Wire.ERROR, "03000000 00000000 1d00 " + imagedb.wire.Der.hex("the role's connections: 4 at most".getBytes()).substring(0, 58)));
+            g.give(ScriptedTests.frame(Wire.ERROR, "03000000 00000000 3534303030 1d00 " + imagedb.wire.Der.hex("the role's connections: 4 at most".getBytes()).substring(0, 58)));
             ImagedbException y = throwsIt(ImagedbException.class, () -> d.query("SELECT 1"), "refused for a bound");
             check(y != null && y.code() == 3 && y.getMessage().contains("the role's connections"), "ERROR 3 and its words: " + y);
             ImagedbException z = throwsIt(ImagedbException.class, () -> d.query("SELECT 1"), "again");
             check(z != null && z.code() == 3, "later calls fail with that reason: " + z);
             ScriptedTests.Fake h = ScriptedTests.afterLogin(); // ping() meets the ERROR as query() does
             Connection e = over(h);
-            h.give(ScriptedTests.frame(Wire.ERROR, "03000000 00000000 0400 626f756e"));
+            h.give(ScriptedTests.frame(Wire.ERROR, "03000000 00000000 3534303030 0400 626f756e"));
             ImagedbException p = throwsIt(ImagedbException.class, e::ping, "ping after a bound's ERROR");
             check(p != null && p.code() == 3 && p.fromServer(), "ping reports the ERROR 3: " + p);
         });
@@ -84,13 +84,13 @@ public final class ConnectionScripted {
             ScriptedTests.Fake f = ScriptedTests.afterLogin();
             Connection c = over(f);
             int base = f.writes.size();
-            f.give(ScriptedTests.cat(ScriptedTests.frame(Wire.COPY_IN, ""), ScriptedTests.frame(Wire.ERROR, "0f000000 00000000 0000"),
+            f.give(ScriptedTests.cat(ScriptedTests.frame(Wire.COPY_IN, ""), ScriptedTests.frame(Wire.ERROR, "0f000000 00000000 3537303134 0000"),
                                      ScriptedTests.frame(Wire.READY, "00")));
             ImagedbException x = throwsIt(ImagedbException.class, () -> c.query("COPY t FROM STDIN"), "COPY_IN in query()");
             check(x != null && x.kind() == ImagedbException.Kind.STATE, "refused: " + x);
             eq(Wire.COPY_FAIL, f.writes.get(base + 1)[4] & 0xff, "the QUERY then a COPY_FAIL");
             int b2 = f.writes.size();
-            f.give(ScriptedTests.cat(ScriptedTests.frame(Wire.ERROR, "0b000000 00000000 0000"), ScriptedTests.frame(Wire.READY, "00")));
+            f.give(ScriptedTests.cat(ScriptedTests.frame(Wire.ERROR, "0b000000 00000000 3432373034 0000"), ScriptedTests.frame(Wire.READY, "00")));
             ImagedbException y = throwsIt(ImagedbException.class, () -> c.copyIn("COPY nope FROM STDIN", "1\n".getBytes()), "refused first");
             check(y != null && y.code() == 11, "its ERROR: " + y);
             eq(b2 + 1, f.writes.size(), "the QUERY alone: no COPY_DATA after a refusal without COPY_IN");

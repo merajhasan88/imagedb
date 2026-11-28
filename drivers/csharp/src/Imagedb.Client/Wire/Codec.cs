@@ -503,11 +503,23 @@ public static class Codec
         return new DoneMessage(status, count, read, write);
     }
 
+    /// <summary>L2: an ERROR's SQLSTATE, PostgreSQL's: five bytes, each of 0-9 and A-Z.</summary>
+    public static bool SqlStateOk(ReadOnlySpan<byte> s)
+    {
+        if (s.Length != 5) return false;
+        foreach (byte c in s)
+            if (!((c >= (byte)'0' && c <= (byte)'9') || (c >= (byte)'A' && c <= (byte)'Z'))) return false;
+        return true;
+    }
+
     private static ErrorMessage ReadError(ref ByteReader r)
     {
         uint code = r.U32(), index = r.U32();
         if (code == 0 || index >= Protocol.BatchMax) throw Corrupt("an ERROR's code 0 or its statement's index");
-        return new ErrorMessage(code, index, ReadText(ref r, 2, 0, Protocol.MessageMax));
+        ReadOnlySpan<byte> st = r.Bytes(5); // L2: PostgreSQL's SQLSTATE
+        if (!SqlStateOk(st)) throw Corrupt("an ERROR's SQLSTATE (five of 0-9 and A-Z)");
+        string state = System.Text.Encoding.ASCII.GetString(st);
+        return new ErrorMessage(code, index, state, ReadText(ref r, 2, 0, Protocol.MessageMax));
     }
 
     private static ReadyMessage ReadReady(ref ByteReader r)
@@ -706,8 +718,11 @@ public static class Codec
                 break;
             case ErrorMessage e:
                 if (e.Code == 0 || e.Index >= Protocol.BatchMax) throw new ArgumentException("ERROR: code 0 or its index");
+                if (e.SqlState == null || !SqlStateOk(System.Text.Encoding.ASCII.GetBytes(e.SqlState)) || e.SqlState.Length != 5)
+                    throw new ArgumentException("ERROR: its SQLSTATE"); // L2: never an ERROR without one
                 w.U32(e.Code);
                 w.U32(e.Index);
+                w.Bytes(System.Text.Encoding.ASCII.GetBytes(e.SqlState));
                 WriteText(w, 2, 0, Protocol.MessageMax, e.Message, "a message");
                 break;
             case TextMessage t when t.Type is FrameType.Warning or FrameType.CopyFail:

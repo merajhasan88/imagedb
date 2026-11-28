@@ -121,7 +121,7 @@ func (f *fakeServer) login(c net.Conn) {
 		first, _ = wire.AppendFrame(nil, wire.SessionID{ID: 7}, nil)
 		first, _ = wire.AppendFrame(first, wire.SessionID{ID: 8}, nil)
 	case 4:
-		first, _ = wire.AppendFrame(nil, wire.ErrorMsg{Code: 3, Message: "too many connections for this role"}, nil)
+		first, _ = wire.AppendFrame(nil, wire.ErrorMsg{Code: 3, SQLState: "54000", Message: "too many connections for this role"}, nil)
 	default:
 		first, _ = wire.AppendFrame(nil, wire.SessionID{ID: 7}, nil)
 	}
@@ -254,7 +254,7 @@ func TestFakeClosedReason(t *testing.T) {
 	for _, tail := range []bool{false, true} {
 		f := newFake(t, fakeOpts{})
 		c, s := f.connect(t)
-		ms := []wire.Msg{wire.ErrorMsg{Code: 15, Message: "ended by a KILL"}}
+		ms := []wire.Msg{wire.ErrorMsg{Code: 15, SQLState: "57014", Message: "ended by a KILL"}}
 		if tail {
 			ms = append(ms, wire.Pong{})
 		}
@@ -284,7 +284,7 @@ func TestFakeClosedReason(t *testing.T) {
 	c, s := f.connect(t)
 	go func() {
 		s.read()
-		s.write(nil, wire.ErrorMsg{Code: 3, Message: "the role's connections are at its cap"})
+		s.write(nil, wire.ErrorMsg{Code: 3, SQLState: "54000", Message: "the role's connections are at its cap"})
 		s.c.Close()
 	}()
 	_, err := c.Exec(context.Background(), "SELECT 1")
@@ -368,7 +368,7 @@ func TestFakeCancel(t *testing.T) {
 	if m := next(t, got); m.Type() != wire.TCancel {
 		t.Fatalf("%s, want CANCEL", m.Type())
 	}
-	s.write(nil, wire.ErrorMsg{Code: 15, Message: "cancelled"}, wire.Ready{})
+	s.write(nil, wire.ErrorMsg{Code: 15, SQLState: "57014", Message: "cancelled"}, wire.Ready{})
 	if e := asErr(t, <-done); e.Code != 15 {
 		t.Fatal(e)
 	}
@@ -390,7 +390,7 @@ func TestFakeCancel(t *testing.T) {
 	if m := next(t, got); m.Type() != wire.TCancel {
 		t.Fatal("the cancel was not sent again")
 	}
-	s.write(nil, wire.ErrorMsg{Code: 15, Message: "cancelled"}, wire.Ready{})
+	s.write(nil, wire.ErrorMsg{Code: 15, SQLState: "57014", Message: "cancelled"}, wire.Ready{})
 	err := <-done
 	if e := asErr(t, err); e.Code != 15 || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("%v", err)
@@ -451,7 +451,7 @@ func TestFakeCopyCancel(t *testing.T) {
 		if !byCtx && (len(seq) != 4 || seq[0] != wire.TCopyData || seq[1] != wire.TCancel || seq[2] != wire.TCopyData) {
 			t.Fatalf("frames %v: want COPY_DATA, CANCEL, COPY_DATA, COPY_FAIL", seq)
 		}
-		s.write(nil, wire.ErrorMsg{Code: 15, Message: "cancelled by the client"}, wire.Ready{})
+		s.write(nil, wire.ErrorMsg{Code: 15, SQLState: "57014", Message: "cancelled by the client"}, wire.Ready{})
 		err := <-done
 		if asErr(t, err).Code != 15 || byCtx != errors.Is(err, context.Canceled) {
 			t.Fatal(err)
@@ -507,7 +507,7 @@ func TestFakeRows(t *testing.T) {
 		{{Null: true, Type: wire.TypeInt64}, {Null: true, Type: wire.TypeText}}})
 	go func() {
 		s.read()
-		s.write(cols, *cols, rows, rows, wire.ErrorMsg{Code: 3, Message: "a row longer than a frame"}, wire.Ready{})
+		s.write(cols, *cols, rows, rows, wire.ErrorMsg{Code: 3, SQLState: "54000", Message: "a row longer than a frame"}, wire.Ready{})
 	}()
 	r, err := c.Query(context.Background(), "SELECT x, t FROM y")
 	if err != nil {
@@ -535,7 +535,7 @@ func TestFakeRows(t *testing.T) {
 		if m := s.read(); m.Type() != wire.TCopyFail {
 			t.Errorf("%s, want COPY_FAIL", m.Type())
 		}
-		s.write(nil, wire.ErrorMsg{Code: 15, Message: copyViaQuery}, wire.Ready{})
+		s.write(nil, wire.ErrorMsg{Code: 15, SQLState: "57014", Message: copyViaQuery}, wire.Ready{})
 	}()
 	if _, err := c.Exec(context.Background(), "COPY y FROM STDIN"); asErr(t, err).Code != 15 {
 		t.Fatal(err)
@@ -611,7 +611,7 @@ func TestFakePendingCancel(t *testing.T) {
 			t.Fatalf("%v, want %s", m, w)
 		}
 	}
-	s.write(nil, wire.ErrorMsg{Code: 15, Message: "cancelled"}, wire.Ready{})
+	s.write(nil, wire.ErrorMsg{Code: 15, SQLState: "57014", Message: "cancelled"}, wire.Ready{})
 	for {
 		m, err := c.Next()
 		if err != nil {

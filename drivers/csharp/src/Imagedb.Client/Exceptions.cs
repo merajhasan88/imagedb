@@ -31,13 +31,20 @@ public class ImdbException : DbException
 /// engine's message (never a row value).</summary>
 public sealed class ImdbServerException : ImdbException
 {
-    public ImdbServerException(uint code, uint index, string serverMessage)
+    public ImdbServerException(uint code, uint index, string serverMessage, string? sqlState = null)
         : base(code > int.MaxValue ? int.MaxValue : (int)code, serverMessage)
     {
         ServerCode = code;
         Index = index;
         ServerMessage = serverMessage;
+        ServerSqlState = sqlState;
     }
+
+    /// <summary>L2: the server's SQLSTATE, PostgreSQL's (23505 a unique violation, 42P01 a missing table, ...): ADO.NET's
+    /// <see cref="DbException.SqlState"/> too.</summary>
+    public string? ServerSqlState { get; }
+
+    public override string? SqlState => ServerSqlState;
 
     /// <summary>The code exactly as sent (u32).</summary>
     public uint ServerCode { get; }

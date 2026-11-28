@@ -151,6 +151,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     imdbw_msg m[3] = {{.type = IMDBW_DONE, .status = {(const uint8_t *)"SELECT 1", 8}},
                       {.type = IMDBW_ERROR, .code = 17, .index = 0, .texts = et, .ntexts = 1},
                       {.type = IMDBW_READY, .state = IMDBW_IN_TXN}};
+    imdbw_sqlstate(m[1].code, 0, m[1].sqlstate); /* L2: every ERROR its SQLSTATE */
     for (int i = 0; i < 3; i++) imdbw_msg_put(&w, &m[i], NULL);
     if (!w.err && w.len + 1 <= sizeof s) {
         s[0] = 4;
@@ -182,6 +183,22 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
             put_seed(dir, "server-tz", 3, s, tb.len + 1);
         }
         imdbw_buf_free(&tb);
+    }
+    { /* L2 (s90): an ERROR carrying a unique violation's SQLSTATE, then READY */
+        imdbw_buf cb;
+        imdbw_buf_init(&cb);
+        imdbw_text ct[1] = {{(const uint8_t *)"duplicate key in unique index t_a_key (table t)", 47}};
+        imdbw_msg em = {.type = IMDBW_ERROR, .code = 6, .index = 0, .texts = ct, .ntexts = 1};
+        imdbw_sqlstate(em.code, IMDB_COND_UNIQUE_VIOLATION, em.sqlstate);
+        imdbw_msg rm = {.type = IMDBW_READY, .state = IMDBW_IDLE};
+        imdbw_msg_put(&cb, &em, NULL);
+        imdbw_msg_put(&cb, &rm, NULL);
+        if (!cb.err && cb.len + 1 <= sizeof s) {
+            s[0] = 4;
+            memcpy(s + 1, cb.p, cb.len);
+            put_seed(dir, "server-cond", 3, s, cb.len + 1);
+        }
+        imdbw_buf_free(&cb);
     }
     /* 8: a binary value by each OID with a form (the index into the mode's table, then PostgreSQL's send bytes) */
     static const struct { uint8_t k, n; uint8_t v[20]; } bin[] = {

@@ -472,6 +472,11 @@ public static class LiveTests
         await using var c = await Open(via);
         T.Eq((int)ImdbErrorCode.Syntax, (await T.ThrowsAsync<ImdbServerException>(() => Q(c, "SELEC 1"), "syntax")).Code, "10 a syntax error");
         T.Eq((int)ImdbErrorCode.NotFound, (await T.ThrowsAsync<ImdbServerException>(() => Q(c, "SELECT * FROM nosuch_table"), "no table")).Code, "11 not found");
+        /* L2: the ERROR's SQLSTATE, PostgreSQL's, on the exception and as ADO.NET's DbException.SqlState */
+        var nt = await T.ThrowsAsync<ImdbServerException>(() => Q(c, "SELECT * FROM nosuch_table"), "no table");
+        T.Eq("42P01", nt.ServerSqlState, "a missing table's SQLSTATE");
+        T.Eq("42P01", ((System.Data.Common.DbException)nt).SqlState, "DbException.SqlState");
+        T.Eq("42601", (await T.ThrowsAsync<ImdbServerException>(() => Q(c, "SELEC 1"), "syntax")).SqlState, "a syntax error's SQLSTATE");
         T.Eq((int)ImdbErrorCode.Invalid, (await T.ThrowsAsync<ImdbServerException>(() => Q(c, "SELECT 1 / 0"), "division")).Code, "4 invalid");
         T.Eq((int)ImdbErrorCode.Invalid, (await T.ThrowsAsync<ImdbServerException>(() => c.QueryAsync("SELECT $1 + 1", "text"), "TEXT + 1")).Code, "4 invalid");
         T.Check(c.IsOpen && (await Q(c, "SELECT 1")).Rows.Count == 1, "usable after errors");

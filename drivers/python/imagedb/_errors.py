@@ -8,10 +8,11 @@ class Warning(Exception):  # noqa: A001 (PEP 249's name)
 
 
 class Error(Exception):
-    def __init__(self, message, code=None, index=None, closed=False):
+    def __init__(self, message, code=None, index=None, closed=False, sqlstate=None):
         super().__init__(message)
         self.message = message
         self.code = code        # the server's ERROR code (1 or more), None for the driver's own errors
+        self.sqlstate = sqlstate  # the server's ERROR's SQLSTATE, PostgreSQL's (23505, 42P01, ...), None for the driver's
         self.index = index      # the failed statement's index in its batch (a QUERY's or an EXECUTE's sets)
         self.closed = closed    # the connection is gone (the server closed it, or the driver did)
         self.results = []       # a batch's: the results of the statements before the one that failed
@@ -89,7 +90,8 @@ _CODE_CLASS = {
 }
 
 
-def server_error(code, index, message, closed=False, prefix=""):
-    """the exception for a server's ERROR (a code a later imagedb adds: DatabaseError, an error of no class)"""
+def server_error(code, index, message, closed=False, prefix="", sqlstate=None):
+    """the exception for a server's ERROR (a code a later imagedb adds: DatabaseError, an error of no class); its SQLSTATE
+    PostgreSQL's, as the server gives it (L2)"""
     cls = _CODE_CLASS.get(code, DatabaseError)
-    return cls(prefix + message, code=code, index=index, closed=closed)
+    return cls(prefix + message, code=code, index=index, closed=closed, sqlstate=sqlstate)

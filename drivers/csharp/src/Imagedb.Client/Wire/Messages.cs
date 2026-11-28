@@ -47,15 +47,18 @@ public sealed class DoneMessage : WireMessage
 /// <summary>ERROR: the engine's code (1 or more), the failed statement's (or set's) index in its batch, its message.</summary>
 public sealed class ErrorMessage : WireMessage
 {
-    public ErrorMessage(uint code, uint index, string message) : base(FrameType.Error)
+    public ErrorMessage(uint code, uint index, string sqlState, string message) : base(FrameType.Error)
     {
         Code = code;
         Index = index;
+        SqlState = sqlState;
         Message = message;
     }
 
     public uint Code { get; }
     public uint Index { get; }
+    /// <summary>L2: PostgreSQL's SQLSTATE, five of 0-9 and A-Z (23505, 42P01, ...).</summary>
+    public string SqlState { get; }
     public string Message { get; }
 }
 

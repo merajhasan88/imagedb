@@ -177,6 +177,14 @@ public final class Frames {
         return new int[] {(int) len, type};
     }
 
+    /** L2: an ERROR's SQLSTATE, PostgreSQL's: five bytes, each of 0-9 and A-Z */
+    public static boolean sqlstateOk(byte[] s) {
+        if (s == null || s.length != 5) return false;
+        for (byte c : s)
+            if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'))) return false;
+        return true;
+    }
+
     /** a server frame's body, decoded; a ROWS against cols (the COLUMNS before it, or null) */
     public static Msg decode(int type, byte[] body, Msg.Columns cols) throws WireException {
         Reader r = new Reader(body);
@@ -242,7 +250,10 @@ public final class Frames {
         case Wire.ERROR: {
             long code = r.u32("an ERROR"), index = r.u32("an ERROR");
             if (code == 0 || index >= Wire.BATCH_MAX) throw WireException.corrupt("an ERROR's code 0 or its statement's index");
-            return new Msg.Error(code, (int) index, textGetString(r, 2, 0, Wire.MESSAGE_MAX));
+            byte[] st = r.bytes(5, "an ERROR's SQLSTATE"); // L2: PostgreSQL's, five of 0-9 and A-Z
+            if (!sqlstateOk(st)) throw WireException.corrupt("an ERROR's SQLSTATE (five of 0-9 and A-Z)");
+            return new Msg.Error(code, (int) index, new String(st, java.nio.charset.StandardCharsets.US_ASCII),
+                                 textGetString(r, 2, 0, Wire.MESSAGE_MAX));
         }
         case Wire.WARNING: return new Msg.Warning(textGetString(r, 2, 0, Wire.MESSAGE_MAX));
         case Wire.COPY_IN: return new Msg.CopyIn();

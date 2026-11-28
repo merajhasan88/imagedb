@@ -243,6 +243,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     memset(m[0].db_id, 4, 16);
     seed_frames(dir, "done", 4, m, 1);
     m[0] = (imdbw_msg){.type = IMDBW_ERROR, .code = 3, .index = 1, .texts = texts + 1, .ntexts = 1};
+    imdbw_sqlstate(m[0].code, 0, m[0].sqlstate); /* L2 */
     seed_frames(dir, "error", 4, m, 1);
     m[0] = (imdbw_msg){.type = IMDBW_READY, .state = IMDBW_IN_TXN};
     seed_frames(dir, "ready", 4, m, 1);

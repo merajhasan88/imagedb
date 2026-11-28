@@ -100,6 +100,7 @@ int imdb_fail(imdb_err *e, int code, const char *fmt, ...)
 {
     if (e && e->code == IMDB_OK) {
         e->code = code;
+        e->cond = IMDB_COND_NONE;
         va_list ap;
         va_start(ap, fmt);
         vsnprintf(e->msg, sizeof e->msg, fmt, ap);
@@ -108,9 +109,50 @@ int imdb_fail(imdb_err *e, int code, const char *fmt, ...)
     return code;
 }
 
+int imdb_fail_c(imdb_err *e, int code, int cond, const char *fmt, ...)
+{
+    if (e && e->code == IMDB_OK) {
+        e->code = code;
+        e->cond = cond > IMDB_COND_NONE && cond <= IMDB_COND_LAST ? (uint8_t)cond : IMDB_COND_NONE;
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(e->msg, sizeof e->msg, fmt, ap);
+        va_end(ap);
+    }
+    return code;
+}
+
+int imdb_fail_from(imdb_err *e, const imdb_err *in, const char *fmt, ...)
+{
+    int code = in->code; /* (as imdb_fail(e, in->code, ...): an inner code of 0 records none and returns 0, as it did) */
+    if (e && e->code == IMDB_OK) {
+        char m[sizeof e->msg]; /* (in may be e's own buffer's neighbour, never e: formatted aside first) */
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(m, sizeof m, fmt, ap);
+        va_end(ap);
+        e->code = code;
+        e->cond = in->cond;
+        memcpy(e->msg, m, sizeof m);
+    }
+    return code;
+}
+
+int imdb_err_rewrite(imdb_err *e, const char *fmt, ...)
+{
+    char m[sizeof e->msg];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(m, sizeof m, fmt, ap); /* (fmt's arguments may name e->msg: formatted aside first) */
+    va_end(ap);
+    memcpy(e->msg, m, sizeof m);
+    return e->code;
+}
+
 void imdb_err_clear(imdb_err *e)
 {
     e->code = IMDB_OK;
+    e->cond = IMDB_COND_NONE;
     e->msg[0] = '\0';
 }
 

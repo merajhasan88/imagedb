@@ -404,28 +404,6 @@ void pgfe_put_error(imdbw_buf *b, bool fatal, const char *sqlstate, const char *
 
 /* the appendix of pg-frontend-plan.md: a code's class (a sub-code where PostgreSQL splits one is a later step: the
  * engine's own, never its words) */
-const char *pgfe_sqlstate(int code)
-{
-    switch (code) {
-    case IMDB_ERR_SYNTAX: return "42601";
-    case IMDB_ERR_NOTFOUND: return "42704";
-    case IMDB_ERR_INVALID: return "22000";
-    case IMDB_ERR_CONSTRAINT: return "23000";
-    case IMDB_ERR_CONFLICT: return "40001";
-    case IMDB_ERR_CANCELLED: return "57014";
-    case IMDB_ERR_PRIVILEGE: return "42501";
-    case IMDB_ERR_READ_ONLY: return "25006"; /* slice 3a: read_only_sql_transaction */
-    case IMDB_ERR_LIMIT: return "54000";
-    case IMDB_ERR_UNSUPPORTED: return "0A000";
-    case IMDB_ERR_STATE: return "25000";
-    case IMDB_ERR_HISTORY: return "22000";
-    case IMDB_ERR_AUTH: return "28P01";
-    case IMDB_ERR_IO: return "58030";
-    case IMDB_ERR_CORRUPT: return "XX001";
-    case IMDB_ERR_NOMEM: return "53200";
-    default: return "XX000";
-    }
-}
 
 /* ---- text output (PostgreSQL 14's) ---- */
 static void put_fmt(imdbw_buf *b, const char *s) { imdbw_put(b, s, strlen(s)); }
@@ -1036,7 +1014,10 @@ static void out_frame(pgfe *f)
             /* an aborted block's refusal (STATE in state E) PostgreSQL's 25P02; a doomed one's conflict its 40001 (a retry) */
             int ec = m.code <= 0xffffu ? -(int)m.code : 0; /* (the wire's code a u32: one past the engine's an unknown one, XX000) */
             bool ab = f->state == 'E' && ec == IMDB_ERR_STATE;
-            pgfe_put_error(b, false, ab ? "25P02" : pgfe_sqlstate(ec), msg);
+            char ss[6]; /* L2 (s90): ERROR's own SQLSTATE, as IMDBWIR1 carries it (imdbw_sqlstate: the condition's, else the code's) */
+            memcpy(ss, m.sqlstate, 5);
+            ss[5] = 0;
+            pgfe_put_error(b, false, ab ? "25P02" : ss, msg);
         } else {
             put_fields(b, 'N', "WARNING", "01000", msg);
         }

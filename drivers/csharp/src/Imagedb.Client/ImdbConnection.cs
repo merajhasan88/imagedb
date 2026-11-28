@@ -325,7 +325,7 @@ public sealed class ImdbConnection : IAsyncDisposable
             var m = Codec.DecodeServerBody(t, body, null);
             if (m is SessionMessage sm) return sm.SessionId;
             if (m is ErrorMessage em)
-                throw new ImdbServerException(em.Code, em.Index, "the server refused the login: " + em.Message);
+                throw new ImdbServerException(em.Code, em.Index, "the server refused the login: " + em.Message, em.SqlState);
             throw Codec.Corrupt("the first frame after the verdict is not a SESSION");
         }
         finally
@@ -426,7 +426,7 @@ public sealed class ImdbConnection : IAsyncDisposable
         return new ImdbConnectionClosedException(io == null ? "the connection: closed by the server" : "the connection: " + io.Message, null, io);
     }
 
-    private static ImdbServerException ToServerException(ErrorMessage e) => new(e.Code, e.Index, e.Message);
+    private static ImdbServerException ToServerException(ErrorMessage e) => new(e.Code, e.Index, e.Message, e.SqlState);
 
     private void Fail(Exception e)
     {

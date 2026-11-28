@@ -302,7 +302,7 @@ int imdb_replica_add(const char *primary, const char *name, const uint8_t pub[IM
     imdb_err em = {0};
     if (imdb_meta_read_at(dirfd, &mid, &mrep, &em) == IMDB_ERR_UNSUPPORTED) {
         close(dirfd);
-        return imdb_fail(e, em.code, "%s", em.msg);
+        return imdb_fail_from(e, &em, "%s", em.msg);
     }
     /* exclusive against every receipt: none overlaps the change of a binding */
     int rfd = replicas_dir(dirfd, true, e);

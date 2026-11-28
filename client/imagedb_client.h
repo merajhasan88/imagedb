@@ -3,7 +3,8 @@
  * read one message at a time (imdbc_next): COLUMNS, ROWS, DONE, ERROR, WARNING, READY, PONG, SESSIONS_LIST, KILL_DONE, as
  * strict as the server reads the client. Requests may pipeline: send several, then read each one's replies in order.
  * imdbc_cancel, from any thread, wakes a reader blocked in imdbc_next, which sends CANCEL in band. Its blocks are the
- * wire's (imdbw_alloc). */
+ * wire's (imdbw_alloc). An ERROR's imdbw_msg carries the engine's code and PostgreSQL's SQLSTATE (sqlstate, five of 0-9
+ * and A-Z: L2). */
 #ifndef IMAGEDB_CLIENT_H
 #define IMAGEDB_CLIENT_H
 

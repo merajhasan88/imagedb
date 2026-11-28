@@ -246,6 +246,12 @@ typedef struct imdbw_col {
 } imdbw_col;
 
 /* a frame's body, decoded; arrays the wire's own (imdbw_msg_free), every pointer into the body */
+/* L2 (s90): an error's SQLSTATE, PostgreSQL's (errcodes.txt): its condition's (util.h IMDB_COND_*) where it has one, else
+ * its code's class (code: the wire's, IMDB_ERR_* negated); out five bytes of 0-9 and A-Z, no NUL. The one table both front
+ * ends read (IMDBWIR1's ERROR and the PostgreSQL protocol's ErrorResponse) */
+void imdbw_sqlstate(uint32_t code, uint8_t cond, uint8_t out[5]);
+bool imdbw_sqlstate_ok(const uint8_t s[5]); /* five of 0-9 and A-Z */
+
 typedef struct imdbw_msg {
     uint8_t type;
     char name[IMDBW_NAME_MAX + 1];      /* PREPARE, EXECUTE, DEALLOCATE */
@@ -266,7 +272,8 @@ typedef struct imdbw_msg {
     uint8_t read_hash[32], digest[32], lake_manifest[32], write_hash[32];
     uint8_t db_id[16];                  /* the database the read point is of (imdb_result.db_id) */
     bool own;                           /* the read saw its transaction's own writes, past its commit (snap_own) */
-    uint32_t code, index;               /* ERROR: the engine's code (1 to 16 in this imagedb: IMDB_ERR_* negated), its index */
+    uint32_t code, index;               /* ERROR: the engine's code (1 to 17 in this imagedb: IMDB_ERR_* negated), its index */
+    uint8_t sqlstate[5];                /* ERROR (L2): PostgreSQL's SQLSTATE, five of 0-9 and A-Z (imdbw_sqlstate) */
     uint8_t state;                      /* READY */
     uint8_t kill;                       /* KILL: its kind (IMDBW_KILL_*); KILL_DONE: its code is code (u8 on the wire) */
     uint64_t sid;                       /* KILL: the session's id; KILL_DONE: the one it answers; SESSION: its own */

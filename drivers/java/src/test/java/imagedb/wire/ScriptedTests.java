@@ -190,7 +190,7 @@ public final class ScriptedTests {
                 check(x != null && x.code() == Wire.E_CORRUPT, "a protocol error: " + x);
             }
             WireException r = throwsIt(WireException.class, () -> loggedIn(pinnedPeer(2, 0, 0, p[3], 0, Der.unhex(p[4]),
-                    frame(Wire.ERROR, "03000000 00000000 2200 " + Der.hex("too many connections for this role".getBytes())))), "refused");
+                    frame(Wire.ERROR, "03000000 00000000 3534303030 2200 " + Der.hex("too many connections for this role".getBytes())))), "refused");
             check(r != null && r.code() == 3 && r.getMessage().contains("the server refused the login: too many connections"), "the refusal: " + r);
             Fake two = pinnedPeer(2, 0, 0, p[3], 0, Der.unhex(p[4]), cat(frame(Wire.SESSION, "0700000000000000"), frame(Wire.SESSION, "0800000000000000")));
             WireConnection c2 = loggedIn(two);
@@ -265,7 +265,7 @@ public final class ScriptedTests {
         });
 
         run("scripted_closed_reason (a send that finds the close reports the server's last ERROR)", () -> {
-            byte[] err = frame(Wire.ERROR, "0f000000 00000000 1000 " + Der.hex("ended by a KILL!".getBytes()));
+            byte[] err = frame(Wire.ERROR, "0f000000 00000000 3537303134 1000 " + Der.hex("ended by a KILL!".getBytes()));
             Fake f = afterLogin();
             WireConnection c = loggedIn(f);
             f.give(err);

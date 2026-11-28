@@ -55,8 +55,11 @@ final class ServerEncoder {
         }
         case Wire.ERROR: {
             Msg.Error e = (Msg.Error) m;
+            byte[] st = e.sqlstate == null ? null : e.sqlstate.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            if (!Frames.sqlstateOk(st)) throw WireException.invalid("an ERROR's SQLSTATE"); // L2: never one without
             b.u32(e.code);
             b.u32(e.index);
+            b.put(st);
             Frames.text(b, 2, 0, Wire.MESSAGE_MAX, Utf8.encode(e.message), "a message");
             break;
         }
@@ -100,7 +103,7 @@ final class ServerEncoder {
         v.add(s(Wire.DONE, "0000 0000000000000000 00 00"));
         v.add(s(Wire.DONE, "0800 53454c4543542030 0000000000000000 01 0000000000000000 " + "00".repeat(32) + " " + "00".repeat(32)
                 + " 0000000000000000 " + "00".repeat(32) + " " + "00".repeat(16) + " 00 00"));
-        v.add(s(Wire.ERROR, "05000000 02000000 0500 424547494e"));
+        v.add(s(Wire.ERROR, "05000000 02000000 3233353035 0500 424547494e"));
         v.add(s(Wire.WARNING, "0200 c3a9"));
         v.add(s(Wire.COPY_IN, z));
         v.add(s(Wire.COPY_OUT, "312c320a"));

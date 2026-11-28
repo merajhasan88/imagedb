@@ -39,8 +39,38 @@ enum {
                                 * wire's code 17 (additive: a client takes a code it does not know as an error of no class) */
 };
 
+/* L1 (s90): a failure's condition beside its code, by PostgreSQL's condition names (errcodes.txt): a class the code cannot
+ * say (a unique violation and an FK's are both CONSTRAINT; a value's range is LIMIT where PostgreSQL's is a data
+ * exception). Never a SQLSTATE here: the front end maps it (server/pgfe.c pgfe_cond_sqlstate). 0 none */
+enum {
+    IMDB_COND_NONE = 0,
+    IMDB_COND_UNIQUE_VIOLATION,      /* 23505 */
+    IMDB_COND_FOREIGN_KEY_VIOLATION, /* 23503 */
+    IMDB_COND_NOT_NULL_VIOLATION,    /* 23502 */
+    IMDB_COND_CHECK_VIOLATION,       /* 23514 */
+    IMDB_COND_UNDEFINED_TABLE,       /* 42P01: any relation but an index (PostgreSQL's: a view's, a sequence's too) */
+    IMDB_COND_UNDEFINED_COLUMN,      /* 42703 */
+    IMDB_COND_UNDEFINED_FUNCTION,    /* 42883 */
+    IMDB_COND_UNDEFINED_OBJECT,      /* 42704: an index, a role, a type */
+    IMDB_COND_DUPLICATE_TABLE,       /* 42P07: a relation's name of any kind, an index's too (one name space) */
+    IMDB_COND_DUPLICATE_OBJECT,      /* 42710: a role's, a type's */
+    IMDB_COND_DEPENDENT_OBJECTS,     /* 2BP01: RESTRICT's dependents */
+    IMDB_COND_WRONG_OBJECT_TYPE,     /* 42809: another kind's name */
+    IMDB_COND_DIVISION_BY_ZERO,      /* 22012 */
+    IMDB_COND_NUMERIC_RANGE,         /* 22003 */
+    IMDB_COND_INVALID_TEXT,          /* 22P02: a number's or a value's text */
+    IMDB_COND_STRING_TRUNCATION,     /* 22001: a VARCHAR's length */
+    IMDB_COND_DATETIME_RANGE,        /* 22008: a date's or time's field or range */
+    IMDB_COND_AMBIGUOUS_COLUMN,      /* 42702 */
+    IMDB_COND_DUPLICATE_COLUMN,      /* 42701 */
+    IMDB_COND_DATETIME_FORMAT,       /* 22007: a date's or time's text */
+    IMDB_COND_DATATYPE_MISMATCH,     /* 42804: a value of another type for a column */
+    IMDB_COND_LAST = IMDB_COND_DATATYPE_MISMATCH
+};
+
 typedef struct imdb_err {
     int code;
+    uint8_t cond; /* L1: IMDB_COND_*, set with the code by imdb_fail_c and imdb_fail_from, 0 by imdb_fail */
     char msg[256];
 } imdb_err;
 
@@ -48,6 +78,15 @@ typedef struct imdb_err {
  * The format string must be a literal (enforced by -Wformat=2 -Werror). */
 int imdb_fail(imdb_err *e, int code, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
+/* L1: the same with a condition */
+int imdb_fail_c(imdb_err *e, int code, int cond, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+/* L1: an inner failure passed outward in new words (the caller's fmt names in's msg): its code and its condition kept */
+int imdb_fail_from(imdb_err *e, const imdb_err *in, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+/* L1: e's message rewritten (its own msg may be among the arguments), its code and condition kept */
+int imdb_err_rewrite(imdb_err *e, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
 void imdb_err_clear(imdb_err *e);
 const char *imdb_err_name(int code);
 

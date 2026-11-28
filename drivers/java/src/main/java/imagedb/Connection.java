@@ -56,7 +56,7 @@ public final class Connection implements AutoCloseable {
     }
 
     private static ImagedbException serverError(Msg.Error e) {
-        return new ImagedbException(e.codeInt(), e.index, e.message, true, null);
+        return new ImagedbException(e.codeInt(), e.index, e.message, true, null, e.sqlstate);
     }
 
     private ImagedbException protocol(String what) {
@@ -141,7 +141,7 @@ public final class Connection implements AutoCloseable {
                 case Wire.READY: {
                     int s = ((Msg.Ready) m).state;
                     state = s == Wire.IDLE ? TxState.IDLE : s == Wire.IN_TXN ? TxState.IN_TRANSACTION : TxState.DOOMED;
-                    if (err != null && local == null) throw new BatchException(err.codeInt(), err.index, err.message, out);
+                    if (err != null && local == null) throw new BatchException(err.codeInt(), err.index, err.message, out, err.sqlstate);
                     if (local != null) throw local;
                     return out;
                 }

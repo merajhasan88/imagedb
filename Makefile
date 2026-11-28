@@ -271,6 +271,7 @@ lint:
 	@! grep -nE '#[[:space:]]*include[[:space:]]*<openssl/' /dev/null src/*.c src/*.h $(filter-out server/tls.c,$(wildcard server/*.c server/*.h)) \
 	  client/*.c client/*.h || { echo "an OpenSSL header outside server/tls.c (N1c: libimagedb.a and build/imagedb link none)"; exit 1; }
 	@sh tools/check_options.sh # every SET, option and IMDB_ variable src/ reads is in the README's table (P1 A1)
+	@sh tools/check_conds.sh src/*.c server/*.c cli/*.c client/*.c # s90 (L1): an inner error passed outward keeps its condition (imdb_fail_from)
 
 # The fault group (t_fault.c) runs in the first pass only: the second repeats the kernels in their
 # C references, which the fault handling does not depend on. The third evicts at every publish (IMDB_EVICT=eager,

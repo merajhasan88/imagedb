@@ -88,8 +88,11 @@ type Error struct {
 	Code    int    // the engine's code (CodeIO ... CodeReadOnly); one this driver does not know is kept as a number
 	Index   int    // the failed statement's (or parameter set's) index in its batch
 	Message string // the engine's words (never a row value)
-	Closed  bool   // the connection ended with it (a KILL, a refused login, a protocol error, the server's close)
-	Err     error  // the cause: the context that cancelled the request, or a TLS or I/O error
+	// SQLState is the server's SQLSTATE, PostgreSQL's (23505 a unique violation, 42P01 a missing table, ...): L2;
+	// empty for the driver's own errors
+	SQLState string
+	Closed   bool  // the connection ended with it (a KILL, a refused login, a protocol error, the server's close)
+	Err      error // the cause: the context that cancelled the request, or a TLS or I/O error
 }
 
 func (e *Error) Error() string {
@@ -206,7 +209,7 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 		switch m := m.(type) {
 		case wire.SessionID: // recorded by nextLocked
 		case wire.ErrorMsg:
-			err = &Error{Code: int(m.Code), Index: int(m.Index), Message: "the server refused the login: " + m.Message, Closed: true}
+			err = &Error{Code: int(m.Code), Index: int(m.Index), SQLState: m.SQLState, Message: "the server refused the login: " + m.Message, Closed: true}
 		default:
 			err = &Error{Code: CodeCorrupt, Message: fmt.Sprintf("the first frame after the verdict is a %s, not a SESSION", m.Type()),
 				Closed: true}

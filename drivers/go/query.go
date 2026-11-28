@@ -175,7 +175,7 @@ func protoErr(c *Conn, m wire.Msg) error {
 }
 
 func errOf(m *wire.ErrorMsg, closed bool) *Error {
-	return &Error{Code: int(m.Code), Index: int(m.Index), Message: m.Message, Closed: closed}
+	return &Error{Code: int(m.Code), Index: int(m.Index), SQLState: m.SQLState, Message: m.Message, Closed: closed}
 }
 
 const copyViaQuery = "COPY ... FROM STDIN through a call that sends no data (use CopyFrom)"

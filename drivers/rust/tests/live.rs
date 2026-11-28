@@ -340,7 +340,10 @@ fn batch_stops_at_its_error() {
             r => panic!("{ep}: {r:?}"),
         }
         match c.query("SELEC 1", &[]) {
-            Err(Error::Server(e)) => assert_eq!(e.kind(), ErrorCode::Syntax),
+            Err(Error::Server(e)) => {
+                assert_eq!(e.kind(), ErrorCode::Syntax);
+                assert_eq!(e.sqlstate(), "42601"); // L2: PostgreSQL's SQLSTATE, the server's
+            }
             r => panic!("{ep}: {r:?}"),
         }
         // a read's point: the commit, its hash, the digest, the database's id

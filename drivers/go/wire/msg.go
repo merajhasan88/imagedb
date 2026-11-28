@@ -53,9 +53,10 @@ type (
 	SessionID struct{ ID uint64 }
 	// Error ends a statement (or a batch: Index names the statement or parameter set that failed).
 	ErrorMsg struct {
-		Code    uint32
-		Index   uint32
-		Message string
+		Code     uint32
+		Index    uint32
+		SQLState string // L2: PostgreSQL's SQLSTATE, five of 0-9 and A-Z (23505, 42P01, ...)
+		Message  string
 	}
 	SessionsList struct{ Sessions []Session }
 )
@@ -255,6 +256,19 @@ type rd struct {
 	b   []byte
 	off int
 	err bool
+}
+
+// SQLStateOK: an ERROR's SQLSTATE, PostgreSQL's: five bytes, each of 0-9 and A-Z (L2)
+func SQLStateOK(s []byte) bool {
+	if len(s) != 5 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z') {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *rd) left() int { return len(r.b) - r.off }
@@ -671,6 +685,11 @@ func bodyGet(t FrameType, r *rd, cols *Columns) (Msg, error) {
 		if r.err || e.Code == 0 || e.Index >= BatchMax {
 			return nil, corrupt("an ERROR's code 0 or its statement's index")
 		}
+		st := r.bytes(5) // L2
+		if r.err || !SQLStateOK(st) {
+			return nil, corrupt("an ERROR's SQLSTATE (five of 0-9 and A-Z)")
+		}
+		e.SQLState = string(st)
 		s, err := r.text(2, 0, MessageMax)
 		if err != nil {
 			return nil, err
@@ -875,8 +894,12 @@ func bodyPut(b []byte, m Msg, cols *Columns) ([]byte, error) {
 		if m.Code == 0 || m.Index >= BatchMax {
 			return b, refused("an ERROR's code 0 or its index")
 		}
+		if !SQLStateOK([]byte(m.SQLState)) { // L2: never an ERROR without one
+			return b, refused("an ERROR's SQLSTATE")
+		}
 		b = le.AppendUint32(b, m.Code)
 		b = le.AppendUint32(b, m.Index)
+		b = append(b, m.SQLState...)
 		return putText(b, 2, 0, MessageMax, m.Message)
 	case Ready:
 		if m.State > Doomed {

@@ -418,7 +418,7 @@ test('server frames: t_wire_bounds bodies taken and refused (t_wire.c 959-1042)'
         [F.COLUMNS, '0100 01ff 03 0000 0000', ERR.CORRUPT], /* 959 a column's name */
         [F.COLUMNS, '0100 0161 0d 0000 0000 0100 01 80', ERR.CORRUPT], /* 960 a label */
         [F.DONE, '0100 ff 0000000000000000 00 00', ERR.CORRUPT], /* 961 the status */
-        [F.ERROR, '05000000 00000000 0100 00', ERR.CORRUPT], /* 962 the message */
+        [F.ERROR, '05000000 00000000 3233353035 0100 00', ERR.CORRUPT], /* 962 the message */
         [F.WARNING, '0200 c0af', ERR.CORRUPT], /* 963 */
         [F.COPY_OUT, 'ff00', 0], /* COPY's bytes are raw */
         [F.COLUMNS, '0000', ERR.CORRUPT], /* 975 */
@@ -448,9 +448,15 @@ test('server frames: t_wire_bounds bodies taken and refused (t_wire.c 959-1042)'
         [F.DONE, '0000 0000000000000000 01 0000000000000000 ' + z32 + ' ' + z32 + ' 0100000000000000 ' + z32 + ' ' + z16 + ' 02 00', ERR.CORRUPT], /* 1003 */
         [F.DONE, '0000 0000000000000000 00 01 0000000000000000 ' + z32, ERR.CORRUPT], /* 1005 a write at commit 0 */
         [F.DONE, '0002 ' + '00'.repeat(512) + ' 00 00', ERR.LIMIT], /* 1007 a status of 512 bytes */
-        [F.ERROR, '05000000 00100000 0000', ERR.CORRUPT], /* 1009 index 4,096 */
-        [F.ERROR, '00000000 00000000 0000', ERR.CORRUPT], /* 1010 code 0 */
-        [F.ERROR, '05000000 ff0f0000 0000', 0], /* 1011 */
+        [F.ERROR, '05000000 00100000 3233353035 0000', ERR.CORRUPT], /* 1009 index 4,096 */
+        [F.ERROR, '00000000 00000000 3233353035 0000', ERR.CORRUPT], /* 1010 code 0 */
+        [F.ERROR, '05000000 ff0f0000 3233353035 0000', 0], /* 1011 */
+        [F.ERROR, '05000000 ff0f0000 0000', ERR.CORRUPT], /* L2: no SQLSTATE */
+        [F.ERROR, '05000000 ff0f0000 3233353061 0000', ERR.CORRUPT], /* L2: a lowercase letter */
+        [F.ERROR, '05000000 ff0f0000 3233353000 0000', ERR.CORRUPT], /* L2: a NUL */
+        [F.ERROR, '05000000 ff0f0000 32333530 0000', ERR.CORRUPT], /* L2: four bytes */
+        [F.ERROR, '05000000 ff0f0000 3233203035 0000', ERR.CORRUPT], /* L2: a space */
+        [F.ERROR, '05000000 ff0f0000 3432503031 0000', 0], /* L2: 42P01 */
         [F.READY, '03', ERR.CORRUPT], /* 1012 */
         [F.READY, '', ERR.CORRUPT], /* 1013 */
         [F.PONG, '00', ERR.CORRUPT], /* 1014's rule: a body where none is */
@@ -509,7 +515,7 @@ function samples(): { m: w.ServerMsg; cols: w.WireColumn[] | null }[] {
         { m: { type: 65, rows: rv }, cols },
         { m: { type: 66, done: { status: 'INSERT 0 3', count: 3n, read: rp, write: { commit: 42n, hash: Buffer.alloc(32, 5) } } }, cols: null },
         { m: { type: 66, done: { status: '', count: 0n, read: null, write: null } }, cols: null },
-        { m: { type: 67, code: 5, index: 2, message: 'BEGIN' }, cols: null },
+        { m: { type: 67, code: 5, index: 2, sqlstate: '23505', message: 'BEGIN' }, cols: null },
         { m: { type: 68, message: 'é' }, cols: null },
         { m: { type: 69 }, cols: null },
         { m: { type: 70, data: Buffer.from('1,2\n') }, cols: null },

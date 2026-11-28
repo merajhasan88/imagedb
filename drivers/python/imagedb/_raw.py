@@ -312,7 +312,7 @@ class RawConnection:
         the plain I/O error"""
         le = self._last_error
         if le is not None and 1 <= le.code <= 64:
-            return self._fail(server_error(le.code, le.index, le.message, closed=True,
+            return self._fail(server_error(le.code, le.index, le.message, sqlstate=le.sqlstate, closed=True,
                                            prefix="the server closed the connection: "))
         return self._fail(OperationalError("the connection: %s" % what))
 
@@ -339,7 +339,7 @@ class RawConnection:
         self.timeout = keep
         self.broken = None
         if ended and code and code <= 64:
-            return self._fail(server_error(code, last.index, last.message, closed=True,
+            return self._fail(server_error(code, last.index, last.message, sqlstate=last.sqlstate, closed=True,
                                            prefix="the server closed the connection: "))
         return self._fail(OperationalError("the connection: a write failed (%s)" % (err.args[0] if err.args else err)))
 
@@ -416,7 +416,7 @@ class RawConnection:
         if m.type == w.SESSION:
             self.session_id = m.sid
         elif m.type == w.ERROR:
-            raise self._fail(server_error(m.code, m.index, m.message, prefix="the server refused the login: "))
+            raise self._fail(server_error(m.code, m.index, m.message, sqlstate=m.sqlstate, prefix="the server refused the login: "))
         else:
             raise self._protocol("not a SESSION", "the first frame after the verdict")
 

@@ -356,7 +356,7 @@ static int catalogued(const char *src, const char *out, const imdb_backup_opts *
     if (!o || !o->catalogue) return IMDB_OK;
     imdb_err ce = {0};
     if (!imdb_catalogue_add_backup(o->catalogue, out, info, src, &ce)) return IMDB_OK;
-    return imdb_fail(e, ce.code, "backup: %s is complete, but the catalogue %s does not list it: %s", out, o->catalogue,
+    return imdb_fail_from(e, &ce, "backup: %s is complete, but the catalogue %s does not list it: %s", out, o->catalogue,
                      ce.msg);
 }
 

@@ -310,8 +310,17 @@ Npgsql 8.0 (with `Server Compatibility Mode=NoTypeLoading`: below), each on the 
 startup settings, bind a parameter and cancel their own statements; pgjdbc 42.7 over TLS (below) runs a typed round trip
 of every type it binds (past its `prepareThreshold`, a named statement with binary results), a batch, `setQueryTimeout`,
 `setReadOnly` and `setTransactionIsolation`, each answer PostgreSQL 14's but the version and the default level. Values are PostgreSQL 14's text and binary forms (held byte for byte to
-a PostgreSQL 14 through libpq), with its CommandComplete tags, its SQLSTATE classes and its transaction-block rule
-(an error aborts the block: 25P02 until ROLLBACK). READ ONLY blocks and the session's defaults (`BEGIN READ ONLY`,
+a PostgreSQL 14 through libpq), with its CommandComplete tags, its SQLSTATEs and its transaction-block rule (an error aborts the block: 25P02 until
+ROLLBACK). An error carries PostgreSQL's SQLSTATE for its condition, not its class alone: 23505 a duplicate key, 23503 a
+foreign key, 23502 NOT NULL, 23514 CHECK, 42P01 a missing table, view or sequence, 42703 a missing column, 42883 an
+unknown function ('function f does not exist', no longer a syntax error), 42704 a missing index, role, type or setting,
+42P07 a name taken, 2BP01 RESTRICT's dependents, 42809 another kind's name, 22012, 22003, 22P02, 22008, 22007 and 22001
+for values, 40001 a serialization conflict; each one PostgreSQL 14 gives for the same statement (48 measured), so a
+driver's and a framework's exception classes are PostgreSQL's (psycopg's UniqueViolation, asyncpg's UniqueViolationError,
+Spring's DuplicateKeyException). Three differences known: a comparison of two types (PostgreSQL's 42883, imagedb's 22000), a
+table renamed under a view (PostgreSQL takes it; imagedb refuses, 2BP01), and a string literal for a number's column
+(PostgreSQL reads '42' as its number; imagedb refuses it as 22P02: values are never reinterpreted). imagedb's own protocol carries the same SQLSTATE
+in its ERROR beside the engine's code (every driver's error exposes it). READ ONLY blocks and the session's defaults (`BEGIN READ ONLY`,
 `SET SESSION CHARACTERISTICS`: a write refused with 25006), and `SHOW` of a setting by either protocol (Parse
 describes it: one text column). A client's startup settings are taken as their SETs would be (`TimeZone`,
 `DateStyle`, `application_name`, `extra_float_digits`, `client_encoding`, libpq's `PGOPTIONS` and an `options` of `-c
@@ -334,8 +343,7 @@ Bind's text for a TIMESTAMP, TIME or DATE may carry a numeric offset after the v
 ignores it (pgjdbc's `setTimestamp`, `setTime` and `setDate` send the JVM's); a TIMESTAMPTZ applies its offset; the same
 literal in SQL text is still refused. A Parse's declared parameter types come back as declared in ParameterDescription.
 Not yet: COPY
-FROM (COPY TO sends imagedb's CSV, not PostgreSQL's text format), the SQLSTATE sub-codes (23505 where the class
-says 23000), npgsql's type loading (`pg_type`), SMALLINT and INTEGER results as int2 and int4 (they go as int8). A
+FROM (COPY TO sends imagedb's CSV, not PostgreSQL's text format), npgsql's type loading (`pg_type`), SMALLINT and INTEGER results as int2 and int4 (they go as int8). A
 session prepares at most 512 statements, and a role's session at most its prepared bytes (`--role-prepared-bytes`,
 by default 64 MiB over `--role-conns`: about 45 statements at 32 connections), so a client caching server-prepared
 statements (pgjdbc's `preparedStatementCacheQueries`, 256 by default) needs that cap raised or its cache lowered.

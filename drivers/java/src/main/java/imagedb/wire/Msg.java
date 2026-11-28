@@ -142,20 +142,22 @@ public abstract class Msg {
     public static final class Error extends Msg {
         public final long code;   // u32 >= 1 (a later imagedb may add codes): kept whole
         public final int index;   // 0 to 4,095: the statement's (or parameter set's) index in its batch
+        public final String sqlstate; // L2: PostgreSQL's SQLSTATE, five of 0-9 and A-Z (23505, 42P01, ...)
         public final String message;
 
         /** the code as an int: one past int's range (no imagedb sends one) read as no class */
         public int codeInt() { return code > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) code; }
 
-        Error(long code, int index, String message) {
+        Error(long code, int index, String sqlstate, String message) {
             super(Wire.ERROR);
             this.code = code;
             this.index = index;
+            this.sqlstate = sqlstate;
             this.message = message;
         }
 
         @Override
-        public String toString() { return "ERROR " + code + " at " + index + ": " + message; }
+        public String toString() { return "ERROR " + code + " (" + sqlstate + ") at " + index + ": " + message; }
     }
 
     public static final class Warning extends Msg {

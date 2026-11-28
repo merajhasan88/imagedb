@@ -449,6 +449,7 @@ static void t_pgfe_streams(void)
     imdbw_msg_put(&w, &rd, NULL);
     imdbw_text et = {(const uint8_t *)"no table zz", 11};
     imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_NOTFOUND, .texts = &et, .ntexts = 1};
+    imdbw_sqlstate(er.code, 0, er.sqlstate); /* L2 */
     imdbw_msg_put(&w, &er, NULL);
     imdbw_msg_put(&w, &rd, NULL);
     CHECK(!w.err);
@@ -714,6 +715,61 @@ static void t_pgfe_tz(void)
     }
 }
 
+/* L2 (s90): an ERROR's own SQLSTATE (IMDBWIR1's, imdbw_sqlstate) is the v3 ErrorResponse's, at every cut of the stream; an
+ * aborted block's refusal 25P02 whatever it carries; the one table: every condition and code five of 0-9 and A-Z, a
+ * condition over its code, an unknown code XX000 */
+static void t_pgfe_sqlstate(void)
+{
+    imdbw_text tx = {(const uint8_t *)"duplicate key", 13};
+    for (int k = 0; k < 3; k++) {
+        imdbw_buf w;
+        imdbw_buf_init(&w);
+        imdbw_msg ses = {.type = IMDBW_SESSION, .sid = 7};
+        imdbw_msg_put(&w, &ses, NULL);
+        if (k == 2) { /* an aborted block: READY E first */
+            imdbw_msg rd = {.type = IMDBW_READY, .state = IMDBW_DOOMED};
+            imdbw_msg_put(&w, &rd, NULL);
+        }
+        imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-(k == 2 ? IMDB_ERR_STATE : IMDB_ERR_CONSTRAINT), .texts = &tx, .ntexts = 1};
+        imdbw_sqlstate(er.code, k == 0 ? IMDB_COND_UNIQUE_VIOLATION : 0, er.sqlstate);
+        imdbw_msg_put(&w, &er, NULL);
+        CHECK(!w.err);
+        imdbw_buf out;
+        imdbw_buf_init(&out);
+        CHECK(tz_run(&w, &out, w.len));
+        const char *want = k == 0 ? "23505" : k == 1 ? "23000" : "25P02";
+        int found = 0;
+        for (size_t i = 0; i + 6 <= out.len; i++) found += out.p[i] == 'C' && !memcmp(out.p + i + 1, want, 5);
+        if (found != 1) fprintf(stderr, "    case %d: %s %d times\n", k, want, found);
+        CHECK(found == 1);
+        for (size_t piece = 1; k == 0 && piece < w.len; piece++) {
+            imdbw_buf o2;
+            imdbw_buf_init(&o2);
+            CHECK(tz_run(&w, &o2, piece) && o2.len == out.len && !memcmp(o2.p, out.p, out.len));
+            imdbw_buf_free(&o2);
+        }
+        imdbw_buf_free(&out);
+        imdbw_buf_free(&w);
+    }
+    uint8_t s[5], s0[5];
+    for (int c = 1; c <= IMDB_COND_LAST; c++) {
+        imdbw_sqlstate((uint32_t)-IMDB_ERR_INVALID, (uint8_t)c, s);
+        imdbw_sqlstate((uint32_t)-IMDB_ERR_INVALID, 0, s0);
+        CHECK(imdbw_sqlstate_ok(s) && memcmp(s, s0, 5)); /* a condition over its code */
+    }
+    for (int code = 1; code <= 17; code++) {
+        imdbw_sqlstate((uint32_t)code, 0, s);
+        CHECK(imdbw_sqlstate_ok(s));
+    }
+    imdbw_sqlstate(0x10000u, 0, s);
+    CHECK(!memcmp(s, "XX000", 5));
+    imdbw_sqlstate((uint32_t)-IMDB_ERR_CONSTRAINT, IMDB_COND_LAST + 1, s); /* past the table: the code's */
+    CHECK(!memcmp(s, "23000", 5));
+    static const uint8_t bad[][5] = {{'2', '3', '5', '0', 'a'}, {'2', '3', '5', '0', 0}, {'2', '3', ' ', '0', '5'}, {'-', '3', '5', '0', '5'}};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) CHECK(!imdbw_sqlstate_ok(bad[i]));
+}
+
+
 static void t_pgfe_binary(void)
 {
     imdb_value v;
@@ -837,5 +893,6 @@ const test_case pgfe_tests[] = {
     {"pgfe_streams", t_pgfe_streams},
     {"pgfe_binary", t_pgfe_binary},
     {"pgfe_tz", t_pgfe_tz},
+    {"pgfe_sqlstate", t_pgfe_sqlstate},
 };
 const size_t pgfe_ntests = sizeof pgfe_tests / sizeof *pgfe_tests;

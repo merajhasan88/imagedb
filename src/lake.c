@@ -1866,7 +1866,7 @@ int imdb_manifest_parse(const uint8_t *b, size_t len, imdb_manifest *m, imdb_err
         if (imdb_enumdef_decode(&r, &t->def, "manifest", &es)) {
             if (es.code == IMDB_ERR_NOMEM) {
                 imdb_manifest_free(m);
-                return imdb_fail(e, es.code, "%s", es.msg);
+                return imdb_fail_from(e, &es, "%s", es.msg);
             }
             goto bad;
         }
@@ -2986,7 +2986,7 @@ static int lake_gc(imdb_db *db, int ofd, const uint8_t *keep, size_t keeplen, im
     imdb_manifest_free(&old);
     imdb_err se = {0};
     int src = imdb_sync_dir(ofd, &se); /* the removals that did succeed must be durable too */
-    if (!rc && src) rc = imdb_fail(e, se.code, "%s", se.msg);
+    if (!rc && src) rc = imdb_fail_from(e, &se, "%s", se.msg);
     return rc;
 }
 

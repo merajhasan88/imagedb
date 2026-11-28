@@ -305,7 +305,7 @@ static int name_check(const imdb_rcat *c, const char *name, imdb_err *e)
     if (!imdb_role_name_ok((const uint8_t *)name, ln))
         return imdb_fail(e, IMDB_ERR_INVALID,
                          "role %s: a reserved name (public, none, current_user, session_user, current_role, pg_*)", name);
-    if (imdb_rcat_by_name(c, name)) return imdb_fail(e, IMDB_ERR_INVALID, "role %s exists already", name);
+    if (imdb_rcat_by_name(c, name)) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_OBJECT, "role %s exists already", name);
     return IMDB_OK;
 }
 
@@ -675,7 +675,7 @@ void imdb_grants_end_object(imdb_rcat *c, uint8_t okind, uint32_t oid)
 
 static int corrupt(imdb_err *e, uint64_t seq, const imdb_err *why)
 {
-    if (why->code == IMDB_ERR_NOMEM) return imdb_fail(e, why->code, "%s", why->msg);
+    if (why->code == IMDB_ERR_NOMEM) return imdb_fail_from(e, why, "%s", why->msg);
     return imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: %s", (unsigned long long)seq, why->msg);
 }
 

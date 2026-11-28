@@ -178,7 +178,7 @@ public static class MockTests
                 var e = await T.ThrowsAsync<ImdbProtocolException>(() => ImdbConnection.ConnectAsync(m.Options()), "refused at the login");
                 T.Eq(ImdbErrorCode.Corrupt, e.Kind, "a protocol error");
             });
-        await m.Run(c => c.Login(first: Codec.EncodeServer(new ErrorMessage(3, 0, "too many connections for this role"), null)), async () =>
+        await m.Run(c => c.Login(first: Codec.EncodeServer(new ErrorMessage(3, 0, "54000", "too many connections for this role"), null)), async () =>
         {
             var e = await T.ThrowsAsync<ImdbServerException>(() => ImdbConnection.ConnectAsync(m.Options()), "an ERROR first");
             T.Check(e.ServerCode == 3 && e.Message.Contains("the server refused the login: too many connections"), "the refusal: " + e.Message);
@@ -280,7 +280,7 @@ public static class MockTests
         await m.Run(async c =>
         {
             await c.Login();
-            await c.Send(new ErrorMessage(3, 0, "too many connections for role alice (--role-conns 1)"));
+            await c.Send(new ErrorMessage(3, 0, "54000", "too many connections for role alice (--role-conns 1)"));
             c.Close();
         }, async () =>
         {
@@ -300,7 +300,7 @@ public static class MockTests
         {
             await c.Login();
             await c.Expect(FrameType.Query);
-            await c.Send(new ErrorMessage(10, 0, "syntax error"));
+            await c.Send(new ErrorMessage(10, 0, "42601", "syntax error"));
             await c.Ready();
             c.Close();
         }, async () =>
@@ -392,7 +392,7 @@ public static class MockTests
             await c.Done();
             await c.Send(cols);
             await c.Send(new RowsMessage(new[] { new[] { ImdbValue.FromInt64(2) } }), cols);
-            await c.Send(new ErrorMessage(3, 1, "a row longer than a frame"));
+            await c.Send(new ErrorMessage(3, 1, "54000", "a row longer than a frame"));
             await c.Ready(ImdbTransactionState.InTransaction);
         }, async () =>
         {
@@ -414,11 +414,11 @@ public static class MockTests
             await c.Login();
             await c.Expect(FrameType.Query); // the idle Cancel() before it sent nothing
             await c.Expect(FrameType.Cancel); // the one asked while it was outstanding
-            await c.Send(new ErrorMessage(15, 0, "cancelled"));
+            await c.Send(new ErrorMessage(15, 0, "57014", "cancelled"));
             await c.Ready();
             await c.Expect(FrameType.Query);
             await c.Expect(FrameType.Cancel); // the token's
-            await c.Send(new ErrorMessage(15, 0, "cancelled"));
+            await c.Send(new ErrorMessage(15, 0, "57014", "cancelled"));
             await c.Ready();
             await c.Expect(FrameType.Query); // answered at once; its token cancelled after
             await c.Done();
@@ -461,7 +461,7 @@ public static class MockTests
             await c.Send(Codec.EncodeEmpty(FrameType.CopyIn));
             var f = (TextMessage)await c.Expect(FrameType.CopyFail);
             T.Check(f.Text.Contains("CopyInAsync", StringComparison.Ordinal), "its reason: " + f.Text);
-            await c.Send(new ErrorMessage(15, 0, "COPY ... FROM STDIN failed by its client: " + f.Text));
+            await c.Send(new ErrorMessage(15, 0, "57014", "COPY ... FROM STDIN failed by its client: " + f.Text));
             await c.Ready();
         }, async () =>
         {
@@ -505,7 +505,7 @@ public static class MockTests
             await c.Send(Codec.EncodeEmpty(FrameType.CopyIn));
             await c.Expect(FrameType.CopyData);
             await c.Expect(FrameType.CopyData);
-            await c.Send(new ErrorMessage(3, 0, "COPY ... FROM STDIN: its data passed the server's spool bound"));
+            await c.Send(new ErrorMessage(3, 0, "54000", "COPY ... FROM STDIN: its data passed the server's spool bound"));
             await c.Ready();
             WireMessage? f;
             int more = 0;
@@ -532,7 +532,7 @@ public static class MockTests
         {
             await c.Login();
             await c.Expect(FrameType.Query);
-            await c.Send(new ErrorMessage(11, 0, "no table t"));
+            await c.Send(new ErrorMessage(11, 0, "42704", "no table t"));
             await c.Ready();
             await c.Expect(FrameType.Query); // no COPY_DATA, COPY_DONE or COPY_FAIL before it
             await c.Done();
@@ -594,7 +594,7 @@ public static class MockTests
             T.Check(cancelAt >= 0 && cancelAt < seen.Count - 1, "CANCEL came before the COPY's end: " + string.Join(",", seen));
             T.Eq(FrameType.CopyFail, seen[^1], "the upload ended by COPY_FAIL");
             T.Check(seen.Count(t => t == FrameType.CopyData) <= 4, "no data read after the cancel: " + string.Join(",", seen));
-            await c.Send(new ErrorMessage(15, 0, "COPY ... FROM STDIN failed by its client: cancelled by its client"));
+            await c.Send(new ErrorMessage(15, 0, "57014", "COPY ... FROM STDIN failed by its client: cancelled by its client"));
             await c.Ready();
         }, async () =>
         {
@@ -667,7 +667,7 @@ public static class MockTests
         {
             await c.Login();
             await c.Expect(FrameType.Query);
-            await c.Send(new ErrorMessage(6, 1, "a constraint")); // index 1 in a batch of one: no statement 1
+            await c.Send(new ErrorMessage(6, 1, "23000", "a constraint")); // index 1 in a batch of one: no statement 1
             await c.Ready();
             await Task.Delay(200);
         }, async () =>

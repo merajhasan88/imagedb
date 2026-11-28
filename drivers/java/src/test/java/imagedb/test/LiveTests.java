@@ -264,6 +264,7 @@ public final class LiveTests {
                     eq(1, x.index(), "the ERROR's index names the failing statement");
                     eq(1, x.completed().size(), "the statement before it answered");
                     check(x.fromServer() && x.code() >= 1, "the server's code: " + x.code() + " " + x.getMessage());
+                    eq("23505", x.getSQLState(), "the ERROR's SQLSTATE: PostgreSQL's unique violation (L2)");
                     note("duplicate key: code " + x.code() + " (" + x.kind() + "): " + x.getMessage());
                 }
                 eq(2L, c.query("SELECT COUNT(*) FROM " + t).row(0).getLong(0), "1 and 2 stand (each its own commit), 3 never ran");

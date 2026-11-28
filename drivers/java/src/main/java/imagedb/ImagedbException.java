@@ -27,13 +27,24 @@ public class ImagedbException extends Exception {
     private final int code;
     private final int index;
     private final boolean fromServer;
+    private final String sqlState;
 
     public ImagedbException(int code, int index, String message, boolean fromServer, Throwable cause) {
+        this(code, index, message, fromServer, cause, null);
+    }
+
+    /** L2: with the server's SQLSTATE */
+    public ImagedbException(int code, int index, String message, boolean fromServer, Throwable cause, String sqlState) {
         super(message, cause);
         this.code = code;
         this.index = index;
         this.fromServer = fromServer;
+        this.sqlState = sqlState;
     }
+
+    /** L2: the server's SQLSTATE, PostgreSQL's (23505 a unique violation, 42P01 a missing table, ...); null for the
+     * driver's own failures (JDBC's SQLException.getSQLState) */
+    public String getSQLState() { return sqlState; }
 
     /** the engine's code (1 or more), 0 when none applies */
     public int code() { return code; }

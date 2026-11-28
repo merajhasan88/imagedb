@@ -272,7 +272,7 @@ class Connection:
                 if len(self.messages) > _MESSAGES_KEPT:
                     del self.messages[:-_MESSAGES_KEPT]
             elif t == w.ERROR:
-                err = server_error(m.code, m.index, m.message)
+                err = server_error(m.code, m.index, m.message, sqlstate=m.sqlstate)
                 err.results = list(results)
                 err.warnings, warns = warns, []
                 cur = None

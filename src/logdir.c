@@ -384,11 +384,11 @@ int imdb_durable_read(int dirfd, imdb_durable *w, bool *present, imdb_err *e)
             break;
         }
         if (e2.code == IMDB_ERR_UNSUPPORTED) { /* a later imagedb's: not a torn read, nothing to read again */
-            rc = imdb_fail(e, e2.code, "%s", e2.msg);
+            rc = imdb_fail_from(e, &e2, "%s", e2.msg);
             break;
         }
         if (attempt == 4) {
-            rc = n < 0 ? imdb_fail(e, IMDB_ERR_IO, "DURABLE: %s", strerror(errno)) : imdb_fail(e, e2.code, "%s", e2.msg);
+            rc = n < 0 ? imdb_fail(e, IMDB_ERR_IO, "DURABLE: %s", strerror(errno)) : imdb_fail_from(e, &e2, "%s", e2.msg);
             break;
         }
         struct timespec ts = {0, 1000 * 1000}; /* a torn read of an in-place rewrite: read it again */

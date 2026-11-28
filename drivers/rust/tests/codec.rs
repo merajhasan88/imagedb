@@ -401,7 +401,7 @@ fn body_bounds() {
     no(COLUMNS, "0100 01ff 03 0000 0000");
     no(COLUMNS, "0100 0161 0d 0000 0000 0100 01 80");
     no(DONE, "0100 ff 0000000000000000 00 00");
-    no(ERROR, "05000000 00000000 0100 00");
+    no(ERROR, "05000000 00000000 3233353035 0100 00");
     no(WARNING, "0200 c0af");
     ok(COPY_DATA, "ff00");
     no(EXECUTE, "0170 01000000 0101");
@@ -442,9 +442,15 @@ fn body_bounds() {
     no(DONE, &format!("0000 0000000000000000 01 0000000000000000 {z32} {z32} 0100000000000000 {z32} {z16} 02 00"));
     no(DONE, &format!("0000 0000000000000000 00 01 0000000000000000 {z32}"));
     lim(DONE, &format!("0002 {} 00 00", "0".repeat(1024)));
-    no(ERROR, "05000000 00100000 0000");
-    no(ERROR, "00000000 00000000 0000");
-    ok(ERROR, "05000000 ff0f0000 0000");
+    no(ERROR, "05000000 00100000 3233353035 0000");
+    no(ERROR, "00000000 00000000 3233353035 0000");
+    ok(ERROR, "05000000 ff0f0000 3233353035 0000");
+    no(ERROR, "05000000 ff0f0000 0000"); // L2: no SQLSTATE
+    no(ERROR, "05000000 ff0f0000 32333530 0000"); // four bytes
+    no(ERROR, "05000000 ff0f0000 3233353061 0000"); // a lowercase letter
+    no(ERROR, "05000000 ff0f0000 3233353000 0000"); // a NUL
+    no(ERROR, "05000000 ff0f0000 3233203035 0000"); // a space
+    ok(ERROR, "05000000 ff0f0000 3432503031 0000"); // 42P01
     no(READY, "03");
     no(READY, "");
     no(PING, "00");
@@ -490,7 +496,7 @@ fn body_bounds() {
         (COLUMNS, "0100 0161 0d 0000 0000 0100 00"),
         (KILL, "01 0100000000000000"),
         (SESSIONS_LIST, "01000000 0100000000000000 01000000 01 00 0000000000000000 00"),
-        (ERROR, "05000000 ff0f0000 0000"),
+        (ERROR, "05000000 ff0f0000 3233353035 0000"),
         (DONE, "0000 ffffffffffffffff 00 00"),
     ] {
         let m = body(ty, h, None).unwrap();
@@ -634,7 +640,7 @@ fn samples() -> Vec<Msg> {
         Msg::Done(done),
         Msg::Done(Done { status: "".into(), count: 0, read: None, write: None }),
         Msg::Done(Done { status: "SELECT 0".into(), count: 0, read: Some(ReadPoint { commit: 0, hash: [0; 32], digest: [0; 32], lake_commit: 0, lake_manifest: [0; 32], db_id: [0; 16], own: false }), write: None }),
-        Msg::Error(ServerError { code: 5, index: 2, message: "BEGIN".into() }),
+        Msg::Error(ServerError { code: 5, index: 2, sqlstate: "23505".into(), message: "BEGIN".into() }),
         Msg::Warning("\u{e9}".into()),
         Msg::CopyIn,
         Msg::CopyOut(b"1,2\n".to_vec()),
@@ -789,8 +795,8 @@ fn encoder_refuses() {
     assert!(Msg::Kill { kind: 3, session: 1 }.encode().is_err());
     assert!(Msg::Kill { kind: 1, session: 0 }.encode().is_err());
     assert!(Msg::Session(0).encode().is_err()); // §4: a session id of 0 is never sent
-    assert!(Msg::Error(ServerError { code: 0, index: 0, message: "".into() }).encode().is_err());
-    assert!(Msg::Error(ServerError { code: 1, index: 4096, message: "".into() }).encode().is_err());
+    assert!(Msg::Error(ServerError { code: 0, index: 0, sqlstate: "XX000".into(), message: "".into() }).encode().is_err());
+    assert!(Msg::Error(ServerError { code: 1, index: 4096, sqlstate: "58030".into(), message: "".into() }).encode().is_err());
     assert!(Msg::Ready(3).encode().is_err());
     assert!(Msg::Done(Done { status: "".into(), count: 0, read: None, write: Some(WriteCommit { commit: 0, hash: [0; 32] }) }).encode().is_err());
     assert!(Msg::SessionsList(vec![SessionInfo { id: 2, role: 1, endpoint: 1, state: 0, age_ms: 0, name: "".into() }, SessionInfo { id: 2, role: 1, endpoint: 1, state: 0, age_ms: 0, name: "".into() }]).encode().is_err());

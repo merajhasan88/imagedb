@@ -1132,6 +1132,120 @@ static void t_sql_block_comments(void)
  * commit, each its own, named t_a_key (t_a_key1 when held) or by the CONSTRAINT, enforced; a UNIQUE naming a column the
  * table lacks refused with nothing committed; CONSTRAINT name PRIMARY KEY taken (the name not kept); an index's ASC taken
  * and DESC refused by name; the indexes through a reopen */
+/* s90 (L1): each site's condition beside its code, at the API (the server's PGO_COND carries what this holds): a table of
+ * statement, code and condition over the conditions' sites; a failure of no condition 0; a condition kept through a
+ * wrapper (INSERT's "row n: "), a DROP list's "committed before it" and a statement's rollback; one never outliving its
+ * error (imdb_fail and imdb_err_clear set 0) */
+static void t_sql_conditions(void)
+{
+    imdb_db *db = fresh();
+    CHECK(db);
+    if (!db) return;
+    static const char *const setup[] = {
+        "CREATE TABLE p (id INT64 PRIMARY KEY, a INT64 UNIQUE, s VARCHAR(3), n INT64 NOT NULL DEFAULT 0, c INT64 CHECK (c > 0), d DATE)",
+        "CREATE TABLE ch (id INT64 PRIMARY KEY, pid INT64 REFERENCES p (id))",
+        "CREATE VIEW pv AS SELECT id FROM p",
+        "INSERT INTO p (id, a) VALUES (1, 1)",
+        "INSERT INTO ch VALUES (1, 1)",
+        "CREATE SEQUENCE sq",
+        "CREATE TABLE sm (id INT64 PRIMARY KEY, v SMALLINT)",
+        "CREATE TYPE mood AS ENUM ('ok')",
+        "CREATE TABLE du (id INT64 PRIMARY KEY, x INT64)",
+        "INSERT INTO du VALUES (1, 5), (2, 5)",
+        "CREATE VIEW pva AS SELECT id, a FROM p",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) RUN(setup[i]);
+    static const struct {
+        const char *sql;
+        int code, cond;
+    } k[] = {
+        {"INSERT INTO p (id) VALUES (1)", IMDB_ERR_CONSTRAINT, IMDB_COND_UNIQUE_VIOLATION},
+        {"INSERT INTO p (id, a) VALUES (2, 1)", IMDB_ERR_CONSTRAINT, IMDB_COND_UNIQUE_VIOLATION},
+        {"INSERT INTO p (id, a) VALUES (7, 7), (8, 7)", IMDB_ERR_CONSTRAINT, IMDB_COND_UNIQUE_VIOLATION}, /* row 2: */
+        {"UPDATE p SET a = 1 WHERE id = 1 AND FALSE OR id = 99", 0, -1}, /* no row: no error */
+        {"INSERT INTO ch VALUES (2, 99)", IMDB_ERR_CONSTRAINT, IMDB_COND_FOREIGN_KEY_VIOLATION},
+        {"DELETE FROM p WHERE id = 1", IMDB_ERR_CONSTRAINT, IMDB_COND_FOREIGN_KEY_VIOLATION},
+        {"INSERT INTO p (id, n) VALUES (3, NULL)", IMDB_ERR_CONSTRAINT, IMDB_COND_NOT_NULL_VIOLATION},
+        {"INSERT INTO p (id, c) VALUES (4, -1)", IMDB_ERR_CONSTRAINT, IMDB_COND_CHECK_VIOLATION},
+        {"SELECT * FROM nosuch", IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_TABLE},
+        {"SELECT x.id FROM p", IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_TABLE},
+        {"SELECT nocol FROM p", IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_COLUMN},
+        {"SELECT nofn(1)", IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION},
+        {"SELECT nextval('nosq')", IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_TABLE},
+        {"DROP INDEX noix", 0, IMDB_COND_UNDEFINED_OBJECT},
+        {"DROP TABLE nosuch", IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_TABLE},
+        {"DROP ROLE norole", IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_OBJECT},
+        {"CREATE TABLE p (id INT64 PRIMARY KEY)", 0, IMDB_COND_DUPLICATE_TABLE},
+        {"CREATE VIEW p AS SELECT 1 AS x", 0, IMDB_COND_DUPLICATE_TABLE},
+        {"CREATE INDEX p_a_key ON p (a)", 0, IMDB_COND_DUPLICATE_TABLE},
+        {"CREATE SEQUENCE sq", 0, IMDB_COND_DUPLICATE_TABLE},
+        {"CREATE TYPE mood AS ENUM ('x')", 0, IMDB_COND_DUPLICATE_OBJECT},
+        {"ALTER TABLE p ADD COLUMN a INT64", 0, IMDB_COND_DUPLICATE_COLUMN},
+        {"DROP TABLE p", 0, IMDB_COND_DEPENDENT_OBJECTS},
+        {"DROP TABLE pv", IMDB_ERR_INVALID, IMDB_COND_WRONG_OBJECT_TYPE},
+        {"SELECT 1 / 0", IMDB_ERR_INVALID, IMDB_COND_DIVISION_BY_ZERO},
+        {"SELECT 9223372036854775807 + 1", 0, IMDB_COND_NUMERIC_RANGE},
+        {"INSERT INTO sm VALUES (1, 40000)", 0, IMDB_COND_NUMERIC_RANGE},
+        {"SELECT CAST('abc' AS INT64)", 0, IMDB_COND_INVALID_TEXT},
+        {"SELECT CAST('2026-13-45' AS DATE)", 0, IMDB_COND_DATETIME_RANGE},
+        {"SELECT CAST('20x6-01-01' AS DATE)", 0, IMDB_COND_DATETIME_FORMAT},
+        {"INSERT INTO p (id, s) VALUES (5, 'abcd')", 0, IMDB_COND_STRING_TRUNCATION},
+        {"SELECT id FROM p JOIN ch ON p.id = ch.pid", IMDB_ERR_INVALID, IMDB_COND_AMBIGUOUS_COLUMN},
+        {"CREATE VIEW v2 AS SELECT id FROM nosuch", IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_TABLE}, /* the probe's read_table */
+        {"ALTER TABLE p ADD CONSTRAINT p_c_check CHECK (c > 1)", 0, IMDB_COND_DUPLICATE_OBJECT},
+        {"ALTER TABLE p DROP CONSTRAINT nosuch", 0, IMDB_COND_UNDEFINED_OBJECT},
+        {"CREATE TABLE mood (id INT64 PRIMARY KEY)", 0, IMDB_COND_DUPLICATE_OBJECT},
+        {"ALTER TABLE p ALTER COLUMN s SET NOT NULL", 0, IMDB_COND_NOT_NULL_VIOLATION},
+        {"CREATE UNIQUE INDEX du_x ON du (x)", 0, IMDB_COND_UNIQUE_VIOLATION},
+        {"ALTER TABLE p ADD CONSTRAINT ck2 CHECK (id > 5)", 0, IMDB_COND_CHECK_VIOLATION},
+        {"SET nosuch_setting = 1", 0, IMDB_COND_UNDEFINED_OBJECT},
+        {"INSERT INTO p (id, d) VALUES (9, 'notadate')", 0, IMDB_COND_DATETIME_FORMAT},
+        {"INSERT INTO p (id, a) VALUES (10, 'abc')", 0, IMDB_COND_INVALID_TEXT},
+        {"ALTER TABLE p DROP COLUMN a", 0, IMDB_COND_DEPENDENT_OBJECTS},
+        {"CREATE INDEX p_z ON p (zz)", 0, IMDB_COND_UNDEFINED_COLUMN},
+        {"DROP TABLE du, nosuch", IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_TABLE},
+        {"UPDATE p SET n = NULL WHERE id = 1", 0, IMDB_COND_NOT_NULL_VIOLATION},
+        {"SELEC 1", IMDB_ERR_SYNTAX, 0},
+        {"SELECT 1 / 0 FROM p WHERE FALSE", 0, -1}, /* no row: no error */
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
+        int rc = run(k[i].sql);
+        bool ok = k[i].cond < 0 ? rc == 0 : rc != 0 && (!k[i].code || rc == k[i].code) && g_e.cond == k[i].cond;
+        if (!ok) {
+            fprintf(stderr, "    %s: rc %d cond %u (%s), want code %d cond %d\n", k[i].sql, rc, (unsigned)g_e.cond, g_e.msg,
+                    k[i].code, k[i].cond);
+            bad++;
+        }
+    }
+    SOFT(bad == 0);
+    RUN("SET cross_check = on"); /* the 00:4x review: a cross-checked statement's failure keeps its condition */
+    CHECK(run("SELECT 1 / 0") == IMDB_ERR_INVALID && g_e.cond == IMDB_COND_DIVISION_BY_ZERO);
+    CHECK(run("SELECT a FROM p WHERE id = 1 AND 1 / (a - 1) = 0") != 0 && g_e.cond == IMDB_COND_DIVISION_BY_ZERO);
+    CHECK(run("INSERT INTO p (id, a) VALUES (2, 1)") == IMDB_ERR_CONSTRAINT && g_e.cond == IMDB_COND_UNIQUE_VIOLATION);
+    RUN("SET cross_check = off");
+    /* kept through a DROP list's "committed before it" (dlog_fail's rewrite) and through COPY's batches: their own tests;
+     * here: imdb_fail and imdb_err_clear reset it, imdb_fail_from keeps it, imdb_err_rewrite keeps it */
+    imdb_err a = {0}, b = {0};
+    imdb_fail_c(&a, IMDB_ERR_CONSTRAINT, IMDB_COND_UNIQUE_VIOLATION, "inner");
+    imdb_fail_from(&b, &a, "outer: %s", a.msg);
+    CHECK(b.code == IMDB_ERR_CONSTRAINT && b.cond == IMDB_COND_UNIQUE_VIOLATION && !strcmp(b.msg, "outer: inner"));
+    imdb_err_rewrite(&b, "%s; and more", b.msg);
+    CHECK(b.cond == IMDB_COND_UNIQUE_VIOLATION && !strcmp(b.msg, "outer: inner; and more"));
+    imdb_fail(&b, IMDB_ERR_STATE, "a second failure"); /* the first kept, whole */
+    CHECK(b.code == IMDB_ERR_CONSTRAINT && b.cond == IMDB_COND_UNIQUE_VIOLATION);
+    imdb_err_clear(&b);
+    CHECK(b.cond == 0);
+    imdb_fail(&b, IMDB_ERR_STATE, "none");
+    CHECK(b.cond == 0);
+    imdb_fail_c(&a, IMDB_ERR_STATE, IMDB_COND_LAST + 1, "x"); /* (a holds its first: unchanged) */
+    imdb_err z = {0};
+    imdb_fail_c(&z, IMDB_ERR_STATE, IMDB_COND_LAST + 1, "a condition past the table: none");
+    CHECK(z.cond == 0);
+    imdb_session_close(&g_ss);
+    imdb_close(db);
+}
+
 static void t_sql_parity_ddl(void)
 {
     const char *dir = test_tmpdir();
@@ -1197,6 +1311,7 @@ const test_case sql_tests[] = {
     {"parser_accepts", t_parser_accepts},
     {"sql_block_comments", t_sql_block_comments},
     {"sql_parity_ddl", t_sql_parity_ddl},
+    {"sql_conditions", t_sql_conditions},
     {"parser_rejects", t_parser_rejects},
     {"binding_exact", t_binding_exact},
     {"transactions_sql", t_transactions_sql},

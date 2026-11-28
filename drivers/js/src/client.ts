@@ -534,7 +534,7 @@ export class Client extends EventEmitter {
                 w.resolve();
                 return;
             }
-            const e = m.type === 67 ? new ServerError(m.code, m.index, 'the server refused the login: ' + m.message)
+            const e = m.type === 67 ? new ServerError(m.code, m.index, 'the server refused the login: ' + m.message, m.sqlstate)
                 : new ProtocolError(ERR.CORRUPT, 'the first frame after the verdict is not a SESSION');
             w.reject(e);
             throw e;
@@ -565,7 +565,7 @@ export class Client extends EventEmitter {
         const req = head;
         if (!req) {
             if (m.type === 67) { /* unasked: a refusal before the server's close (a bound, a protocol error, a KILL) */
-                this.lastError = new ServerError(m.code, m.index, m.message);
+                this.lastError = new ServerError(m.code, m.index, m.message, m.sqlstate);
                 return;
             }
             this.bad('a reply with no request outstanding');
@@ -593,7 +593,7 @@ export class Client extends EventEmitter {
                 return;
             }
             case 67: {
-                const e = new ServerError(m.code, m.index, m.message);
+                const e = new ServerError(m.code, m.index, m.message, m.sqlstate);
                 e.warnings = req.cur ? req.cur.warnings : [];
                 e.results = req.results;
                 req.error = e;

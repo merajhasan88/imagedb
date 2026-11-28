@@ -843,13 +843,14 @@ static bool rows_flush(imdbs *s, conn *c, imdbw_buf *b, size_t at, bool wrote, b
     return false;
 }
 
-static void put_error(imdbw_buf *b, uint32_t code, uint32_t index, const char *msg)
+static void put_error(imdbw_buf *b, uint32_t code, uint8_t cond, uint32_t index, const char *msg)
 {
     imdbw_text t = {(const uint8_t *)msg, (uint32_t)imdbw_utf8_fit((const uint8_t *)msg, strlen(msg), IMDBW_MESSAGE_MAX)};
     imdbw_msg m;
     memset(&m, 0, sizeof m);
     m.type = IMDBW_ERROR;
     m.code = code ? code : (uint32_t)-IMDB_ERR_STATE;
+    imdbw_sqlstate(m.code, cond, m.sqlstate); /* L2: every ERROR its SQLSTATE */
     m.index = index < IMDBW_BATCH_MAX ? index : 0;
     m.texts = &t;
     m.ntexts = 1;
@@ -865,7 +866,7 @@ static bool put_msg(imdbw_buf *b, const imdbw_msg *m, const imdbw_msg *cols, uin
     if (!b->err) return true;
     bool nomem = b->nomem;
     b->len = at, b->err = b->nomem = false;
-    put_error(b, (uint32_t)-(nomem ? IMDB_ERR_NOMEM : IMDB_ERR_STATE), index,
+    put_error(b, (uint32_t)-(nomem ? IMDB_ERR_NOMEM : IMDB_ERR_STATE), 0, index,
               nomem ? "out of memory encoding a reply" : "a reply the server could not encode");
     return false;
 }
@@ -897,7 +898,7 @@ static bool put_result(imdbs *s, conn *c, imdbw_buf *b, const imdb_result *r, ui
         imdbw_msg cols;
         memset(&cols, 0, sizeof cols);
         if (imdbw_columns_of(r, &cols, &e)) {
-            put_error(b, (uint32_t)-e.code, index, e.msg);
+            put_error(b, (uint32_t)-e.code, e.cond, index, e.msg);
             return false;
         }
         size_t at = b->len; /* 2b-2a: where this statement's frames not yet handed over begin in b */
@@ -905,11 +906,11 @@ static bool put_result(imdbs *s, conn *c, imdbw_buf *b, const imdb_result *r, ui
         bool ok = put_msg(b, &cols, NULL, index);
         for (uint64_t next = 0; ok && next < r->nrows;) {
             if (imdbw_rows_of(r, &cols, &next, ROWS_TARGET, c->pgv ? PGO_TZ : 0, b, &e)) {
-                put_error(b, (uint32_t)-e.code, index, e.msg);
+                put_error(b, (uint32_t)-e.code, e.cond, index, e.msg);
                 ok = false;
             } else if (b->len >= FLUSH_AT) {
                 if (!rows_flush(s, c, b, at, wrote, false, &e)) {
-                    put_error(b, (uint32_t)-e.code, index, e.msg);
+                    put_error(b, (uint32_t)-e.code, e.cond, index, e.msg);
                     ok = false;
                 }
                 at = 0;
@@ -1622,7 +1623,7 @@ static int pg_bind(conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf *
             imdb_err e2 = {0};
             if (pgfe_bin_param(oid, vb, (uint32_t)len, &p.v[i], &e2))
                 rc = pgx_code(x, e2.code == IMDB_ERR_UNSUPPORTED ? "0A000" : pgfe_bin_len(oid) && len < pgfe_bin_len(oid) ? "08P01" : "22P03",
-                              imdb_fail(e, e2.code, "parameter $%u: %s", i + 1u, e2.msg));
+                              imdb_fail_from(e, &e2, "parameter $%u: %s", i + 1u, e2.msg));
             continue;
         }
         char *txt = (char *)p.bytes + bo;
@@ -1632,7 +1633,7 @@ static int pg_bind(conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf *
         bo += len;
         imdb_err e2 = {0};
         if (imdb_param_from_text(&c->ses, &pd[i], txt, (uint32_t)len, buf, &p.v[i], &e2))
-            rc = imdb_fail(e, e2.code, "parameter $%u: %s", i + 1u, e2.msg);
+            rc = imdb_fail_from(e, &e2, "parameter $%u: %s", i + 1u, e2.msg);
     }
     int q = rc ? -1 : pgx_portal(x, bd->portal);
     if (!rc && q >= 0 && bd->portal[0]) rc = pgx_code(x, "42P03", imdb_fail(e, IMDB_ERR_INVALID, "portal \"%s\" already exists", bd->portal));
@@ -1847,7 +1848,7 @@ static bool pg_run(imdbs *s, rq *r)
     imdb_err e = {0};
     if (!c->px && (c->px = imdbw_alloc(1, sizeof *c->px))) c->px->s = s, c->px->c = c;
     if (!c->px) {
-        put_error(&b, (uint32_t)-IMDB_ERR_NOMEM, 0, "out of memory");
+        put_error(&b, (uint32_t)-IMDB_ERR_NOMEM, 0, 0, "out of memory");
         c->gone = true;
     }
     pgx *x = c->px;
@@ -1892,7 +1893,7 @@ static bool pg_run(imdbs *s, rq *r)
                 else pgfe_put_frame(&b, PGO_RAW, t.p, t.len);
                 imdbw_buf_free(&t);
             } else {
-                put_error(&b, (uint32_t)-rc, 0, e.msg);
+                put_error(&b, (uint32_t)-rc, e.cond, 0, e.msg);
             }
             x->err = true;
             if (c->ses.txn.open) c->ses.txn.err_abort = true;
@@ -1959,7 +1960,9 @@ static bool pg_startup(imdbs *s, conn *c)
     for (uint8_t i = 0; ok && i < ps->nset; i++) {
         imdb_err_clear(&e);
         if (imdb_session_startup_set(&c->ses, ps->setn[i], strlen(ps->setn[i]), ps->setv[i], ps->setvl[i], &e)) {
-            pgfe_put_error(&t, true, pgfe_sqlstate(e.code), e.msg);
+            char sst[6] = {0}; /* L2: its SQLSTATE by the one table */
+            imdbw_sqlstate((uint32_t)-e.code, e.cond, (uint8_t *)sst);
+            pgfe_put_error(&t, true, sst, e.msg);
             ok = false;
         }
     }
@@ -2019,7 +2022,7 @@ static bool run(imdbs *s, rq *r)
         imdb_err_clear(&e);
         if (c->gone || s->stopping) break;
         if (s->failed) {
-            put_error(&b, (uint32_t)-IMDB_ERR_IO, i, k_failed);
+            put_error(&b, (uint32_t)-IMDB_ERR_IO, 0, i, k_failed);
             break;
         }
         /* N1d: a COPY ... FROM STDIN: COPY_IN, then the request waits here (not runnable) until its data's end or its
@@ -2141,7 +2144,7 @@ static bool run(imdbs *s, rq *r)
         const char *warn = s->db->warning[0] && strcmp(wb, s->db->warning) ? s->db->warning : NULL; /* as the CLI shows one */
         if (rc) {
             if (warn) put_warning(&b, warn, i);
-            put_error(&b, (uint32_t)-rc, i, e.msg);
+            put_error(&b, (uint32_t)-rc, e.cond, i, e.msg);
             if (c->rsp) { /* 2b-2b: a role's COPY TO spilled, then failed: its ERROR after its spooled frames, the spool ended */
                 flush(s, c, &b);
                 rsp_end(s, c);
@@ -3058,6 +3061,7 @@ static bool sessions_answer(conn *c)
     } else {
         imdbw_text t = {(const uint8_t *)"out of memory listing the sessions: the connection closed", 57};
         imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_NOMEM, .texts = &t, .ntexts = 1};
+        imdbw_sqlstate(er.code, 0, er.sqlstate);
         conn_put(c, &er);
     }
     imdbw_free(v);
@@ -3131,6 +3135,7 @@ static bool take_frame(conn *c, uint8_t type, uint8_t *body, uint32_t len, bool 
             static const char why[] = "an extended message during a COPY, or out of memory: the connection closed";
             imdbw_text t = {(const uint8_t *)why, (uint32_t)(sizeof why - 1)};
             imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_STATE, .texts = &t, .ntexts = 1};
+            imdbw_sqlstate(er.code, 0, er.sqlstate);
             conn_put(c, &er);
             return false;
         }
@@ -3151,6 +3156,7 @@ static bool take_frame(conn *c, uint8_t type, uint8_t *body, uint32_t len, bool 
         snprintf(msg, sizeof msg, "a frame refused, the connection closed: %s", e.msg);
         imdbw_text t = {(const uint8_t *)msg, (uint32_t)imdbw_utf8_fit((const uint8_t *)msg, strlen(msg), IMDBW_MESSAGE_MAX)};
         imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-e.code, .texts = &t, .ntexts = 1};
+        imdbw_sqlstate(er.code, e.cond, er.sqlstate);
         conn_put(c, &er);
         return false;
     }
@@ -3160,6 +3166,7 @@ static bool take_frame(conn *c, uint8_t type, uint8_t *body, uint32_t len, bool 
         imdbw_free(body);
         imdbw_text t = {(const uint8_t *)"a request while a COPY's data was expected: the connection closed", 65};
         imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_STATE, .texts = &t, .ntexts = 1};
+        imdbw_sqlstate(er.code, 0, er.sqlstate);
         conn_put(c, &er);
         return false;
     }
@@ -3174,6 +3181,7 @@ static bool take_frame(conn *c, uint8_t type, uint8_t *body, uint32_t len, bool 
             imdbw_free(body);
             imdbw_text t = {(const uint8_t *)"out of memory queueing a request", 32};
             imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_NOMEM, .texts = &t, .ntexts = 1};
+            imdbw_sqlstate(er.code, 0, er.sqlstate);
             conn_put(c, &er);
             return false;
         }
@@ -3225,6 +3233,7 @@ static bool take_frame(conn *c, uint8_t type, uint8_t *body, uint32_t len, bool 
         imdbw_free(body);
         imdbw_text t = {(const uint8_t *)"COPY data with no COPY running: the connection closed", 53};
         imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_STATE, .texts = &t, .ntexts = 1};
+        imdbw_sqlstate(er.code, 0, er.sqlstate);
         conn_put(c, &er);
         return false;
     }
@@ -3284,6 +3293,7 @@ static int pull(conn *c, inframe *in)
                 snprintf(msg, sizeof msg, "a frame refused, the connection closed: %s", e.msg);
                 imdbw_text t = {(const uint8_t *)msg, (uint32_t)imdbw_utf8_fit((const uint8_t *)msg, strlen(msg), IMDBW_MESSAGE_MAX)};
                 imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-e.code, .texts = &t, .ntexts = 1};
+                imdbw_sqlstate(er.code, e.cond, er.sqlstate);
                 conn_put(c, &er);
                 return 1;
             }
@@ -3437,6 +3447,7 @@ static void held_drop(conn *c)
                              "handle is stopped: reopen";
     imdbw_text t = {(const uint8_t *)km, (uint32_t)(sizeof km - 1)};
     imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_IO, .texts = &t, .ntexts = 1};
+    imdbw_sqlstate(er.code, 0, er.sqlstate);
     conn_put(c, &er);
 }
 
@@ -3612,6 +3623,7 @@ static void *conn_main(void *arg)
         } else {
             imdbw_text t = {(const uint8_t *)c->refuse, (uint32_t)strlen(c->refuse)};
             imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_LIMIT, .texts = &t, .ntexts = 1};
+            imdbw_sqlstate(er.code, 0, er.sqlstate);
             conn_put(c, &er);
         }
         reading = false;
@@ -3692,6 +3704,7 @@ static void *conn_main(void *arg)
                      (unsigned)(copy_idle_ns / 1000000u));
             imdbw_text t = {(const uint8_t *)msg, (uint32_t)strlen(msg)};
             imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_CANCELLED, .texts = &t, .ntexts = 1};
+            imdbw_sqlstate(er.code, 0, er.sqlstate);
             conn_put(c, &er);
             reading = false;
             END_BY(IMDBS_END_COPY_IDLE);
@@ -3714,6 +3727,7 @@ static void *conn_main(void *arg)
                                       "rolled back", (unsigned)(idle_ns / 1000000u));
             imdbw_text t = {(const uint8_t *)msg, (uint32_t)strlen(msg)};
             imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_CANCELLED, .texts = &t, .ntexts = 1};
+            imdbw_sqlstate(er.code, 0, er.sqlstate);
             conn_put(c, &er);
             reading = false;
             END_BY(IMDBS_END_IDLE);
@@ -3732,6 +3746,7 @@ static void *conn_main(void *arg)
             static const char km[] = "the session was ended by a KILL: its transaction, if any, rolled back";
             imdbw_text t = {(const uint8_t *)km, (uint32_t)(sizeof km - 1)};
             imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_CANCELLED, .texts = &t, .ntexts = 1};
+            imdbw_sqlstate(er.code, 0, er.sqlstate);
             conn_put(c, &er);
         }
         if (c->gone && reading) { /* the engine could not queue a reply, or the server stops: no further request */
@@ -4118,7 +4133,7 @@ int imdbs_start(imdb_db *db, const imdbs_opts *o, imdbs **out, imdb_err *e)
             pthread_mutex_destroy(&s->lmu);
             pthread_mutex_destroy(&s->hmu);
             imdbw_free(s);
-            return imdb_fail(e, eg.code, "group commit: %s", eg.msg);
+            return imdb_fail_from(e, &eg, "group commit: %s", eg.msg);
         }
         imdb_set_durable_hook(db, srv_durable, s);
     }

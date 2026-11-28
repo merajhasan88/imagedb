@@ -263,7 +263,7 @@ static int check_child(imdb_db *db, imdb_table *t, const imdb_fk *f, const imdb_
             rc = seen != IMDB_NONE
                      ? imdb_fail(e, IMDB_ERR_CONFLICT, "could not serialize access: the row foreign key %s references was "
                                  "deleted by a commit after this transaction's snapshot; retry the transaction", f->name)
-                     : imdb_fail(e, IMDB_ERR_CONSTRAINT, "insert or update on table %s violates foreign key constraint %s",
+                     : imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_FOREIGN_KEY_VIOLATION, "insert or update on table %s violates foreign key constraint %s",
                                  t->s.name, f->name);
     }
     imdb_pkey_done(&k);
@@ -288,7 +288,7 @@ static int check_parent(imdb_db *db, imdb_table *p, const imdb_value *k, uint64_
                 const imdb_version *v = imdb_vh(c, vec->v[r]);
                 if (!v_live(v)) continue;
                 if (visible(db, v, snap))
-                    return imdb_fail(e, IMDB_ERR_CONSTRAINT, "update or delete on table %s violates foreign key constraint %s "
+                    return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_FOREIGN_KEY_VIOLATION, "update or delete on table %s violates foreign key constraint %s "
                                      "on table %s", p->s.name, f->name, c->s.name);
                 return imdb_fail(e, IMDB_ERR_CONFLICT, "could not serialize access: a row referencing table %s by foreign key "
                                  "%s was inserted by a commit after this transaction's snapshot; retry the transaction",
@@ -402,7 +402,7 @@ int imdb_fk_rows_check(imdb_db *db, imdb_table *t, const imdb_fk *f, imdb_err *e
         bool null;
         if ((rc = fk_key(db, t, f, vals, &k, &null, e)) || null) continue;
         if (parent_live(p, &k.v) == IMDB_NONE && !p->live_stubs) /* replay before an ERASE: an erased row's key, unknown */
-            rc = imdb_fail(e, IMDB_ERR_CONSTRAINT, "insert or update on table %s violates foreign key constraint %s: a row "
+            rc = imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_FOREIGN_KEY_VIOLATION, "insert or update on table %s violates foreign key constraint %s: a row "
                            "references a key table %s does not hold", t->s.name, f->name, p->s.name);
         imdb_pkey_done(&k);
     }
@@ -514,7 +514,7 @@ int imdb_fk_verify_commit(imdb_db *db, const imdb_commit_rec *c, uint64_t seq, i
             if (parent_live(t, &key.v) == IMDB_NONE) {
                 imdb_err e2 = {0};
                 if (check_parent(db, t, &key.v, UINT64_MAX, &e2))
-                    rc = e2.code == IMDB_ERR_NOMEM ? imdb_fail(e, e2.code, "%s", e2.msg)
+                    rc = e2.code == IMDB_ERR_NOMEM ? imdb_fail_from(e, &e2, "%s", e2.msg)
                                                    : imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: %s", (unsigned long long)seq, e2.msg);
             }
             imdb_pkey_done(&key);

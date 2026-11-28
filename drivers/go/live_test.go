@@ -401,8 +401,8 @@ func TestLiveBatch(t *testing.T) {
 		Statement{SQL: "INSERT INTO bt VALUES ($1, $2)", Args: []any{1, "again"}}, // the key twice
 		Statement{SQL: "INSERT INTO bt VALUES (3, 'three')"})
 	var e *Error
-	if !errors.As(err, &e) || e.Index != 2 || e.Code != CodeConstraint {
-		t.Fatalf("%v, want a constraint at index 2", err)
+	if !errors.As(err, &e) || e.Index != 2 || e.Code != CodeConstraint || e.SQLState != "23505" { // L2: PostgreSQL's SQLSTATE
+		t.Fatalf("%v, want a unique violation (23505) at index 2", err)
 	}
 	if len(res) != 2 || res[0].Done.Count != 1 || len(res[1].Rows) != 1 || res[1].Rows[0][1] != "one" {
 		t.Fatalf("the results before the ERROR: %+v", res)

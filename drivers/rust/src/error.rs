@@ -8,6 +8,8 @@ use std::fmt;
 pub struct ServerError {
     pub code: u32,
     pub index: u32,
+    /// L2: PostgreSQL's SQLSTATE, five of 0-9 and A-Z (23505 a unique violation, 42P01 a missing table, ...)
+    pub sqlstate: String,
     pub message: String,
 }
 
@@ -35,6 +37,11 @@ pub enum ErrorCode {
 }
 
 impl ServerError {
+    /// L2: the ERROR's SQLSTATE, PostgreSQL's
+    pub fn sqlstate(&self) -> &str {
+        &self.sqlstate
+    }
+
     pub fn kind(&self) -> ErrorCode {
         match self.code {
             1 => ErrorCode::Io,

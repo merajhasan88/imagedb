@@ -224,6 +224,7 @@ typedef struct reply {
     uint32_t nsess;
     imdbw_sess sess[16];
     char sname[16][64];
+    char err_state[6];     /* L2: the last ERROR's SQLSTATE */
 } reply;
 
 static void render(const imdbw_value *v, char *o, size_t cap)
@@ -302,6 +303,8 @@ static int read_reply(imdbc *c, reply *r)
         case IMDBW_ERROR:
             r->nerr++;
             r->err_code = m.code, r->err_index = m.index;
+            memcpy(r->err_state, m.sqlstate, 5); /* L2 */
+            r->err_state[5] = 0;
             snprintf(r->err, sizeof r->err, "%.*s", (int)m.texts[0].len, (const char *)m.texts[0].p);
             break;
         case IMDBW_WARNING:
@@ -2232,6 +2235,7 @@ static void *fake_main(void *arg)
             } else if (f->mode == 4) {
                 imdbw_text t = {(const uint8_t *)"too many connections for this role", 34};
                 imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_LIMIT, .texts = &t, .ntexts = 1};
+                imdbw_sqlstate(er.code, 0, er.sqlstate); /* L2 */
                 fk_frame(fd, &er);
             } else {
                 fk_frame(fd, &m);
@@ -5964,16 +5968,16 @@ static void t_server_pg_basic(void)
     PGQ(&c, "SELECT id, s, d, g, b FROM pt ORDER BY id",
         "T[id:20 s:25 d:1700 g:20 b:16] D[1|a|1.50|7|t] D[2|~|-0.07|-1|f] C[SELECT 2] Z[I]"); /* g SMALLINT: int8 (COLUMNS carries no width) */
     PGQ(&c, "UPDATE pt SET s = 'z' WHERE id = 2", "C[UPDATE 1] Z[I]");
-    PGQ(&c, "SELECT * FROM nosuch", "E[42704] Z[I]");
+    PGQ(&c, "SELECT * FROM nosuch", "E[42P01] Z[I]");
     PGQ(&c, "", "I Z[I]");
     PGQ(&c, "SELECT 1 AS a; SELECT 2 AS b", "T[a:20] D[1] C[SELECT 1] T[b:20] D[2] C[SELECT 1] Z[I]");
-    PGQ(&c, "SELECT * FROM nosuch; INSERT INTO pt VALUES (9, 'n', 0, 0, TRUE)", "E[42704] Z[I]"); /* the batch stops */
-    PGQ(&c, "BEGIN; INSERT INTO pt VALUES (3, 'c', 0, 0, TRUE); SELECT * FROM nosuch", "C[BEGIN] C[INSERT 0 1] E[42704] Z[E]");
+    PGQ(&c, "SELECT * FROM nosuch; INSERT INTO pt VALUES (9, 'n', 0, 0, TRUE)", "E[42P01] Z[I]"); /* the batch stops */
+    PGQ(&c, "BEGIN; INSERT INTO pt VALUES (3, 'c', 0, 0, TRUE); SELECT * FROM nosuch", "C[BEGIN] C[INSERT 0 1] E[42P01] Z[E]");
     PGQ(&c, "SELECT 1", "E[25P02] Z[E]");
     PGQ(&c, "COMMIT", "C[ROLLBACK] Z[I]");
     PGQ(&c, "SELECT COUNT(*) AS n FROM pt", "T[n:20] D[2] C[SELECT 1] Z[I]");
     PGQ(&c, "BEGIN; INSERT INTO pt VALUES (4, 'd', 0, 0, TRUE); SAVEPOINT s1; SELECT * FROM nosuch",
-        "C[BEGIN] C[INSERT 0 1] C[SAVEPOINT] E[42704] Z[E]");
+        "C[BEGIN] C[INSERT 0 1] C[SAVEPOINT] E[42P01] Z[E]");
     PGQ(&c, "ROLLBACK TO SAVEPOINT s1", "C[ROLLBACK] Z[T]");
     PGQ(&c, "INSERT INTO pt VALUES (5, 'e', 0, 0, TRUE); COMMIT", "C[INSERT 0 1] C[COMMIT] Z[I]");
     PGQ(&c, "SELECT COUNT(*) AS n FROM pt", "T[n:20] D[4] C[SELECT 1] Z[I]");
@@ -6206,7 +6210,7 @@ static void t_server_pg_doom(void)
     reply r = {0};
     /* aborted, then doomed by an ALTER of the table it wrote */
     PGQ(&c, "BEGIN; INSERT INTO dt VALUES (2, 8, 0); SAVEPOINT s1; SELECT * FROM nosuch",
-        "C[BEGIN] C[INSERT 0 1] C[SAVEPOINT] E[42704] Z[E]");
+        "C[BEGIN] C[INSERT 0 1] C[SAVEPOINT] E[42P01] Z[E]");
     CHECK(q1(a, "ALTER TABLE dt ADD COLUMN z INT64", &r) == 0 && !r.err[0]);
     PGQ(&c, "ROLLBACK TO SAVEPOINT s1", "E[40001] Z[E]");
     PGQ(&c, "INSERT INTO dt (id, u, v) VALUES (3, 9, 0)", "E[25P02] Z[E]");
@@ -6220,7 +6224,7 @@ static void t_server_pg_doom(void)
     PGQ(&c, "SELECT COUNT(*) AS n FROM dt", "T[n:20] D[1] C[SELECT 1] Z[I]");
     /* aborted, then doomed by an ERASE of the row it updated */
     PGQ(&c, "BEGIN; UPDATE dt SET v = 1 WHERE id = 1; SAVEPOINT s2; SELECT * FROM nosuch",
-        "C[BEGIN] C[UPDATE 1] C[SAVEPOINT] E[42704] Z[E]");
+        "C[BEGIN] C[UPDATE 1] C[SAVEPOINT] E[42P01] Z[E]");
     memset(&r, 0, sizeof r);
     CHECK(q1(a, "ERASE SUBJECT 7", &r) == 0 && !r.err[0]);
     PGQ(&c, "ROLLBACK TO SAVEPOINT s2", "E[40001] Z[E]");
@@ -6328,7 +6332,7 @@ static void t_server_pg_ext(void)
     px_bind(c.fd, "", "sel", 1, bad, 0, 0);
     px_exec(c.fd, "", 0);
     pg_send(c.fd, 'S', NULL, 0);
-    PGQ(&c, NULL, "E[22000] Z[I]");
+    PGQ(&c, NULL, "E[22P02] Z[I]"); /* s90 (L1): PostgreSQL's for a bigint's text */
     /* after the Sync all goes on */
     px_bind(c.fd, "", "sel", 1, lo, 0, 0);
     px_exec(c.fd, "", 0);
@@ -6456,7 +6460,7 @@ static void t_server_pg_ext(void)
     px_bind(c.fd, "", "ins", 3, v1, 0, 0); /* id 1 again: a duplicate key */
     px_exec(c.fd, "", 0);
     pg_send(c.fd, 'S', NULL, 0);
-    PGQ(&c, NULL, "2 E[23000] Z[E]");
+    PGQ(&c, NULL, "2 E[23505] Z[E]"); /* s90 (L1): a duplicate key PostgreSQL's 23505 */
     PGQ(&c, "SELECT 1", "E[25P02] Z[E]");
     PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
     PGQ(&c, "SELECT COUNT(*) AS n FROM xt", "T[n:20] D[2] C[SELECT 1] Z[I]");
@@ -7281,7 +7285,7 @@ static void t_server_pg_ts_offset(void)
         px_bind(c.fd, "", "ins", 5, bad[k], 0, 0);
         px_exec(c.fd, "", 0);
         pg_send(c.fd, 'S', NULL, 0);
-        PGQ(&c, NULL, "E[22000] Z[I]");
+        PGQ(&c, NULL, "E[22007] Z[I]"); /* s90 (L1): a date's or time's text (imagedb's rule: PostgreSQL ignores a zone) */
     }
     close(c.fd);
     unserve(db, s);
@@ -7289,6 +7293,168 @@ static void t_server_pg_ts_offset(void)
 
 /* N2a slice 3b: a Parse's declared types answered as declared by ParameterDescription (PostgreSQL's: pgjdbc's setString
  * declares VARCHAR, 1043, for a TEXT column and refuses another OID back), the engine's for the undeclared */
+/* s90 (L1): a failing statement of each condition through the v3 front end, its SQLSTATE PostgreSQL 14's for the same
+ * statement (s90/errors2.sql and errors3.sql against a private postgres:14: errors2-pg.out, errors3-pg.out); every row its own check (a table: a
+ * mismatch names its statement); then a condition never outlives its ERROR (the next failure of no condition the code's) */
+/* L2 (s90): IMDBWIR1's ERROR carries PostgreSQL's SQLSTATE, the one the v3 front end gives (server_pg_errors' corpus, each
+ * PostgreSQL 14's for the same statement): through the C client; a batch's failing statement's; a cancel's 57014; a
+ * conflict's 40001 */
+static void t_server_errors_sqlstate(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    imdbc *c = login("admin", "pw-admin");
+    SOFT(c);
+    if (!c) {
+        unserve(db, s);
+        return;
+    }
+    reply r;
+    static const char *const setup[] = {
+        "CREATE TABLE p (id INT64 PRIMARY KEY, a INT64 UNIQUE, s VARCHAR(3), n INT64 NOT NULL DEFAULT 0, c INT64 CHECK (c > 0))",
+        "CREATE TABLE ch (id INT64 PRIMARY KEY, pid INT64 REFERENCES p (id))",
+        "INSERT INTO p (id, a) VALUES (1, 1)",
+        "INSERT INTO ch VALUES (1, 1)",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) SOFT(q1(c, setup[i], &r) == 0 && r.nerr == 0);
+    static const struct {
+        const char *sql, *state;
+    } k[] = {
+        {"INSERT INTO p (id) VALUES (1)", "23505"},          {"INSERT INTO ch VALUES (2, 99)", "23503"},
+        {"DELETE FROM p WHERE id = 1", "23503"},             {"INSERT INTO p (id, n) VALUES (3, NULL)", "23502"},
+        {"INSERT INTO p (id, c) VALUES (4, -1)", "23514"},   {"SELECT * FROM nosuch", "42P01"},
+        {"SELECT nocol FROM p", "42703"},                    {"SELECT nofn(1)", "42883"},
+        {"CREATE TABLE p (id INT64 PRIMARY KEY)", "42P07"}, {"SELECT 1 / 0", "22012"},
+        {"SELECT 9223372036854775807 + 1", "22003"},         {"INSERT INTO p (id, s) VALUES (5, 'abcd')", "22001"},
+        {"SELEC 1", "42601"},                                {"DROP ROLE norole", "42704"},
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
+        q1(c, k[i].sql, &r);
+        if (r.nerr != 1 || strcmp(r.err_state, k[i].state)) {
+            fprintf(stderr, "    %s: %u errors, %s, want %s\n", k[i].sql, r.nerr, r.err_state, k[i].state);
+            bad++;
+        }
+    }
+    SOFT(bad == 0);
+    /* a batch: the failing statement's (its index), the earlier ones done */
+    imdbc_stmt b[2] = {{"SELECT 1", 8, NULL, 0}, {"SELECT * FROM nosuch", 20, NULL, 0}};
+    imdb_err e = {0};
+    SOFT(imdbc_query(c, b, 2, &e) == 0 && read_reply(c, &r) == 0 && r.nerr == 1 && r.err_index == 1 &&
+         !strcmp(r.err_state, "42P01"));
+    imdbc_close(c);
+    unserve(db, s);
+}
+
+static void t_server_pg_errors(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    static const char *const setup[] = {
+        "CREATE TABLE p (id BIGINT PRIMARY KEY, a BIGINT UNIQUE, s VARCHAR(3), n BIGINT NOT NULL DEFAULT 0, c BIGINT CHECK (c > 0), d DATE)",
+        "CREATE TABLE ch (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p (id))",
+        "CREATE VIEW pv AS SELECT id FROM p",
+        "INSERT INTO p (id, a) VALUES (1, 1)",
+        "INSERT INTO ch VALUES (1, 1)",
+        "CREATE SEQUENCE sq",
+        "CREATE TABLE sm (id BIGINT PRIMARY KEY, v SMALLINT)",
+        "CREATE TYPE mood AS ENUM ('ok')",
+        "CREATE TABLE du (id BIGINT PRIMARY KEY, x BIGINT)",
+        "INSERT INTO du VALUES (1, 5), (2, 5)",
+        "CREATE VIEW pva AS SELECT id, a FROM p",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        char lg[512];
+        pg_q(&c, setup[i], lg, sizeof lg, false, NULL);
+        SOFT(lg[0] == 'C');
+    }
+    static const struct {
+        const char *sql, *state;
+    } k[] = {
+        {"INSERT INTO p (id) VALUES (1)", "23505"},
+        {"INSERT INTO p (id, a) VALUES (2, 1)", "23505"},
+        {"INSERT INTO ch VALUES (2, 99)", "23503"},
+        {"DELETE FROM p WHERE id = 1", "23503"},
+        {"INSERT INTO p (id, n) VALUES (3, NULL)", "23502"},
+        {"INSERT INTO p (id, c) VALUES (4, -1)", "23514"},
+        {"SELECT * FROM nosuch", "42P01"},
+        {"INSERT INTO nosuch VALUES (1)", "42P01"},
+        {"SELECT nocol FROM p", "42703"},
+        {"SELECT nofn(1)", "42883"},
+        {"DROP INDEX noix", "42704"},
+        {"DROP SEQUENCE nosq", "42P01"},
+        {"DROP VIEW nov", "42P01"},
+        {"DROP TABLE nosuch", "42P01"},
+        {"DROP ROLE norole", "42704"},
+        {"DROP TYPE notype", "42704"},
+        {"CREATE TABLE p (id BIGINT PRIMARY KEY)", "42P07"},
+        {"CREATE VIEW p AS SELECT 1 AS x", "42P07"},
+        {"CREATE INDEX p_a_key ON p (a)", "42P07"},
+        {"CREATE SEQUENCE sq", "42P07"},
+        {"CREATE TYPE mood AS ENUM ('x')", "42710"},
+        {"ALTER TABLE p ADD COLUMN a BIGINT", "42701"},
+        {"DROP TABLE p", "2BP01"},
+        {"DROP TABLE pv", "42809"},
+        {"SELECT 1 / 0", "22012"},
+        {"SELECT 9223372036854775807 + 1", "22003"},
+        {"INSERT INTO sm VALUES (1, 40000)", "22003"},
+        {"SELECT CAST('abc' AS BIGINT)", "22P02"},
+        {"SELECT CAST('2026-13-45' AS DATE)", "22008"},
+        {"INSERT INTO p (id, s) VALUES (5, 'abcd')", "22001"},
+        {"SELECT id FROM p JOIN ch ON p.id = ch.pid", "42702"},
+        {"CREATE TABLE mood (id BIGINT PRIMARY KEY)", "42710"},
+        {"ALTER TABLE p ADD CONSTRAINT p_c_check CHECK (c > 1)", "42710"},
+        {"ALTER TABLE p DROP CONSTRAINT nosuch", "42704"},
+        {"ALTER TABLE p ALTER COLUMN s SET NOT NULL", "23502"},
+        {"CREATE UNIQUE INDEX du_x ON du (x)", "23505"},
+        {"ALTER TABLE p ADD CONSTRAINT ck2 CHECK (id > 5)", "23514"},
+        {"SET nosuch_setting = 1", "42704"},
+        {"SELECT x.id FROM p", "42P01"},
+        {"SELECT CAST('20x6-01-01' AS DATE)", "22007"},
+        {"INSERT INTO p (id, d) VALUES (9, 'notadate')", "22007"},
+        {"INSERT INTO p (id, a) VALUES (10, 'abc')", "22P02"},
+        {"ALTER TABLE p DROP COLUMN a", "2BP01"},
+        {"CREATE INDEX p_z ON p (zz)", "42703"},
+        {"SELECT nextval('nosq')", "42P01"},
+        {"DROP TABLE du, nosuch", "42P01"},
+        {"UPDATE p SET n = NULL WHERE id = 1", "23502"},
+        {"SELEC 1", "42601"},
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
+        char lg[512], want[64];
+        pg_q(&c, k[i].sql, lg, sizeof lg, false, NULL);
+        snprintf(want, sizeof want, "E[%s] Z[I]", k[i].state);
+        if (strcmp(lg, want)) {
+            fprintf(stderr, "    %s: got %s, want %s (PostgreSQL 14's)\n", k[i].sql, lg, want);
+            bad++;
+        }
+    }
+    SOFT(bad == 0);
+    PGQ(&c, "SELECT 1 / 0", "E[22012] Z[I]"); /* a condition, then a failure of none: the code's (no stale one) */
+    PGQ(&c, "SELECT * FROM p FOR UPDATE NOWAIT SKIP LOCKED", "E[42601] Z[I]");
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]"); /* inside a block: the condition, then 25P02 for the next */
+    PGQ(&c, "INSERT INTO p (id) VALUES (1)", "E[23505] Z[E]");
+    PGQ(&c, "SELECT 1", "E[25P02] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    static const uint32_t o0[1] = {0}; /* the extended protocol's ERROR carries it too */
+    px_parse(c.fd, "", "INSERT INTO p (id) VALUES ($1)", 1, o0);
+    const char *v1[1] = {"1"};
+    px_bind(c.fd, "", "", 1, v1, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 E[23505] Z[I]");
+    close(c.fd);
+    unserve(db, s);
+}
+
 static void t_server_pg_declared(void)
 {
     imdbs *s = NULL;
@@ -8130,6 +8296,8 @@ const test_case server_tests[] = {
     {"server_pg_tz", t_server_pg_tz},
     {"server_pg_tz_paths", t_server_pg_tz_paths},
     {"server_pg_declared", t_server_pg_declared},
+    {"server_pg_errors", t_server_pg_errors},
+    {"server_errors_sqlstate", t_server_errors_sqlstate},
     {"server_pg_tls_sha384", t_server_pg_tls_sha384},
     {"server_pg_tls_preauth", t_server_pg_tls_preauth},
     {"server_binary_pg", t_server_binary_pg},

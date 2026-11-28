@@ -313,7 +313,7 @@ int imdb_rewind_begin(const char *path, imdb_rewind **out, imdb_rewind_report *r
         imdb_err em = {0};
         if (faccessat(rw->dirfd, "LOCK", F_OK, AT_SYMLINK_NOFOLLOW) != 0 &&
             imdb_meta_read_at(rw->dirfd, &mid, &mrep, &em) == IMDB_ERR_UNSUPPORTED)
-            rc = imdb_fail(e, em.code, "%s", em.msg);
+            rc = imdb_fail_from(e, &em, "%s", em.msg);
     }
     if (!rc) {
         rw->lockfd = imdb_io_openat(rw->dirfd, "LOCK", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);

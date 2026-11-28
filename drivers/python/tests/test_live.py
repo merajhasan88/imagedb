@@ -511,13 +511,16 @@ class Types(unittest.TestCase):
 
     def test_server_refusals(self):
         """the server's own refusals by code: a value past its column (VARCHAR(5), SMALLINT), a label not the type's"""
-        for sql, params, code in (("INSERT INTO ty (id, v) VALUES ($1, $2)", [9, "abcdef"], None),
-                                  ("INSERT INTO ty (id, s) VALUES ($1, $2)", [9, 32768], None),
-                                  ("INSERT INTO ty (id, m) VALUES ($1, $2)", [9, "nosuch"], None),
-                                  ("SELEC 1", [], 10), ("SELECT * FROM nosuch", [], 11)):
+        for sql, params, code, state in (("INSERT INTO ty (id, v) VALUES ($1, $2)", [9, "abcdef"], None, "22001"),
+                                         ("INSERT INTO ty (id, s) VALUES ($1, $2)", [9, 32768], None, "22003"),
+                                         ("INSERT INTO ty (id, m) VALUES ($1, $2)", [9, "nosuch"], None, None),
+                                         ("SELEC 1", [], 10, "42601"), ("SELECT * FROM nosuch", [], 11, "42P01")):
             with self.assertRaises(imagedb.DatabaseError) as cm:
                 self.c.execute(sql, params)
             self.assertIsNotNone(cm.exception.code)
+            self.assertEqual(len(cm.exception.sqlstate), 5)  # L2: PostgreSQL's SQLSTATE, the server's
+            if state:
+                self.assertEqual(cm.exception.sqlstate, state)
             if code:
                 self.assertEqual(cm.exception.code, code)
             self.assertEqual(cm.exception.index, 0)
@@ -539,7 +542,7 @@ class Batches(unittest.TestCase):
             c.batch(["INSERT INTO bt VALUES (1, 'a')", ("INSERT INTO bt VALUES ($1, $2)", [1, "dup"]),
                      "INSERT INTO bt VALUES (3, 'never')"])
         e = cm.exception
-        self.assertEqual((e.code, e.index, len(e.results)), (6, 1, 1))
+        self.assertEqual((e.code, e.index, len(e.results), e.sqlstate), (6, 1, 1, "23505"))
         self.assertEqual(e.results[0].status, "INSERT 1")
         self.assertEqual(c.execute("SELECT id FROM bt ORDER BY id").fetchall(), [(1,)])
         self.assertEqual(c.transaction_state, imagedb.IDLE)

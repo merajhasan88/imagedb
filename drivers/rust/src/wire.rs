@@ -903,6 +903,11 @@ pub fn head_get(b: &[u8; HEAD], from_server: bool) -> Result<(u32, u8)> {
     Ok((len, ty))
 }
 
+/// L2: an ERROR's SQLSTATE, PostgreSQL's: five bytes, each of 0-9 and A-Z
+pub fn sqlstate_ok(s: &[u8]) -> bool {
+    s.len() == 5 && s.iter().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+}
+
 fn text_get(r: &mut Rd, lenbytes: u8, min: usize, max: usize) -> Result<String> {
     let n = match lenbytes {
         1 => r.u8() as usize,
@@ -1220,7 +1225,11 @@ impl Msg {
                 if r.err || code == 0 || index >= BATCH_MAX {
                     return Err(Error::corrupt("an ERROR's code 0 or its statement's index"));
                 }
-                Msg::Error(ServerError { code, index, message: text_get(r, 2, 0, MESSAGE_MAX)? })
+                let sqlstate = match r.bytes(5) {
+                    Some(s) if sqlstate_ok(s) => String::from_utf8_lossy(s).into_owned(), // L2: ASCII by the check
+                    _ => return Err(Error::corrupt("an ERROR's SQLSTATE (five of 0-9 and A-Z)")),
+                };
+                Msg::Error(ServerError { code, index, sqlstate, message: text_get(r, 2, 0, MESSAGE_MAX)? })
             }
             READY => {
                 let s = r.u8();
@@ -1393,8 +1402,12 @@ impl Msg {
                 if e.code == 0 || e.index >= BATCH_MAX {
                     return inv("an ERROR's code 0 or its statement's index");
                 }
+                if !sqlstate_ok(e.sqlstate.as_bytes()) {
+                    return inv("an ERROR's SQLSTATE"); // L2: never an ERROR without one
+                }
                 out.extend_from_slice(&e.code.to_le_bytes());
                 out.extend_from_slice(&e.index.to_le_bytes());
+                out.extend_from_slice(e.sqlstate.as_bytes());
                 text_put(out, 2, 0, MESSAGE_MAX, &e.message, "a message")?;
             }
             Msg::Ready(s) => {

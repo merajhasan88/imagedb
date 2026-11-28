@@ -582,12 +582,20 @@ WriteCommit = namedtuple("WriteCommit", "commit hash")
 Session = namedtuple("Session", "id role endpoint state age_ms name")
 
 
+_SQLSTATE_CHARS = frozenset(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def _sqlstate_ok(b):
+    """L2: an ERROR's SQLSTATE, PostgreSQL's: five bytes, each of 0-9 and A-Z"""
+    return len(b) == 5 and all(c in _SQLSTATE_CHARS for c in b)
+
+
 class Msg:
     """a frame's body, decoded (wire.h's imdbw_msg); the fields its type has:
     QUERY: stmts, a list of (statement bytes, [Value]); PREPARE: name, text; EXECUTE: name, nvals, sets ([[Value]]);
     DEALLOCATE: name; COPY_DATA, COPY_OUT: data; COPY_FAIL, WARNING: message (str); KILL: kind, sid;
     COLUMNS: columns (a ColumnsMsg); ROWS: rows ([[Value]]); DONE: status (str), count, read (ReadPoint or None),
-    write (WriteCommit or None); ERROR: code, index, message; READY: state; SESSIONS_LIST: sessions;
+    write (WriteCommit or None); ERROR: code, index, sqlstate (str, PostgreSQL's), message; READY: state; SESSIONS_LIST: sessions;
     KILL_DONE: code, sid; SESSION: sid (the session's own id, the first frame after a login's verdict)"""
 
     def __init__(self, t, **kw):
@@ -787,7 +795,11 @@ def _body_get(t, r, cols):
         index = r.u32()
         if not code or index >= BATCH_MAX:
             raise _bad("an ERROR's code 0 or its statement's index")
-        return Msg(t, code=code, index=index, message=_text_get(r, 2, 0, MESSAGE_MAX).decode("utf-8"))
+        state = r.take(5)  # L2: PostgreSQL's SQLSTATE
+        if not _sqlstate_ok(state):
+            raise _bad("an ERROR's SQLSTATE (five of 0-9 and A-Z)")
+        return Msg(t, code=code, index=index, sqlstate=state.decode("ascii"),
+                   message=_text_get(r, 2, 0, MESSAGE_MAX).decode("utf-8"))
     if t == READY:
         state = r.u8()
         if state > DOOMED:
@@ -916,6 +928,10 @@ def msg_put(m, cols=None):
         if not m.code or not 0 <= m.index < BATCH_MAX:
             raise WireError(INVALID, "an ERROR's code 0 or its statement's index")
         out += _U4.pack(m.code) + _U4.pack(m.index)
+        state = getattr(m, "sqlstate", None)  # L2: never an ERROR without one
+        if not isinstance(state, str) or not _sqlstate_ok(state.encode("ascii", "replace")):
+            raise WireError(INVALID, "an ERROR's SQLSTATE (five of 0-9 and A-Z)")
+        out += state.encode("ascii")
         _text_put(out, 2, 0, MESSAGE_MAX, m.message.encode("utf-8"))
     elif t == READY:
         if not 0 <= m.state <= DOOMED:
