@@ -2831,6 +2831,9 @@ int imdb_alter_table(imdb_db *db, imdb_table *t, const imdb_op *proto, imdb_err 
     if (!db->in_txn) return imdb_fail(e, IMDB_ERR_STATE, "no transaction");
     if (db->ntx || db->ntxseq) return imdb_fail(e, IMDB_ERR_STATE, "ALTER TABLE commits on its own");
     if (imdb_alter_check(db, t, proto, e)) return e->code;
+    /* the 14:2x finding: an ADD past a live view's 64-column join, at the writer's entry (the statement's and an API
+     * caller's), never in imdb_alter_check (replay's: an older binary's log may hold one) */
+    if (proto->akind == IMDB_ALTER_ADD_COLUMN && imdb_view_add_check(db, t, e)) return e->code;
     imdb_op *op = tx_push(db, e);
     if (!op) return e->code;
     op->code = IMDB_OP_ALTER_TABLE;

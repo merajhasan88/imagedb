@@ -1117,7 +1117,9 @@ row. A table has at most 256 schema versions and 64 column positions (a dropped
 column keeps its own). A key column and the SUBJECT are never dropped and stay
 NOT NULL; a column an index names is not dropped (drop the index first). A
 rename of a table a view names is refused, as are an ADD and a DROP of a name a
-view reading the table uses (drop the view, alter, create it again). A
+view reading the table uses (drop the view, alter, create it again). An ADD is refused, too, where a view joins the
+table and the join would then hold more than 64 columns: a view's join holds 64 at most (format 1's binders read 64),
+so that view and the 65th column cannot stand together until a format step. A
 transaction that wrote the table before an ALTER cannot commit after it. AS OF
 reads the current schema: older rows read an added column's DEFAULT (or NULL), a
 renamed column by its new name, and a dropped column is in no read, past ones
@@ -1326,8 +1328,18 @@ SELECT c.id FROM customers AS c LEFT JOIN orders AS o ON c.id = o.cust WHERE o.i
   the first table's, the second's under RIGHT, refused under FULL; `SELECT *` with
   USING is refused for now). A NULL
   key matches nothing. Qualify a column by its table or its alias (`AS`) when
-  both tables have it. A third table in one FROM and FOR UPDATE are refused,
-  each with its reason (three tables join through a derived table, below).
+  both tables have it. FOR UPDATE with a join is refused. A join's two tables hold at most 64 columns between them.
+- Three or more relations (up to 64: tables, views, derived tables, catalog views), joined left to right as written:
+  each JOIN's ON may name any relation before it, `FROM a, b, c` takes its WHERE equalities as each step's keys, and a
+  comma binds looser than JOIN, as PostgreSQL's (`a, b LEFT JOIN c ON b.x = c.x` is a x (b LEFT JOIN c): its ON may not
+  name a; RIGHT and FULL JOIN after a comma are refused, being no such fold). Each WHERE condition applies at the first
+  step holding every relation it names, unless a RIGHT or FULL JOIN follows (then after it), so `a JOIN b JOIN c WHERE
+  a.id = 5` joins one row of a. Each step is the two-table join above, its own plan and cross_check's; the rows of the
+  steps before the last are held in memory (the statement's memory limit counts them), carrying only the columns the
+  statement reads (at most 64); each step holds those and every column of its new relation, 64 at most, the first
+  step its two relations whole. A column two relations hold is qualified, a USING column too. Not yet: USING past the
+  second relation, LATERAL, EXPLAIN of such a join, a view of three or more relations (format 1's binders read two),
+  UPDATE ... FROM and DELETE ... USING of more than one other table, a join of tables wider than 64 columns together.
 - Both tables are read at one snapshot (AS OF too). Each uses its own index or
   scan for its own WHERE predicates; a predicate on a table a join NULL-extends (LEFT's second,
   RIGHT's first, FULL's both) applies after the join, so the third query lists the customers
@@ -1374,8 +1386,8 @@ WITH big AS (SELECT cust, SUM(amount) AS total FROM orders GROUP BY cust)
   name required), before a statement (`WITH name AS (SELECT ...), ...`, a
   later one reading an earlier one), and in a condition or a value:
   `x [NOT] IN (SELECT y ...)`, `[NOT] EXISTS (SELECT ...)`, `(SELECT v ...)`,
-  in SELECT, UPDATE, DELETE and INSERT's VALUES. Three tables join through a
-  derived table: `FROM (SELECT ... FROM a JOIN b ON ...) AS ab JOIN c ON ...`.
+  in SELECT, UPDATE, DELETE and INSERT's VALUES. A derived table may hold a
+  join and join another (`FROM (SELECT ... FROM a JOIN b ON ...) AS ab JOIN c ON ...`), or the three join directly.
 - A derived table or a WITH runs first, once, at the statement's snapshot (a
   transaction's own writes included) and under its timeout, row limit and
   memory ceiling. A subquery in an expression (`IN`, `EXISTS`, a value) runs

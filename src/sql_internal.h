@@ -171,6 +171,16 @@ typedef struct sql_uniq {
     char cols[IMDB_MAX_INDEX_COLS][IMDB_MAX_IDENT + 1];
 } sql_uniq;
 
+/* N (s91): a FROM's relation past the first two (table and table2), joined to every one before it, left-deep: the first
+ * two are the binary join's own fields, so a statement of two relations is today's */
+typedef struct sql_jstep {
+    char table[IMDB_MAX_IDENT + 1], alias[IMDB_MAX_IDENT + 1]; /* a derived SELECT's name as from_item gives it */
+    uint8_t kind;   /* SQL_JOIN_* */
+    bool comma;     /* it came after a comma: a new comma item, CROSS with everything before */
+    uint8_t item0;  /* the first relation of its comma item (0-based over the FROM's relations): its ON names those alone */
+    uint16_t on_ex; /* ON's tree (0: CROSS or a comma) */
+} sql_jstep;
+
 typedef struct sql_stmt {
     uint8_t kind;
     char table[IMDB_MAX_IDENT + 1];
@@ -206,6 +216,9 @@ typedef struct sql_stmt {
     sql_win win[IMDB_MAX_WINDOWS]; /* P2 S6: its window functions' windows, EX_WIN.sub */
     uint8_t nwin;
     char table2[IMDB_MAX_IDENT + 1], alias2[IMDB_MAX_IDENT + 1];
+    sql_jstep *jstep; /* N (s91): the relations past table2 (njstep of them: the FROM's third on), NULL for two or fewer */
+    uint8_t njstep;
+    bool join_comma;  /* N (s91): table2 came after a comma (relation 1 begins a comma item) */
     char on_qual[2][IMDB_MAX_IDENT + 1], on_col[2][IMDB_MAX_IDENT + 1];
     imdb_schema schema;                         /* CREATE */
     bool has_retention;                         /* CREATE TABLE ... RETENTION, ALTER TABLE ... SET RETENTION */

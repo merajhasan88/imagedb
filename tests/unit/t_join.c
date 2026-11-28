@@ -528,7 +528,7 @@ static void t_join_refusals(void)
     static const struct {
         const char *q, *msg;
     } bad[] = {
-        {"SELECT * FROM a JOIN b ON a.k = b.k JOIN c ON b.k = c.k", "two tables"},
+        {"SELECT a.id FROM a JOIN b ON a.k = b.k JOIN c USING (k)", "USING past a FROM's second relation"}, /* N (s91): a chain */
         {"SELECT * FROM a JOIN b USING (k)", "SELECT * with USING"}, /* P2 S3 (RIGHT, FULL and ON's ANDs answer now) */
         {"SELECT a.id FROM a JOIN b USING (nope)", "not a column of both tables"},
         {"SELECT a.id FROM a FULL JOIN b USING (k) WHERE k = 1", "in both tables"},
@@ -552,6 +552,14 @@ static void t_join_refusals(void)
         CHECK(rc != IMDB_OK && strstr(g_e.msg, bad[i].msg));
         if (rc == IMDB_OK) imdb_result_free(&r);
         if (!(rc != IMDB_OK && strstr(g_e.msg, bad[i].msg))) fprintf(stderr, "    %s: %s\n", bad[i].q, g_e.msg);
+    }
+    { /* N (s91): a third table, refused here before, now a chain run to its end (its blocks all freed: the drift check) */
+        static const char q3[] = "SELECT * FROM a JOIN b ON a.k = b.k JOIN c ON b.k = c.k";
+        imdb_result r;
+        imdb_err_clear(E);
+        int rc = imdb_exec_one(&s, q3, strlen(q3), NULL, 0, &r, E);
+        CHECK(rc == IMDB_OK);
+        if (rc == IMDB_OK) imdb_result_free(&r);
     }
     /* a one-table statement may qualify with its table's name or its alias */
     OK(ex(&s, "INSERT INTO a VALUES (1, 2, 'x')"));

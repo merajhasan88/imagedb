@@ -701,6 +701,82 @@ static void t_view_retire(void)
 }
 
 /* a backup holds the views (its seed's manifest, the commits after it); its restore answers through them */
+/* the 14:2x finding: VERIFY re-binds each live view against the catalog as it stands, so an ADD COLUMN that took a view's
+ * join past 64 columns left an honest database refused (and the view unreadable, its dump unrestorable). The ADD is refused
+ * by name at the statement; one within 64 is taken: the view read, VERIFY and the auditor, live, after a full replay and
+ * after a snapshot open; a table no view joins takes its ADD */
+static void t_view_alter_wide(void)
+{
+    const char *dir = NULL;
+    imdb_db *db = open_fresh(&dir);
+    CHECK(db);
+    if (!db) return;
+    char d1[1024], d2[1024];
+    int n1 = snprintf(d1, sizeof d1, "CREATE TABLE va (id INT64 PRIMARY KEY");
+    for (int i = 1; i < 33 && n1 > 0 && (size_t)n1 < sizeof d1; i++) n1 += snprintf(d1 + n1, sizeof d1 - (size_t)n1, ", a%d INT64", i);
+    if (n1 > 0 && (size_t)n1 < sizeof d1) snprintf(d1 + n1, sizeof d1 - (size_t)n1, ")");
+    int n2 = snprintf(d2, sizeof d2, "CREATE TABLE vb (id INT64 PRIMARY KEY");
+    for (int i = 1; i < 30 && n2 > 0 && (size_t)n2 < sizeof d2; i++) n2 += snprintf(d2 + n2, sizeof d2 - (size_t)n2, ", b%d INT64", i);
+    if (n2 > 0 && (size_t)n2 < sizeof d2) snprintf(d2 + n2, sizeof d2 - (size_t)n2, ")");
+    CHECK(run(d1) == 0 && run(d2) == 0); /* 33 and 30: 63 */
+    CHECK(run("INSERT INTO va (id, a1) VALUES (1, 10), (2, 20)") == 0 && run("INSERT INTO vb (id, b1) VALUES (1, 5), (2, 6)") == 0);
+    CHECK(run("CREATE VIEW vi AS SELECT va.id, va.a1, vb.b1 FROM va JOIN vb ON va.id = vb.id") == 0);
+    CHECK(run("ALTER TABLE vb ADD COLUMN bx INT64") == 0); /* 64: taken */
+    static const char *const past[] = {"ALTER TABLE va ADD COLUMN ax INT64", "ALTER TABLE vb ADD COLUMN bz INT64 DEFAULT 3"};
+    for (size_t i = 0; i < sizeof past / sizeof *past; i++) {
+        const char *g = csv_to(&g_s, past[i], g_out, sizeof g_out);
+        bool ok = !strncmp(g, "ERR ", 4) && strstr(g, "ADD COLUMN: view vi would join tables of more than 64 columns together");
+        if (!ok) fprintf(stderr, "    %s: %.200s\n", past[i], g);
+        CHECK(ok);
+    }
+    CHECK(run("CREATE TABLE lone (id INT64 PRIMARY KEY)") == 0 && run("ALTER TABLE lone ADD COLUMN z INT64") == 0);
+    /* a self-join, both sides one wider: 31 + 31 = 62, an ADD to 64 taken, the next (66) refused */
+    {
+        char ds[1024];
+        int ns = snprintf(ds, sizeof ds, "CREATE TABLE vs (id INT64 PRIMARY KEY");
+        for (int i = 1; i < 31 && ns > 0 && (size_t)ns < sizeof ds; i++) ns += snprintf(ds + ns, sizeof ds - (size_t)ns, ", s%d INT64", i);
+        if (ns > 0 && (size_t)ns < sizeof ds) snprintf(ds + ns, sizeof ds - (size_t)ns, ")");
+        CHECK(run(ds) == 0);
+        CHECK(run("CREATE VIEW vself AS SELECT a.id, b.s1 FROM vs AS a JOIN vs AS b ON a.id = b.id") == 0);
+        CHECK(run("ALTER TABLE vs ADD COLUMN sx INT64") == 0); /* 64 */
+        const char *g = csv_to(&g_s, "ALTER TABLE vs ADD COLUMN sy INT64", g_out, sizeof g_out);
+        CHECK(!strncmp(g, "ERR ", 4) && strstr(g, "view vself would join tables of more than 64 columns together"));
+    }
+    /* a join inside a derived table and inside EXISTS (each a nested statement's: the check's table reaches them) */
+    {
+        char dc[1024], dd[1024];
+        int nc = snprintf(dc, sizeof dc, "CREATE TABLE vc (id INT64 PRIMARY KEY");
+        for (int i = 1; i < 34 && nc > 0 && (size_t)nc < sizeof dc; i++) nc += snprintf(dc + nc, sizeof dc - (size_t)nc, ", c%d INT64", i);
+        if (nc > 0 && (size_t)nc < sizeof dc) snprintf(dc + nc, sizeof dc - (size_t)nc, ")");
+        int nd = snprintf(dd, sizeof dd, "CREATE TABLE vd (id INT64 PRIMARY KEY");
+        for (int i = 1; i < 30 && nd > 0 && (size_t)nd < sizeof dd; i++) nd += snprintf(dd + nd, sizeof dd - (size_t)nd, ", d%d INT64", i);
+        if (nd > 0 && (size_t)nd < sizeof dd) snprintf(dd + nd, sizeof dd - (size_t)nd, ")");
+        CHECK(run(dc) == 0 && run(dd) == 0); /* 34 + 30 = 64 */
+        CHECK(run("CREATE VIEW vder AS SELECT q.id FROM (SELECT vc.id FROM vc JOIN vd ON vc.id = vd.id) AS q") == 0);
+        CHECK(run("CREATE VIEW vex AS SELECT lone.id FROM lone WHERE EXISTS (SELECT 1 FROM vd JOIN vc ON vd.id = vc.id)") == 0);
+        const char *g = csv_to(&g_s, "ALTER TABLE vc ADD COLUMN cx INT64", g_out, sizeof g_out);
+        CHECK(!strncmp(g, "ERR ", 4) && strstr(g, "would join tables of more than 64 columns together"));
+        CHECK(run("DROP VIEW vder") == 0);
+        g = csv_to(&g_s, "ALTER TABLE vc ADD COLUMN cx INT64", g_out, sizeof g_out);
+        CHECK(!strncmp(g, "ERR ", 4) && strstr(g, "view vex would join tables of more than 64 columns together"));
+        CHECK(run("DROP VIEW vex") == 0 && run("ALTER TABLE vc ADD COLUMN cx INT64") == 0); /* no view: taken */
+    }
+    CHECK(!strcmp(csv_to(&g_s, "SELECT id, a1, b1 FROM vi ORDER BY id", g_out, sizeof g_out), "id,a1,b1\n1,10,5\n2,20,6\n"));
+    CHECK(verify_db(db) == 0);
+    CHECK(audit_ok(dir));
+    CHECK(run("CHECKPOINT") == 0);
+    done(db);
+    for (int full = 1; full >= 0; full--) { /* a full replay, then the snapshot open */
+        db = dopen(dir, full);
+        CHECK(db);
+        if (!db) return;
+        imdb_session_init(&g_s, db);
+        CHECK(!strcmp(csv_to(&g_s, "SELECT id, a1, b1 FROM vi ORDER BY id", g_out, sizeof g_out), "id,a1,b1\n1,10,5\n2,20,6\n"));
+        CHECK(verify_db(db) == 0);
+        done(db);
+    }
+}
+
 static void t_view_backup(void)
 {
     const char *tmp = test_tmpdir();
@@ -795,6 +871,7 @@ const test_case view_tests[] = {
     {"view_api_rebind", t_view_api_rebind},
     {"view_lazy_deps", t_view_lazy_deps},
     {"view_retire", t_view_retire},
+    {"view_alter_wide", t_view_alter_wide},
     {"view_backup", t_view_backup},
     {"view_replica_erase", t_view_replica_erase},
 };

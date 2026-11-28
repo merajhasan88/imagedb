@@ -61,6 +61,7 @@
 #define IMDB_MAX_JOIN_KEYS      8u           /* a join's key pairs: ON's equalities, USING (P2 S3) */
 #define IMDB_MAX_SUBQUERIES     8u           /* nested SELECTs one statement names (P2 S4) */
 #define IMDB_MAX_SUBQUERY_DEPTH 4u           /* SELECTs nested in SELECTs, deepest (P2 S4) */
+#define IMDB_MAX_JOIN_RELS      64u          /* N (s91): a FROM's relations, joined left-deep (SQLite's 64, MySQL's 61) */
 #define IMDB_MAX_SETOP_ARMS     64u          /* SELECTs one statement's set operations combine, every chain's counted (P2 S5) */
 #define IMDB_MAX_RECURSION      1000000u     /* rounds of one WITH RECURSIVE (P2 S5): past them, refused */
 #define IMDB_MAX_QUERY_PARENS   32u          /* queries parenthesized in queries, deepest (P2 S5: the parser's recursion) */

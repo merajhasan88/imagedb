@@ -2440,6 +2440,7 @@ static int parse_core(parser *p, sql_stmt *st)
         if (comma) {
             p->i++;
             st->join_kind = SQL_JOIN_CROSS;
+            st->join_comma = true; /* N (s91) */
         } else {
             if (kw(p, "cross")) st->join_kind = SQL_JOIN_CROSS;
             else if (kw(p, "left")) st->join_kind = SQL_JOIN_LEFT;
@@ -2469,10 +2470,46 @@ static int parse_core(parser *p, sql_stmt *st)
                 memcpy(st->on_col[1], st->ex[o->r].col, sizeof st->on_col[1]);
             }
         }
-        if (p->t[p->i].kind == TK_COMMA || tok_is_kw(p, p->i, "join") || tok_is_kw(p, p->i, "inner") ||
-            tok_is_kw(p, p->i, "left") || tok_is_kw(p, p->i, "right") || tok_is_kw(p, p->i, "full") ||
-            tok_is_kw(p, p->i, "cross"))
-            return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "a join takes two tables (three or more: a later step)");
+        /* N (s91): the relations past the second, each joined left-deep to every one before it (IMPL.md); a comma begins a
+         * new comma item, whose later JOINs' ONs may name its own relations alone (the fold rule, checked at the bind) */
+        uint8_t item0 = st->join_comma ? 1 : 0;
+        while (p->t[p->i].kind == TK_COMMA || tok_is_kw(p, p->i, "join") || tok_is_kw(p, p->i, "inner") ||
+               tok_is_kw(p, p->i, "left") || tok_is_kw(p, p->i, "right") || tok_is_kw(p, p->i, "full") ||
+               tok_is_kw(p, p->i, "cross")) {
+            if (2u + st->njstep >= IMDB_MAX_JOIN_RELS)
+                return imdb_fail(p->e, IMDB_ERR_LIMIT, "a FROM joins at most %u relations", IMDB_MAX_JOIN_RELS);
+            if (!st->jstep && !(st->jstep = imdb_alloc_array(IMDB_MAX_JOIN_RELS - 2, sizeof *st->jstep, p->e))) return p->e->code;
+            sql_jstep *js = &st->jstep[st->njstep];
+            memset(js, 0, sizeof *js);
+            if (tok(p, TK_COMMA)) {
+                js->kind = SQL_JOIN_CROSS, js->comma = true;
+                item0 = (uint8_t)(2u + st->njstep);
+            } else {
+                js->kind = SQL_JOIN_INNER;
+                if (kw(p, "cross")) js->kind = SQL_JOIN_CROSS;
+                else if (kw(p, "left")) js->kind = SQL_JOIN_LEFT;
+                else if (kw(p, "right")) js->kind = SQL_JOIN_RIGHT;
+                else if (kw(p, "full")) js->kind = SQL_JOIN_FULL;
+                else kw(p, "inner");
+                if (js->kind != SQL_JOIN_INNER && js->kind != SQL_JOIN_CROSS) kw(p, "outer");
+                if (expect_kw(p, "join")) return p->e->code;
+                if ((js->kind == SQL_JOIN_RIGHT || js->kind == SQL_JOIN_FULL) && item0 > 0)
+                    return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "%s JOIN inside a FROM's comma item after the first (a, b %s "
+                                     "JOIN c is a x (b %s JOIN c)): write the comma as a CROSS JOIN after it, or parenthesize "
+                                     "as a derived table", js->kind == SQL_JOIN_RIGHT ? "RIGHT" : "FULL",
+                                     js->kind == SQL_JOIN_RIGHT ? "RIGHT" : "FULL", js->kind == SQL_JOIN_RIGHT ? "RIGHT" : "FULL");
+            }
+            if (tok_is_kw(p, p->i, "lateral"))
+                return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "LATERAL is not supported yet (a later step)");
+            js->item0 = item0;
+            if (from_item(p, st, js->table, js->alias)) return p->e->code;
+            if (js->kind != SQL_JOIN_CROSS) {
+                if (tok_is_kw(p, p->i, "using"))
+                    return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "USING past a FROM's second relation: write ON (a later step)");
+                if (expect_kw(p, "on") || bexpr(p, &js->on_ex, 0)) return p->e->code;
+            }
+            st->njstep++;
+        }
     }
     if (kw(p, "as")) {
         if (expect_kw(p, "of")) return p->e->code;
@@ -2701,6 +2738,8 @@ static int parse_query(parser *p, sql_stmt *st)
 
 void imdb_sql_stmt_free(sql_stmt *st)
 {
+    imdb_free(st->jstep); /* N (s91) */
+    st->jstep = NULL;
     imdb_free(st->dnames); /* s89 (M4) */
     st->dnames = NULL;
     imdb_free(st->uniq); /* s89 (P1) */

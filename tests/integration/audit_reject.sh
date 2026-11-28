@@ -772,15 +772,17 @@ done
 echo "   VA a table dropped under a view, VB a view named as a table, VC a view dropped under another: both refuse;
    VD a view whose dependencies omit what its text reads, VE one whose column it types otherwise: the engine's
    re-bind and the auditor's own binder (P2 S7b) refuse both (design.md §5, Views)"
-for kind in comment version; do # s89 (M5, C): a view's text holding a block comment, or calling version()
+for kind in comment version chain; do # s89 (M5, C): a view's text holding a block comment, or calling version(); N (s91): three relations
   PV=$WORK/view-$kind; make_vdb "$PV"
   "$FORGE" view-lie "$PV" "$kind"
-  case $kind in comment) we="holds no /* */ comment" ;; version) we="calls no current_schema, current_database or version" ;; esac
+  case $kind in comment) we="holds no /* */ comment" ;; version) we="calls no current_schema, current_database or version" ;;
+    chain) we="joins two relations at most" ;; esac
   must_fail "$we" "$BIN" verify "$PV"
   must_fail "view lie_$kind: its text does not bind" "$AUD" verify "$PV"
 done
 echo "   VG (s89) a signed CREATE VIEW whose text holds a block comment, VH one calling version(): outside format 1's grammar
-   for a view (the CREATE refuses both at its door), refused by the engine's re-bind by name and by the auditor's binder"
+   for a view (the CREATE refuses both at its door), refused by the engine's re-bind by name and by the auditor's binder;
+   VI (N, s91) one joining three relations: the same, both refusing it"
 for kind in catalog public bare; do
   PV=$WORK/view-$kind; make_vdb "$PV"
   "$FORGE" view-lie "$PV" "$kind"

@@ -385,6 +385,7 @@ static void gen_pred(int tab, pred *p)
 static bool g_expr = true; /* --no-expr: 1a's generator, draw for draw */
 static bool g_fns = true;  /* --no-fns: the generator before P2 S1, draw for draw */
 static bool g_views = true; /* --no-views: the generator before P2 S7's views, draw for draw */
+static unsigned long g_explain_chain; /* N (s91): EXPLAIN refused for a chain (slice 1): skipped, counted */
 static bool g_ckey; /* P2 F4, --ckey: u's key is (tid, id), every dialect's; ids stay unique, tid never NULL or SET */
 static bool g_alter; /* P2 F1, --alter: t's last five columns added after its first rows and zz dropped (alter_add) */
 static bool g_defaults; /* F2a, --defaults: t's g, x and s with constant DEFAULTs in every dialect (ddl_defaults), which
@@ -3739,6 +3740,9 @@ static bool explain_path(eng *e, const char *sql, char *out, size_t cap)
     int rc = imdb_exec_one(&e->ses, q, n + 8, NULL, 0, &xr, &xe);
     free(q);
     if (rc) {
+        size_t ml = strlen(xe.msg) < cap - 1 ? strlen(xe.msg) : cap - 1; /* N (s91): the refusal's words (a chain's told apart) */
+        memcpy(out, xe.msg, ml);
+        out[ml] = 0;
         imdb_result_free(&xr);
         return false;
     }
@@ -3779,7 +3783,10 @@ static void exec_imdb_p(eng *e, const char *sql, bool rows, const int *ty, int n
         g_explained++;
         const char *eq = strstr(ir.path, " = ");
         size_t pn = eq ? (size_t)(eq - ir.path) : strlen(ir.path);
-        if (!xok || strlen(xp) != pn || memcmp(xp, ir.path, pn) != 0) {
+        if (!xok && strstr(xp, "EXPLAIN of a join of three or more relations")) { /* N (s91): slice 1 has none: counted */
+            g_explained--;
+            g_explain_chain++;
+        } else         if (!xok || strlen(xp) != pn || memcmp(xp, ir.path, pn) != 0) {
             g_explain_bad++;
             printf("EXPLAIN MISMATCH: %s\n  EXPLAIN %s '%s', the run '%s'\n", sql, xok ? "said" : "refused it:", xp, ir.path);
         }
@@ -5618,6 +5625,210 @@ static void alter_add(void)
     must(e, "ALTER TABLE t ALTER COLUMN s SET DEFAULT 'q'");
 }
 
+/* ---- N (s91): joins of three and four relations (NWAY.md 17-18) -------------------------------------------------------
+ * After every other battery (so none of their draws moves): its own tables cx, cy, cz (and t and u as each seed left them), aliased, in the
+ * shapes the surveyed clients send (INNER and LEFT chains, a comma list with WHERE's keys, a derived table as a
+ * relation, aggregates and GROUP BY over a chain, four relations), each answer a multiset (the engines order NULLs
+ * apart) of integers compared with imagedb's. On by default; --no-chain the generator before it. */
+static bool g_chain = true;
+static unsigned long g_chain_compared, g_chain_prepared, g_chain_rows[14], g_chain_empty[14];
+static long g_chain_prep_k; /* the battery's prepared runs: exec_prepared's mode sequence, apart from g_prep_runs */
+
+/* a chain query's text (qn), its literal given as text: the digits, or $1 for imagedb's prepared run. 0-11 over the
+ * battery's own cx, cy, cz (keys 0-4, NULLs: every join meets in most seeds), 12-13 over t and u as the seed left them */
+static void chain_sql(int qn, const char *kx, const char *vx, char *sql, size_t n, int *nty)
+{
+    switch (qn) {
+    case 0:
+        snprintf(sql, n, "SELECT x.id, y.id, z.id FROM cx AS x JOIN cy AS y ON x.a = y.a JOIN cz AS z ON z.b = y.b");
+        break;
+    case 1:
+        snprintf(sql, n, "SELECT x.id, y.id, z.id FROM cx AS x JOIN cy AS y ON x.a = y.a LEFT JOIN cz AS z ON z.a = x.b "
+                         "AND z.b > y.b");
+        break;
+    case 2:
+        snprintf(sql, n, "SELECT x.id, y.id, z.id FROM cx AS x, cy AS y, cz AS z WHERE x.a = y.b AND z.a = y.a");
+        break;
+    case 3:
+        snprintf(sql, n, "SELECT x.id, y.id, z.id FROM cx AS x LEFT JOIN cy AS y ON y.a = x.a LEFT JOIN cz AS z ON z.id = y.b");
+        break;
+    case 4:
+        snprintf(sql, n, "SELECT COUNT(*), MAX(z.b), MIN(y.id) FROM cx AS x JOIN cy AS y ON x.a = y.a JOIN cz AS z ON "
+                         "z.a = y.b WHERE x.b < z.b");
+        break;
+    case 5:
+        snprintf(sql, n, "SELECT x.id, y.id, z.id, w.id FROM cx AS x JOIN cy AS y ON x.a = y.a JOIN cz AS z ON z.b = y.b "
+                         "JOIN cx AS w ON w.a = z.a WHERE x.b > %s", kx);
+        *nty = 4;
+        break;
+    case 6:
+        snprintf(sql, n, "SELECT x.id, COUNT(*) FROM cx AS x JOIN cy AS y ON x.a = y.a LEFT JOIN cz AS z ON z.a = x.b "
+                         "GROUP BY x.id");
+        *nty = 2;
+        break;
+    case 7:
+        snprintf(sql, n, "SELECT d.id, y.id, z.id FROM (SELECT id, a FROM cx WHERE b > %s) AS d JOIN cy AS y ON y.a = d.a "
+                         "JOIN cz AS z ON z.a = d.a AND z.id < y.id", kx);
+        break;
+    case 8:
+        snprintf(sql, n, "SELECT x.id, y.id, z.id FROM cx AS x, cy AS y, cz AS z WHERE x.a = y.a AND z.b = y.b AND "
+                         "z.id <> y.id AND x.b > %s", vx);
+        break;
+    case 9:
+        snprintf(sql, n, "SELECT x.id, y.id, z.id FROM cx AS x LEFT JOIN cy AS y ON y.a = x.a AND y.b > %s JOIN cz AS z "
+                         "ON z.a = x.b WHERE y.id IS NULL", vx);
+        break;
+    case 10: /* six relations: four row sets, each carrying what the later steps read */
+        snprintf(sql, n, "SELECT x.id, z.id, w.id, q.id FROM cx AS x JOIN cy AS y ON x.a = y.a JOIN cz AS z ON z.b = y.b "
+                         "JOIN cx AS w ON w.a = z.a LEFT JOIN cy AS v ON v.a = w.b AND v.b > y.b LEFT JOIN cz AS q ON "
+                         "q.id = v.b");
+        *nty = 4;
+        break;
+    case 11: /* a correlated subquery whose outer statement is the chain, reading its third relation */
+        snprintf(sql, n, "SELECT x.id, z.id, (SELECT COUNT(*) FROM cy AS w WHERE w.a = z.a AND w.b < z.b) FROM cx AS x "
+                         "JOIN cy AS y ON x.a = y.a JOIN cz AS z ON z.b = y.b");
+        break;
+    case 12: /* t and u as the seed left them (--ckey's u, --fk's, --alter's t) */
+        snprintf(sql, n, "SELECT t.id, u.id, t2.id FROM t LEFT JOIN u ON u.tid = t.id LEFT JOIN t AS t2 ON t2.id = u.v");
+        break;
+    default:
+        snprintf(sql, n, "SELECT t.id, u.id, u2.id FROM t JOIN u ON t.id = u.tid JOIN u AS u2 ON u2.tid = u.tid");
+        break;
+    }
+}
+
+static const char *const CXDDL[ND] = {"INT64 PRIMARY KEY, a INT64, b INT64", "INTEGER PRIMARY KEY, a INTEGER, b INTEGER",
+                                      "BIGINT PRIMARY KEY, a BIGINT, b BIGINT", "BIGINT PRIMARY KEY, a BIGINT, b BIGINT",
+                                      "BIGINT PRIMARY KEY, a BIGINT, b BIGINT", "BIGINT NOT NULL PRIMARY KEY, a BIGINT, b BIGINT"};
+
+/* the battery's own statements (bx_exec's rule: a refusal a mismatch, never the run's end) */
+static int cx_exec(unsigned seed, int d, const char *sql)
+{
+    res r;
+    memset(&r, 0, sizeof r);
+    exec_eng(&g_eng[d], sql, false, NULL, 0, &r);
+    int rc = r.err ? -1 : 0;
+    if (rc) {
+        g_mismatches++;
+        fprintf(stderr, "MISMATCH seed %u (the chain battery's tables), %s refused: %s\n  %s\n", seed, DNAME[d], r.msg, sql);
+    }
+    res_clear(&r);
+    return rc;
+}
+
+/* cx, cy, cz in every engine: 6-14 rows each, ids 1..n, a and b from 0-4 or NULL (15%) */
+static int cx_make(unsigned seed)
+{
+    static const char *const NM[3] = {"cx", "cy", "cz"};
+    int nr[3], av[3][14], bv[3][14];
+    for (int t = 0; t < 3; t++) {
+        nr[t] = (int)rr(6, 14);
+        for (int i = 0; i < nr[t]; i++) av[t][i] = chance(15) ? -1 : (int)rr(0, 4), bv[t][i] = chance(15) ? -1 : (int)rr(0, 4);
+    }
+    for (int d = 0; d < ND; d++) {
+        if (!g_eng[d].on) continue;
+        for (int t = 0; t < 3; t++) {
+            char ddl[160], drop[48];
+            snprintf(drop, sizeof drop, "DROP TABLE IF EXISTS %s", NM[t]);
+            snprintf(ddl, sizeof ddl, "CREATE TABLE %s (id %s)", NM[t], CXDDL[d]);
+            if (cx_exec(seed, d, drop) || cx_exec(seed, d, ddl)) return -1;
+            sb ins = {0};
+            sb_printf(&ins, "INSERT INTO %s VALUES ", NM[t]);
+            for (int i = 0; i < nr[t]; i++) {
+                sb_printf(&ins, "%s(%d, ", i ? ", " : "", i + 1);
+                if (av[t][i] < 0) sb_str(&ins, "NULL, ");
+                else sb_printf(&ins, "%d, ", av[t][i]);
+                if (bv[t][i] < 0) sb_str(&ins, "NULL)");
+                else sb_printf(&ins, "%d)", bv[t][i]);
+            }
+            int irc = cx_exec(seed, d, ins.p);
+            free(ins.p);
+            if (irc) return -1;
+        }
+    }
+    return 0;
+}
+
+static void cx_drop(unsigned seed)
+{
+    for (int d = 0; d < ND; d++)
+        if (g_eng[d].on) (void)(cx_exec(seed, d, "DROP TABLE cx") || cx_exec(seed, d, "DROP TABLE cy") || cx_exec(seed, d, "DROP TABLE cz"));
+}
+
+static int chain_battery(unsigned seed)
+{
+    if (cx_make(seed)) return -1;
+    int64_t k = rr(-1, 2), v = rr(-1, 2);
+    for (int qn = 0; qn < 14; qn++) {
+        res out[ND];
+        memset(out, 0, sizeof out);
+        int ty[4] = {TY(CT_INT, 0), TY(CT_INT, 0), TY(CT_INT, 0), TY(CT_INT, 0)};
+        int nty = 3;
+        char sql[1024], sqlp[1024], ks[24], vs[24];
+        snprintf(ks, sizeof ks, "%" PRId64, k);
+        snprintf(vs, sizeof vs, "%" PRId64, v);
+        chain_sql(qn, ks, vs, sql, sizeof sql, &nty);
+        /* a quarter run prepared in imagedb (by seed and query: no draw), its literal $1 (k in 5 and 7, v in 8 and 9) */
+        bool pm = (seed * 7u + (unsigned)qn) % 4 == 0, has_lit = qn == 5 || qn == 7 || qn == 8 || qn == 9;
+        if (pm) chain_sql(qn, "$1", "$1", sqlp, sizeof sqlp, &nty);
+        for (int d = 0; d < ND; d++) {
+            if (!g_eng[d].on) continue;
+            if (d == D_IMDB && pm) {
+                g_npar = 0;
+                if (has_lit) {
+                    int64_t lit = qn == 5 || qn == 7 ? k : v;
+                    memset(&g_par[0], 0, sizeof g_par[0]);
+                    snprintf(g_par[0].s, sizeof g_par[0].s, "%" PRId64, lit);
+                    g_par[0].t = CT_INT, g_par[0].col = 1, g_par[0].v.i = lit;
+                    g_npar = 1;
+                }
+                sb ps = {0};
+                sb_str(&ps, sqlp);
+                long gen_runs = g_prep_runs; /* its own run modes: the generator's sequence untouched for later seeds */
+                g_prep_runs = g_chain_prep_k;
+                exec_prepared(&g_eng[d], &ps, true, ty, nty, &out[d]);
+                g_chain_prep_k = g_prep_runs;
+                g_prep_runs = gen_runs;
+                free(ps.p);
+                g_npar = 0;
+                g_chain_prepared++;
+            } else {
+                exec_eng(&g_eng[d], sql, true, ty, nty, &out[d]);
+            }
+            if (!out[d].err && out[d].n > 1) qsort(out[d].rows, out[d].n, sizeof *out[d].rows, rows_cmp);
+        }
+        if (!out[D_IMDB].err) g_chain_rows[qn] += out[D_IMDB].n, g_chain_empty[qn] += !out[D_IMDB].n;
+        const res *base = &out[D_IMDB];
+        int rc = 0;
+        for (int d = 1; d < ND && !rc; d++) {
+            if (!g_eng[d].on) continue;
+            g_chain_compared++;
+            const res *o = &out[d];
+            const char *why = base->err || o->err ? "a refusal" : base->n != o->n ? "another number of rows" : NULL;
+            size_t at = 0;
+            for (at = 0; !why && at < base->n; at++)
+                if (strcmp(base->rows[at], o->rows[at])) why = "another row";
+            if (!why) continue;
+            g_mismatches++;
+            fprintf(stderr, "MISMATCH seed %u (the chain battery, query %d), imagedb against %s: %s\n  %s\n", seed, qn, DNAME[d],
+                    why, sql);
+            if (pm) fprintf(stderr, "  imagedb ran it prepared: %s\n", sqlp);
+            fprintf(stderr, "  imagedb: %s (%zu rows)\n", base->err ? base->msg : "ok", base->n);
+            if (!base->err) show_rows(base, at ? at - 1 : 0);
+            fprintf(stderr, "  %s: %s (%zu rows)\n", DNAME[d], o->err ? o->msg : "ok", o->n);
+            if (!o->err) show_rows(o, at ? at - 1 : 0);
+            rc = -1;
+        }
+        for (int d = 0; d < ND; d++) res_clear(&out[d]);
+        if (rc) {
+            cx_drop(seed);
+            return rc;
+        }
+    }
+    cx_drop(seed);
+    return 0;
+}
+
 static int run_seed(unsigned seed, int steps)
 {
     g_fk_act = (int)(seed % (g_ckey ? 2u : 3u)); /* F2b-2: the action by the seed, no draw taken (SET NULL needs a nullable tid) */
@@ -5706,7 +5917,8 @@ static int run_seed(unsigned seed, int steps)
     if (g_en && en_battery(seed)) return -1;     /* F3g: likewise */
     if (g_cat && cat_battery(seed)) return -1;   /* E4: likewise */
     if (g_scram && scram_battery(seed)) return -1; /* L: likewise (PostgreSQL alone) */
-    return g_privs ? privs_battery(seed) : 0;      /* N1e: last, so every battery's draws before it are unchanged */
+    if (g_privs && privs_battery(seed)) return -1; /* N1e: last but the chains, so every battery's draws before it are unchanged */
+    return g_chain ? chain_battery(seed) : 0;       /* N (s91): after them all */
 }
 
 
@@ -6794,6 +7006,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--no-expr")) g_expr = false;
         else if (!strcmp(argv[i], "--no-fns")) g_fns = false;
         else if (!strcmp(argv[i], "--no-views")) g_views = false; /* P2 S7 */
+        else if (!strcmp(argv[i], "--no-chain")) g_chain = false; /* N (s91) */
         else if (!strcmp(argv[i], "--ckey")) g_ckey = true; /* P2 F4 */
         else if (!strcmp(argv[i], "--alter")) g_alter = true; /* P2 F1 */
         else if (!strcmp(argv[i], "--defaults")) g_defaults = true; /* F2a */
@@ -6912,6 +7125,13 @@ int main(int argc, char **argv)
     if (g_gen) printf("oracle: %lu comparisons of F2c's generated column u.w (each engine's by its own expression), after every change\n", g_gen_compared);
     if (g_fk) printf("oracle: F2b-2's u.tid REFERENCES t (id): seeds with ON DELETE NO ACTION %lu, CASCADE %lu, SET NULL %lu\n",
                      g_fk_seeds[0], g_fk_seeds[1], g_fk_seeds[2]);
+    if (g_chain) printf("oracle: %lu comparisons of N's joins of three to six relations (fourteen a seed); EXPLAIN skipped for %lu "
+                        "(slice 1 refuses it)\n", g_chain_compared, g_explain_chain);
+    if (g_chain) {
+        printf("oracle: the chain battery: %lu of imagedb's run prepared; rows (empty answers) by query:", g_chain_prepared);
+        for (int q = 0; q < 14; q++) printf(" %d:%lu(%lu)", q, g_chain_rows[q], g_chain_empty[q]);
+        printf("\n");
+    }
     if (g_bytes) printf("oracle: %lu comparisons of F3d's UUID and BYTEA battery (a table x a seed, nine queries)\n", g_bytes_compared);
     if (g_dec38)
         printf("oracle: %lu comparisons of F3e's DECIMAL(38,10) and DECIMAL(30,0) battery (a table y a seed, nine queries; SQLite not "

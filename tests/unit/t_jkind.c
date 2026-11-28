@@ -11,7 +11,7 @@
 #include "thelp.h"
 
 static imdb_session g_s;
-static char g_out[1 << 17];
+static char g_out[1 << 20]; /* (N, s91: a chain's rows) */
 
 static const char *csv(const char *sql)
 {
@@ -219,6 +219,782 @@ static void t_jkind_model(void)
 }
 
 /* aggregates over each kind (the joined rows fed to a sink, NULL-extended ones too), against the model's counts */
+/* ---- N (s91): joins of three and four relations (NWAY.md 17-18, IMPL.md) ------------------------------------------- */
+
+enum { NC = 18, ND = 15 };
+static mrow g_c[NC], g_d[ND];
+
+/* a tuple of the chain: each relation's row index, -1 NULL-extended */
+typedef struct ctup {
+    int r[4];
+} ctup;
+
+/* the second step's ON forms: naming b, a, a and b, a with a constant on c */
+enum { O2_BC, O2_AC, O2_AB_C, O2_CZ_AC, NO2 };
+static const char *const O2_SQL[NO2] = {"b.k1 = c.k1", "a.k1 = c.k1", "a.k2 = c.k2 AND b.z < c.z", "c.z > 4 AND a.k1 = c.k1"};
+static const bool O2_NAMES_A[NO2] = {false, true, true, true};
+/* the third step's: naming c, a, b */
+enum { O3_CD, O3_AD, O3_BD, NO3 };
+static const char *const O3_SQL[NO3] = {"c.k1 = d.k1", "a.k2 = d.k2", "b.z = d.z"};
+/* WHERE, after every join: none, a.z > 3, b.id IS NULL, c.z > 2 */
+enum { CW_NONE, CW_AZ, CW_BNULL, CW_CZ, NCW };
+static const char *const CW_SQL[NCW] = {"", "a.z > 3", "b.id IS NULL", "c.z > 2"};
+enum { CK_INNER, CK_LEFT, CK_RIGHT, CK_FULL, CK_COMMA, NCK };
+static const char *const CK_SQL[NCK] = {"JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", ","};
+
+static const mrow *crow(const ctup *t, int rel)
+{
+    const mrow *tab[4] = {g_a, g_b, g_c, g_d};
+    return t->r[rel] < 0 ? NULL : &tab[rel][t->r[rel]];
+}
+static bool eqk(int x, int y) { return x >= 0 && y >= 0 && x == y; }
+static bool on2_ok(int o, const ctup *t)
+{
+    const mrow *a = crow(t, 0), *b = crow(t, 1), *c = crow(t, 2);
+    if (!c) return false;
+    switch (o) {
+    case O2_BC: return b && eqk(b->k1, c->k1);
+    case O2_AC: return a && eqk(a->k1, c->k1);
+    case O2_AB_C: return a && b && eqk(a->k2, c->k2) && b->z < c->z;
+    default: return a && c->z > 4 && eqk(a->k1, c->k1);
+    }
+}
+static bool on3_ok(int o, const ctup *t)
+{
+    const mrow *a = crow(t, 0), *b = crow(t, 1), *c = crow(t, 2), *d = crow(t, 3);
+    if (!d) return false;
+    if (o == O3_CD) return c && eqk(c->k1, d->k1);
+    if (o == O3_AD) return a && eqk(a->k2, d->k2);
+    return b && b->z == d->z;
+}
+static bool cw_ok(int w, const ctup *t)
+{
+    const mrow *a = crow(t, 0), *b = crow(t, 1), *c = crow(t, 2);
+    if (w == CW_AZ) return a && a->z > 3;
+    if (w == CW_BNULL) return !b;
+    if (w == CW_CZ) return c && c->z > 2;
+    return true;
+}
+
+/* one left-deep step of the model: in[] (n tuples over rels relations) joined with relation rel (its m rows) by kind */
+static int cstep(const ctup *in, int n, int rel, int m, int kind, bool (*ok)(int, const ctup *), int o, ctup *out)
+{
+    int k = 0;
+    static bool rm[64];
+    memset(rm, 0, sizeof rm);
+    for (int i = 0; i < n; i++) {
+        bool any = false;
+        for (int j = 0; j < m; j++) {
+            ctup t = in[i];
+            t.r[rel] = j;
+            if (kind != CK_COMMA && !ok(o, &t)) continue;
+            any = rm[j] = true;
+            out[k++] = t;
+        }
+        if (!any && (kind == CK_LEFT || kind == CK_FULL)) {
+            out[k] = in[i];
+            out[k++].r[rel] = -1;
+        }
+    }
+    for (int j = 0; j < m; j++)
+        if (!rm[j] && (kind == CK_RIGHT || kind == CK_FULL)) {
+            ctup t = {{-1, -1, -1, -1}};
+            t.r[rel] = j;
+            out[k++] = t;
+        }
+    return k;
+}
+
+static int nrels_g;
+static int cmp_ctup(const void *p, const void *q)
+{
+    const ctup *x = p, *y = q;
+    const mrow *tab[4] = {g_a, g_b, g_c, g_d};
+    for (int i = 0; i < nrels_g; i++) {
+        int a = x->r[i] < 0 ? -1 : tab[i][x->r[i]].id, b = y->r[i] < 0 ? -1 : tab[i][y->r[i]].id;
+        if ((a < 0) != (b < 0)) return a < 0 ? 1 : -1; /* NULLS LAST */
+        if (a != b) return a < b ? -1 : 1;
+    }
+    return 0;
+}
+
+/* the model's rows of SELECT a.id, b.id, c.id[, d.id] ... ORDER BY each id, as the CLI renders them */
+static void cmodel(int k1, int k2, int o2, int k3, int o3, int w, int nrel, char *out, size_t cap)
+{
+    static ctup s1[NA * NB + NA + NB], s2[(NA * NB + NA + NB) * NC + 512], s3[1];
+    (void)s3;
+    ctup *base = malloc(sizeof *base * NA);
+    int n0 = 0;
+    for (int i = 0; i < NA; i++) base[n0++] = (ctup){{i, -1, -1, -1}};
+    /* step 1: a k1 b ON a.k1 = b.k1 (a comma: CROSS, the ON a WHERE conjunct the model applies at the end) */
+    int n1 = 0;
+    for (int i = 0; i < NA; i++) {
+        bool any = false;
+        for (int j = 0; j < NB; j++) {
+            bool on = eqk(g_a[i].k1, g_b[j].k1);
+            if (k1 != CK_COMMA && !on) continue;
+            any = true;
+            s1[n1++] = (ctup){{i, j, -1, -1}};
+        }
+        if (!any && (k1 == CK_LEFT || k1 == CK_FULL)) s1[n1++] = (ctup){{i, -1, -1, -1}};
+    }
+    if (k1 == CK_RIGHT || k1 == CK_FULL)
+        for (int j = 0; j < NB; j++) {
+            bool any = false;
+            for (int i = 0; i < NA; i++) any |= eqk(g_a[i].k1, g_b[j].k1);
+            if (!any) s1[n1++] = (ctup){{-1, j, -1, -1}};
+        }
+    free(base);
+    int n2 = cstep(s1, n1, 2, NC, k2, on2_ok, o2, s2);
+    ctup *fin = s2;
+    int nf = n2;
+    ctup *s4 = NULL;
+    if (nrel == 4) {
+        s4 = malloc(sizeof *s4 * ((size_t)n2 * ND + 64));
+        nf = cstep(s2, n2, 3, ND, k3, on3_ok, o3, s4);
+        fin = s4;
+    }
+    int keep = 0;
+    for (int i = 0; i < nf; i++) {
+        bool ok = cw_ok(w, &fin[i]);
+        if (k1 == CK_COMMA) ok = ok && crow(&fin[i], 0) && crow(&fin[i], 1) && eqk(crow(&fin[i], 0)->k1, crow(&fin[i], 1)->k1);
+        if (k2 == CK_COMMA) ok = ok && on2_ok(o2, &fin[i]);
+        if (ok) fin[keep++] = fin[i];
+    }
+    nrels_g = nrel;
+    qsort(fin, (size_t)keep, sizeof *fin, cmp_ctup);
+    const mrow *tab[4] = {g_a, g_b, g_c, g_d};
+    size_t o = (size_t)snprintf(out, cap, nrel == 4 ? "id,id,id,id\n" : "id,id,id\n");
+    for (int i = 0; i < keep && o < cap; i++)
+        for (int r = 0; r < nrel && o < cap; r++) {
+            if (fin[i].r[r] >= 0) o += (size_t)snprintf(out + o, cap - o, "%d", tab[r][fin[i].r[r]].id);
+            o += (size_t)snprintf(out + o, cap - o, r + 1 < nrel ? "," : "\n");
+        }
+    free(s4);
+}
+
+/* the statement the model answers, or NULL where it is refused (want_err: its words) */
+static const char *csql(int k1, int k2, int o2, int k3, int o3, int w, int nrel, char *q, size_t cap, const char **want_err)
+{
+    *want_err = NULL;
+    char where[256] = "";
+    size_t wo = 0;
+    if (k1 == CK_COMMA) wo += (size_t)snprintf(where + wo, sizeof where - wo, "a.k1 = b.k1");
+    if (k2 == CK_COMMA) wo += (size_t)snprintf(where + wo, sizeof where - wo, "%s%s", wo ? " AND " : "", O2_SQL[o2]);
+    if (w) wo += (size_t)snprintf(where + wo, sizeof where - wo, "%s%s", wo ? " AND " : "", CW_SQL[w]);
+    char from[512];
+    int f = snprintf(from, sizeof from, "a %s b%s", CK_SQL[k1], k1 == CK_COMMA ? "" : " ON a.k1 = b.k1");
+    f += snprintf(from + f, sizeof from - (size_t)f, " %s c", CK_SQL[k2]);
+    if (k2 != CK_COMMA) f += snprintf(from + f, sizeof from - (size_t)f, " ON %s", O2_SQL[o2]);
+    if (nrel == 4) snprintf(from + f, sizeof from - (size_t)f, " %s d ON %s", CK_SQL[k3], O3_SQL[o3]);
+    if (k1 == CK_COMMA && (k2 == CK_RIGHT || k2 == CK_FULL)) *want_err = "inside a FROM's comma item";
+    else if (k1 == CK_COMMA && k2 != CK_COMMA && O2_NAMES_A[o2]) *want_err = "invalid reference to FROM-clause entry for table a";
+    snprintf(q, cap, "SELECT a.id, b.id, c.id%s FROM %s%s%s ORDER BY a.id, b.id, c.id%s", nrel == 4 ? ", d.id" : "", from,
+             where[0] ? " WHERE " : "", where, nrel == 4 ? ", d.id" : "");
+    return q;
+}
+
+static void t_jkind_chain(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_open_opts op = {.sync = 0};
+    imdb_db *db = NULL;
+    CHECK(imdb_open(dir, &op, &db, &e) == 0);
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    g_seed = 0xD1B54A32D192ED03ull;
+    fill(g_a, NA, 1);
+    fill(g_b, NB, 101);
+    fill(g_c, NC, 201);
+    fill(g_d, ND, 301);
+    static const char *const tn[4] = {"a", "b", "c", "d"};
+    const mrow *tr[4] = {g_a, g_b, g_c, g_d};
+    const int tc[4] = {NA, NB, NC, ND};
+    for (int i = 0; i < 4; i++) {
+        char ddl[128];
+        snprintf(ddl, sizeof ddl, "CREATE TABLE %s (id INT64 PRIMARY KEY, k1 INT64, k2 TEXT, z INT64)", tn[i]);
+        CHECK(run(ddl) == 0);
+        put_rows(tr[i], tc[i], tn[i]);
+    }
+    CHECK(run("CREATE INDEX c_k1 ON c (k1)") == 0); /* plan C may probe c and d by their keys */
+    CHECK(run("CREATE INDEX d_k1 ON d (k1)") == 0);
+    CHECK(run("SET cross_check = on") == 0);
+    static char want[1 << 18], q[1024];
+    int checked = 0, refused = 0;
+    for (int pass = 0; pass < 2; pass++) { /* in memory, then in the lake */
+        for (int plan = 0; plan < 2; plan++) {
+            CHECK(run(plan ? "SET join_plan = index" : "SET join_plan = hash") == 0);
+            for (int k1 = 0; k1 < NCK; k1++)
+                for (int k2 = 0; k2 < NCK; k2++)
+                    for (int o2 = 0; o2 < NO2; o2++)
+                        for (int w = 0; w < NCW; w++) {
+                            const char *werr;
+                            csql(k1, k2, o2, 0, 0, w, 3, q, sizeof q, &werr);
+                            const char *got = csv(q);
+                            checked++;
+                            if (werr) {
+                                refused++;
+                                if (strncmp(got, "ERR ", 4) || !strstr(got, werr)) {
+                                    char m[1400];
+                                    snprintf(m, sizeof m, "%s: want a refusal holding %s, got %.200s", q, werr, got);
+                                    test_fail(__FILE__, __LINE__, m);
+                                }
+                                continue;
+                            }
+                            cmodel(k1, k2, o2, 0, 0, w, 3, want, sizeof want);
+                            if (strcmp(body(got), body(want))) {
+                                char m[1400];
+                                snprintf(m, sizeof m, "%s (pass %d, plan %d)\n      want: %.300s\n      got:  %.300s", q, pass,
+                                         plan, body(want), got);
+                                test_fail(__FILE__, __LINE__, m);
+                            }
+                        }
+            /* four relations: the first two steps INNER or LEFT, the third every kind, its ON naming c, a or b */
+            for (int k1 = CK_INNER; k1 <= CK_LEFT; k1++)
+                for (int k2 = CK_INNER; k2 <= CK_LEFT; k2++)
+                    for (int k3 = CK_INNER; k3 <= CK_FULL; k3++)
+                        for (int o3 = 0; o3 < NO3; o3++)
+                            for (int w = 0; w <= CW_AZ; w++) {
+                                const char *werr;
+                                csql(k1, k2, O2_BC, k3, o3, w, 4, q, sizeof q, &werr);
+                                cmodel(k1, k2, O2_BC, k3, o3, w, 4, want, sizeof want);
+                                const char *got = csv(q);
+                                checked++;
+                                if (strcmp(body(got), body(want))) {
+                                    char m[1400];
+                                    snprintf(m, sizeof m, "%s (pass %d, plan %d)\n      want: %.300s\n      got:  %.300s", q,
+                                             pass, plan, body(want), got);
+                                    test_fail(__FILE__, __LINE__, m);
+                                }
+                            }
+        }
+        if (!pass) CHECK(run("CHECKPOINT") == 0);
+    }
+    CHECK(checked == 2 * 2 * (NCK * NCK * NO2 * NCW + 2 * 2 * 4 * NO3 * 2));
+    CHECK(refused == 2 * 2 * NO2 * NCW * 2 + 2 * 2 * 3 * NCW * 2); /* RIGHT and FULL after a comma; INNER and LEFT naming a */
+    imdb_session_close(&g_s);
+    imdb_close(db);
+}
+
+/* N (s91): a chain's rules: every refusal by name; one column name shared by every relation at each clause (qualified its
+ * own, unqualified ambiguous); SELECT *'s names; aggregates, GROUP BY and LIMIT over a chain against the model's counts; a
+ * derived table as a relation against its WHERE twin; 64 relations taken, the 65th refused; a describe and a prepared
+ * statement's bind-only pass run no step (the run counter), its EXECUTE runs n - 2; the pushdown under a 1 MiB ceiling */
+static void t_jkind_chain_rules(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_open_opts op = {.sync = 0};
+    imdb_db *db = NULL;
+    CHECK(imdb_open(dir, &op, &db, &e) == 0);
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    g_seed = 0xA0761D6478BD642Full;
+    fill(g_a, NA, 1);
+    fill(g_b, NB, 101);
+    fill(g_c, NC, 201);
+    static const char *const tn[3] = {"a", "b", "c"};
+    const mrow *tr[3] = {g_a, g_b, g_c};
+    const int tc[3] = {NA, NB, NC};
+    for (int i = 0; i < 3; i++) {
+        char ddl[128];
+        snprintf(ddl, sizeof ddl, "CREATE TABLE %s (id INT64 PRIMARY KEY, k1 INT64, k2 TEXT, z INT64)", tn[i]);
+        CHECK(run(ddl) == 0);
+        put_rows(tr[i], tc[i], tn[i]);
+    }
+    static const struct {
+        const char *sql, *words;
+    } no[] = {
+        {"SELECT a.id FROM a JOIN b USING (k1) JOIN c USING (k1)", "USING past a FROM's second relation"},
+        {"SELECT a.id FROM a JOIN b ON a.id = b.id CROSS JOIN LATERAL (SELECT 1) AS l", "LATERAL"},
+        {"SELECT a.id FROM a JOIN b ON a.id = b.id JOIN a ON a.id = b.id", "two relations of the FROM are named a"},
+        {"SELECT a.id FROM a, b RIGHT JOIN c ON b.k1 = c.k1", "RIGHT JOIN inside a FROM's comma item"},
+        {"SELECT a.id FROM a, b FULL JOIN c ON b.k1 = c.k1", "FULL JOIN inside a FROM's comma item"},
+        {"SELECT a.id FROM a, b JOIN c ON a.k1 = c.k1", "invalid reference to FROM-clause entry for table a"},
+        {"SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id FOR UPDATE", "FOR UPDATE locks rows: not with"},
+        {"EXPLAIN SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id", "EXPLAIN of a join of three"},
+        {"CREATE VIEW v3 AS SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id", "joins two relations at most"},
+        {"SELECT k1 FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id", "column k1 is in two of the joined relations"},
+        {"SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id WHERE k1 = 1", "column k1 is in two"},
+        {"SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON k2 = 'p'", "column k2 is in"},
+        {"SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id ORDER BY z", "column z is in two"},
+        {"SELECT COUNT(*) FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id GROUP BY k2", "column k2 is in two"},
+        {"SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON c.id = q.id", "no table q in this statement"},
+        {"SELECT a.nosuch FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id", "no column nosuch"},
+    };
+    for (size_t i = 0; i < sizeof no / sizeof *no; i++) {
+        const char *got = csv(no[i].sql);
+        bool ok = !strncmp(got, "ERR ", 4) && strstr(got, no[i].words);
+        if (!ok) fprintf(stderr, "    %s: %.200s\n", no[i].sql, got);
+        SOFT(ok);
+    }
+    /* the shared names qualified: each relation's own */
+    static char want[1 << 16];
+    snprintf(want, sizeof want, "%s", csv("SELECT a.k1, b.k1, c.k1 FROM a JOIN b ON a.id + 100 = b.id JOIN c ON c.id = a.id + 200 "
+                                          "ORDER BY a.id"));
+    size_t o = (size_t)snprintf(g_out, 0, "%s", "");
+    (void)o;
+    {
+        static char m[1 << 16];
+        size_t mo = (size_t)snprintf(m, sizeof m, "k1,k1,k1\n");
+        for (int i = 0; i < NA; i++) /* a.id + 100 = b.id: b's i-th; c's i-th (NB, NC rows: the first 18 of a) */
+            if (i < NB && i < NC) {
+                char x[3][16];
+                const int v[3] = {g_a[i].k1, g_b[i].k1, g_c[i].k1};
+                for (int r = 0; r < 3; r++) snprintf(x[r], sizeof x[r], v[r] < 0 ? "" : "%d", v[r]);
+                mo += (size_t)snprintf(m + mo, sizeof m - mo, "%s,%s,%s\n", x[0], x[1], x[2]);
+            }
+        SOFT(!strcmp(want, m));
+        if (strcmp(want, m)) fprintf(stderr, "    shared names: %.200s\n    want %.200s\n", want, m);
+    }
+    /* SELECT *: every column, named as written, relation by relation */
+    const char *star = csv("SELECT * FROM a JOIN b ON a.id + 100 = b.id JOIN c ON c.id = a.id + 200 WHERE a.id = 1");
+    SOFT(!strncmp(star, "id,k1,k2,z,id,k1,k2,z,id,k1,k2,z\n", 33));
+    /* aggregates, GROUP BY and LIMIT over a chain, against the model's rows */
+    static char mrows[1 << 18];
+    cmodel(CK_INNER, CK_INNER, O2_BC, 0, 0, CW_NONE, 3, mrows, sizeof mrows);
+    int nrows = -1;
+    for (const char *p = mrows; *p; p++) nrows += *p == '\n';
+    char cnt[64];
+    snprintf(cnt, sizeof cnt, "count\n%d\n", nrows);
+    SOFT(!strcmp(csv("SELECT COUNT(*) FROM a JOIN b ON a.k1 = b.k1 JOIN c ON b.k1 = c.k1"), cnt));
+    SOFT(!strcmp(csv("SELECT COUNT(*) FROM a, b, c WHERE a.k1 = b.k1 AND b.k1 = c.k1"), cnt));
+    const char *lim = csv("SELECT a.id, b.id, c.id FROM a JOIN b ON a.k1 = b.k1 JOIN c ON b.k1 = c.k1 ORDER BY a.id, b.id, c.id LIMIT 3");
+    {
+        char m3[256];
+        size_t mo = 0;
+        const char *p = mrows;
+        for (int ln = 0; ln < 4 && *p; ln++) { /* the header and three rows */
+            const char *nl = strchr(p, '\n');
+            mo += (size_t)snprintf(m3 + mo, sizeof m3 - mo, "%.*s", (int)(nl - p + 1), p);
+            p = nl + 1;
+        }
+        SOFT(!strcmp(lim, m3));
+    }
+    const char *grp = csv("SELECT c.k1, COUNT(*) FROM a JOIN b ON a.k1 = b.k1 JOIN c ON b.k1 = c.k1 GROUP BY c.k1 ORDER BY c.k1");
+    SOFT(!strncmp(grp, "k1,count\n", 9));
+    /* a derived table as a relation: the same rows as its WHERE twin */
+    static char twin[1 << 17];
+    snprintf(twin, sizeof twin, "%s", csv("SELECT a.id, b.id, c.id FROM a JOIN b ON a.k1 = b.k1 JOIN c ON c.k1 = b.k1 WHERE a.z > 2 "
+                                          "ORDER BY a.id, b.id, c.id"));
+    const char *der = csv("SELECT x.id, b.id, c.id FROM (SELECT id, k1 FROM a WHERE z > 2) AS x JOIN b ON x.k1 = b.k1 "
+                          "JOIN c ON c.k1 = b.k1 ORDER BY x.id, b.id, c.id");
+    SOFT(!strcmp(body(der), body(twin)) && strncmp(twin, "ERR", 3));
+    /* a describe and a prepared statement's bind-only pass run no step; its EXECUTE runs n - 2 (one) */
+    uint64_t r0 = imdb_sql_chain_steps_run();
+    SOFT(run("PREPARE pc AS SELECT a.id, c.z FROM a JOIN b ON a.k1 = b.k1 JOIN c ON c.k1 = b.k1 WHERE a.id = $1") == 0);
+    imdb_param_desc pd[IMDB_MAX_PARAMS];
+    uint16_t npd = 0;
+    imdb_result dr;
+    imdb_err_clear(&g_e);
+    SOFT(imdb_describe(&g_s, "pc", &dr, pd, &npd, &g_e) == 0);
+    if (!g_e.code) {
+        SOFT(dr.ncols == 2 && npd == 1);
+        imdb_result_free(&dr);
+    }
+    SOFT(imdb_sql_chain_steps_run() == r0);
+    SOFT(!strncmp(csv("EXECUTE pc (3)"), "id,z\n", 5));
+    SOFT(imdb_sql_chain_steps_run() == r0 + 1);
+    /* 64 relations taken, the 65th refused */
+    imdb_buf q;
+    imdb_buf_init(&q);
+    for (int i = 0; i < 62; i++) {
+        char ddl[96];
+        snprintf(ddl, sizeof ddl, "CREATE TABLE r%d (id INT64 PRIMARY KEY)", i);
+        SOFT(run(ddl) == 0);
+        snprintf(ddl, sizeof ddl, "INSERT INTO r%d VALUES (%d)", i, i);
+        SOFT(run(ddl) == 0);
+    }
+    imdb_buf_put_str(&q, "SELECT COUNT(*) FROM a, b");
+    for (int i = 0; i < 62; i++) imdb_buf_printf(&q, ", r%d", i);
+    imdb_buf_put_str(&q, " WHERE a.id = 1 AND b.id = 101");
+    imdb_buf_put_u8(&q, 0);
+    if (!imdb_buf_check(&q, &g_e)) SOFT(!strcmp(csv((const char *)q.p), "count\n1\n"));
+    imdb_buf_free(&q); /* the 65th: one relation more before the WHERE */
+    imdb_buf_init(&q);
+    imdb_buf_put_str(&q, "SELECT COUNT(*) FROM a, b");
+    for (int i = 0; i < 62; i++) imdb_buf_printf(&q, ", r%d", i);
+    imdb_buf_put_str(&q, ", c WHERE a.id = 1");
+    imdb_buf_put_u8(&q, 0);
+    if (!imdb_buf_check(&q, &g_e)) {
+        const char *got = csv((const char *)q.p);
+        SOFT(!strncmp(got, "ERR ", 4) && strstr(got, "at most 64 relations"));
+    }
+    imdb_buf_free(&q);
+    imdb_session_close(&g_s);
+    imdb_close(db);
+}
+
+/* N (s91): WHERE's pushdown under a 1 MiB statement ceiling: a JOIN b JOIN c WHERE a.id = 5 over 30,000 rows a table
+ * answers (the first step's rows one; without the pushdown its row set is 30,000 rows and the ceiling refuses it) */
+static void t_jkind_chain_pushdown(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_open_opts op = {.sync = 0};
+    imdb_db *db = NULL;
+    CHECK(imdb_open(dir, &op, &db, &e) == 0);
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    static const char *const tn[3] = {"a", "b", "c"};
+    for (int i = 0; i < 3; i++) {
+        char sql[160];
+        snprintf(sql, sizeof sql, "CREATE TABLE %s (id INT64 PRIMARY KEY, v INT64, w INT64)", tn[i]);
+        SOFT(run(sql) == 0);
+        for (int b0 = 0; b0 < 30000; b0 += 1000) {
+            imdb_buf q;
+            imdb_buf_init(&q);
+            imdb_buf_printf(&q, "INSERT INTO %s VALUES ", tn[i]);
+            for (int k = b0; k < b0 + 1000; k++) imdb_buf_printf(&q, "%s(%d, %d, %d)", k > b0 ? ", " : "", k, k * 7, k * 3);
+            imdb_buf_put_u8(&q, 0);
+            SOFT(!imdb_buf_check(&q, &g_e) && run((const char *)q.p) == 0);
+            imdb_buf_free(&q);
+        }
+    }
+    SOFT(run("SET statement_memory = 1048576") == 0);
+    SOFT(!strcmp(csv("SELECT a.id, b.v, c.w FROM a JOIN b ON a.id = b.id JOIN c ON c.id = b.id WHERE a.id = 5"),
+                 "id,v,w\n5,35,15\n"));
+    SOFT(!strcmp(csv("SELECT a.id, c.w FROM a, b, c WHERE a.id = b.id AND c.id = b.id AND b.v = 70"), "id,w\n10,30\n"));
+    imdb_session_close(&g_s);
+    imdb_close(db);
+}
+
+/* N (s91), the 12:5x review: every type through a chain's row set, as an item (its values and NULLs exactly the table's)
+ * and as a later step's key (the rows of the two-table join of the same key: x0's ids are x1's one to one); USING at the
+ * first step (its rows the model's; SELECT * and a bare USING column refused by name); views and catalog views as
+ * relations (a view as the third relation, one view twice, three information_schema views joined) */
+static void t_jkind_chain_types(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_open_opts op = {.sync = 0};
+    imdb_db *db = NULL;
+    CHECK(imdb_open(dir, &op, &db, &e) == 0);
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    SOFT(run("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')") == 0);
+    static const char *const cols =
+        "(id INT64 PRIMARY KEY, sm SMALLINT, it INTEGER, n INT64, d DECIMAL(10,2), w DECIMAL(38,6), f FLOAT64, b BOOL, "
+        "s TEXT, v VARCHAR(5), ts TIMESTAMP, tz TIMESTAMPTZ, dt DATE, tm TIME, u UUID, bt BYTEA, iv INTERVAL, m mood)";
+    static const char *const rows[] = {
+        "(1, 32767, 2147483647, 7, 99999999.99, 99999999999999999999999999999999.999999, 1.5e0, TRUE, 'x', 'abcde', "
+        "TIMESTAMP '2026-01-01 00:00:00', TIMESTAMPTZ '2026-03-08 06:30:00+00', DATE '2026-01-02', TIME '23:59:59.999999', "
+        "UUID '00000000-0000-0000-0000-000000000001', '\\x00ff', INTERVAL '1 day', 'happy')",
+        "(2, -32768, -2147483648, 7, -0.01, -1.000001, -2.5e300, FALSE, '', '', TIMESTAMP '0001-01-01 00:00:00', "
+        "TIMESTAMPTZ '2026-03-08 07:30:00+00', DATE '0001-01-01', TIME '00:00:00', UUID 'ffffffff-ffff-ffff-ffff-ffffffffffff', "
+        "'\\x', INTERVAL '-3 months', 'sad')",
+        "(3, 5, 5, 8, 99999999.99, -1.000001, 1.5e0, TRUE, 'x', 'abcde', TIMESTAMP '2026-01-01 00:00:00', "
+        "TIMESTAMPTZ '2026-03-08 06:30:00+00', DATE '2026-01-02', TIME '23:59:59.999999', "
+        "UUID '00000000-0000-0000-0000-000000000001', '\\x00ff', INTERVAL '1 day', 'happy')",
+        "(4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"};
+    for (int k = 0; k < 3; k++) {
+        char sql[512];
+        snprintf(sql, sizeof sql, "CREATE TABLE x%d %s", k, cols);
+        SOFT(run(sql) == 0);
+        for (size_t r = 0; r < sizeof rows / sizeof *rows; r++) {
+            char ins[1024];
+            snprintf(ins, sizeof ins, "INSERT INTO x%d VALUES %s", k, rows[r]);
+            SOFT(run(ins) == 0);
+        }
+    }
+    static const char *const all = "sm, it, n, d, w, f, b, s, v, ts, tz, dt, tm, u, bt, iv, m";
+    static char want[1 << 16], q[1024];
+    for (int pass = 0; pass < 3; pass++) { /* in memory, from the lake, from the lake under cross_check */
+        /* as items: x0's columns through the first step's row set, every value and NULL its table's */
+        snprintf(want, sizeof want, "%s", csv("SELECT id, sm, it, n, d, w, f, b, s, v, ts, tz, dt, tm, u, bt, iv, m FROM x0 ORDER BY id"));
+        snprintf(q, sizeof q, "SELECT x0.id, x0.sm, x0.it, x0.n, x0.d, x0.w, x0.f, x0.b, x0.s, x0.v, x0.ts, x0.tz, x0.dt, x0.tm, "
+                              "x0.u, x0.bt, x0.iv, x0.m FROM x0 JOIN x1 ON x0.id = x1.id JOIN x2 ON x2.id = x1.id ORDER BY x0.id");
+        const char *got = csv(q);
+        SOFT(!strncmp(want, "id,", 3) && !strcmp(body(got), body(want)));
+        if (strcmp(body(got), body(want))) fprintf(stderr, "    items: %.300s\n    want: %.300s\n", got, want);
+        /* a NULL of each type through the row set: x1 NULL-extended at the first step, read at the last */
+        got = csv("SELECT x1.sm, x1.it, x1.n, x1.d, x1.w, x1.f, x1.b, x1.s, x1.v, x1.ts, x1.tz, x1.dt, x1.tm, x1.u, x1.bt, x1.iv, "
+                  "x1.m FROM x0 LEFT JOIN x1 ON x1.id = x0.id + 1000 JOIN x2 ON x2.id = x0.id ORDER BY x0.id");
+        SOFT(!strcmp(body(got), ",,,,,,,,,,,,,,,,\n,,,,,,,,,,,,,,,,\n,,,,,,,,,,,,,,,,\n,,,,,,,,,,,,,,,,\n"));
+        /* as a later step's key: each column of x1 through the row set, against the two-table join of that key */
+        static const char *const key[] = {"sm", "it", "n", "d", "w", "f", "b", "s", "v", "ts", "tz", "dt", "tm", "u", "bt", "iv", "m"};
+        for (size_t c = 0; c < sizeof key / sizeof *key; c++) {
+            char q2[512];
+            snprintf(q2, sizeof q2, "SELECT x1.id, x2.id FROM x1 JOIN x2 ON x2.%s = x1.%s ORDER BY x1.id, x2.id", key[c], key[c]);
+            snprintf(want, sizeof want, "%s", csv(q2));
+            snprintf(q, sizeof q, "SELECT x1.id, x2.id FROM x0 JOIN x1 ON x0.id = x1.id JOIN x2 ON x2.%s = x1.%s ORDER BY x1.id, "
+                                  "x2.id", key[c], key[c]);
+            got = csv(q);
+            bool ok = !strncmp(want, "id,id", 5) && !strcmp(body(got), body(want));
+            if (!ok) fprintf(stderr, "    key %s: %.200s\n    want: %.200s\n", key[c], got, want);
+            SOFT(ok);
+        }
+        if (!pass) SOFT(run("CHECKPOINT") == 0);
+        if (pass == 1) SOFT(run("SET cross_check = on") == 0);
+    }
+    SOFT(run("SET cross_check = off") == 0);
+    (void)all;
+    /* USING at the first step: the rows of its ON twin; SELECT * and a bare USING column refused by name */
+    SOFT(run("CREATE TABLE ua (id INT64 PRIMARY KEY, k INT64)") == 0 && run("CREATE TABLE ub (id INT64 PRIMARY KEY, k INT64)") == 0);
+    SOFT(run("CREATE TABLE uc (id INT64 PRIMARY KEY, kk INT64)") == 0);
+    SOFT(run("INSERT INTO ua VALUES (1, 1), (2, 2), (3, NULL)") == 0 && run("INSERT INTO ub VALUES (11, 1), (12, 1), (13, 3)") == 0);
+    SOFT(run("INSERT INTO uc VALUES (21, 1), (22, 2)") == 0);
+    snprintf(want, sizeof want, "%s", csv("SELECT ua.id, ub.id, uc.id FROM ua JOIN ub ON ua.k = ub.k JOIN uc ON uc.kk = ub.k "
+                                          "ORDER BY 1, 2, 3"));
+    const char *ug = csv("SELECT ua.id, ub.id, uc.id FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k ORDER BY 1, 2, 3");
+    SOFT(!strcmp(body(ug), body(want)) && !strncmp(want, "id,id,id\n", 9));
+    const char *us = csv("SELECT * FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k");
+    SOFT(!strncmp(us, "ERR ", 4) && strstr(us, "SELECT * with USING"));
+    const char *ub = csv("SELECT k FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k");
+    SOFT(!strncmp(ub, "ERR ", 4) && strstr(ub, "USING (k) in a join of three or more relations: qualify k"));
+    static const char *const bare[] = {
+        "SELECT ua.id FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k WHERE k = 1",
+        "SELECT COUNT(*) FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k GROUP BY k",
+        "SELECT ua.id FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k ORDER BY k",
+        "SELECT ua.id FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = k",
+        "SELECT ua.id, k + 1 FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k",
+    };
+    for (size_t i = 0; i < sizeof bare / sizeof *bare; i++) {
+        const char *g = csv(bare[i]);
+        bool ok = !strncmp(g, "ERR ", 4) && strstr(g, "USING (k) in a join of three or more relations");
+        if (!ok) fprintf(stderr, "    bare %zu: %.200s\n", i, g);
+        SOFT(ok);
+    }
+    snprintf(want, sizeof want, "%s", csv("SELECT ua.k AS k, ua.id FROM ua JOIN ub ON ua.k = ub.k JOIN uc ON uc.kk = ub.k ORDER BY k"));
+    SOFT(strncmp(want, "ERR", 3) && strchr(body(want), '\n') &&
+         !strcmp(body(csv("SELECT ua.k AS k, ua.id FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k ORDER BY k")), body(want)));
+    /* views and catalog views as relations */
+    SOFT(run("CREATE VIEW vb AS SELECT id, k FROM ub") == 0);
+    snprintf(want, sizeof want, "%s", csv("SELECT ua.id, ub.id, uc.id FROM ua JOIN uc ON uc.kk = ua.k JOIN ub ON ub.k = ua.k ORDER BY 1, 2, 3"));
+    SOFT(!strcmp(body(csv("SELECT ua.id, vb.id, uc.id FROM ua JOIN uc ON uc.kk = ua.k JOIN vb ON vb.k = ua.k ORDER BY 1, 2, 3")), body(want)) &&
+         strncmp(want, "ERR", 3) && strchr(body(want), '\n'));
+    snprintf(want, sizeof want, "%s", csv("SELECT v1.id, ua.id, v2.id FROM ub AS v1 JOIN ua ON ua.k = v1.k JOIN ub AS v2 ON v2.k = ua.k "
+                                          "ORDER BY 1, 2, 3"));
+    SOFT(!strcmp(body(csv("SELECT v1.id, ua.id, v2.id FROM vb AS v1 JOIN ua ON ua.k = v1.k JOIN vb AS v2 ON v2.k = ua.k "
+                          "ORDER BY 1, 2, 3")), body(want)) && strncmp(want, "ERR", 3));
+    const char *cat = csv("SELECT c.column_name, k.constraint_name FROM information_schema.tables AS t JOIN information_schema.columns "
+                          "AS c ON c.table_name = t.table_name LEFT JOIN information_schema.key_column_usage AS k ON "
+                          "k.table_name = c.table_name AND k.column_name = c.column_name WHERE t.table_name = 'ua' ORDER BY c.column_name");
+    SOFT(!strcmp(cat, "column_name,constraint_name\n\"id\",\"ua_pkey\"\n\"k\",\n"));
+    if (strcmp(cat, "column_name,constraint_name\n\"id\",\"ua_pkey\"\n\"k\",\n")) fprintf(stderr, "    catalog: %.300s\n", cat);
+    {
+        char ddl[1024];
+        int dn = snprintf(ddl, sizeof ddl, "CREATE TABLE wc (id INT64 PRIMARY KEY");
+        for (int i = 1; i < 60 && dn > 0 && (size_t)dn < sizeof ddl; i++) dn += snprintf(ddl + dn, sizeof ddl - (size_t)dn, ", c%d INT64", i);
+        if (dn > 0 && (size_t)dn < sizeof ddl) snprintf(ddl + dn, sizeof ddl - (size_t)dn, ")");
+        SOFT(run(ddl) == 0);
+        SOFT(run("CREATE TABLE wa (id INT64 PRIMARY KEY, c1 INT64, c2 INT64, c3 INT64, c4 INT64, c5 INT64, c6 INT64, c7 INT64, "
+                 "c8 INT64, c9 INT64)") == 0);
+        SOFT(run("CREATE TABLE wb (id INT64 PRIMARY KEY, c1 INT64, c2 INT64, c3 INT64, c4 INT64, c5 INT64, c6 INT64, c7 INT64, "
+                 "c8 INT64, c9 INT64)") == 0);
+        SOFT(run("INSERT INTO wa (id, c1) VALUES (1, 5)") == 0 && run("INSERT INTO wb (id, c1) VALUES (1, 6)") == 0);
+        SOFT(run("INSERT INTO wc (id, c1) VALUES (1, 7)") == 0);
+        /* step 2 holds wa.c1, wb.c1, wa.id and wb.id kept and wc's 60: 64 */
+        SOFT(!strcmp(csv("SELECT wa.c1, wb.c1, wc.c1 FROM wa JOIN wb ON wa.id = wb.id JOIN wc ON wc.id = wb.id"), "c1,c1,c1\n5,6,7\n"));
+        /* step 2 holds 8 kept (the keep rule carries what the statement reads anywhere: wa.id, step 1's ON, too) and wc's 60: 68 */
+        const char *g = csv("SELECT wa.c1, wa.c2, wa.c3, wa.c4, wa.c5, wb.c1, wc.c1 FROM wa JOIN wb ON wa.id = wb.id JOIN wc ON "
+                            "wc.id = wb.id");
+        bool ok = !strncmp(g, "ERR ", 4) && strstr(g, "its step 2 (wc) holds 68 columns of its two sides, a join at most 64");
+        if (!ok) fprintf(stderr, "    width: %.200s\n", g);
+        SOFT(ok);
+    }
+    imdb_session_close(&g_s);
+    imdb_close(db);
+}
+
+/* N (s91), the 13:1x review: a chain prepared, described and executed through the API as a driver's Parse, Describe and
+ * Bind do: the describe's columns (type, scale) the run's, its parameters' types each use's ($1 in WHERE pushed to step 1,
+ * in a later step's ON, in the select list, a typed NULL), the rows the literal twin's */
+static const char *render_res(imdb_result *r)
+{
+    imdb_buf b;
+    imdb_buf_init(&b);
+    if (r->has_rows) imdb_result_render(r, true, &b);
+    else imdb_buf_put_str(&b, r->status);
+    if (imdb_buf_check(&b, &g_e)) snprintf(g_out, sizeof g_out, "ERR render");
+    else snprintf(g_out, sizeof g_out, "%.*s", (int)b.len, (const char *)b.p);
+    imdb_buf_free(&b);
+    return g_out;
+}
+
+static void t_jkind_chain_prepared(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_open_opts op = {.sync = 0};
+    imdb_db *db = NULL;
+    CHECK(imdb_open(dir, &op, &db, &e) == 0);
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    SOFT(run("CREATE TABLE pa (id INT64 PRIMARY KEY, x INT64, s TEXT)") == 0);
+    SOFT(run("CREATE TABLE pb (id INT64 PRIMARY KEY, y INT64)") == 0);
+    SOFT(run("CREATE TABLE pc (id INT64 PRIMARY KEY, z DECIMAL(10,2))") == 0);
+    SOFT(run("INSERT INTO pa VALUES (1, 10, 'p'), (2, 20, 'q'), (3, NULL, NULL), (4, 30, 'p')") == 0);
+    SOFT(run("INSERT INTO pb VALUES (1, 10), (2, 20), (3, 30), (4, 30)") == 0);
+    SOFT(run("INSERT INTO pc VALUES (10, 1.50), (20, 2.25), (30, NULL)") == 0);
+    static const struct {
+        const char *q, *twin;
+        uint8_t np, pty[2], psc[2];
+        imdb_value pv[2];
+    } c[] = {
+        {"SELECT pa.id, pc.z, pa.s FROM pa JOIN pb ON pa.x = pb.y JOIN pc ON pc.id = pb.y WHERE pa.id = $1 ORDER BY 1",
+         "SELECT pa.id, pc.z, pa.s FROM pa JOIN pb ON pa.x = pb.y JOIN pc ON pc.id = pb.y WHERE pa.id = 2 ORDER BY 1",
+         1, {IMDB_T_INT64}, {0}, {{.type = IMDB_T_INT64, .i = 2}}},
+        {"SELECT pa.id, pc.z FROM pa JOIN pb ON pa.id = pb.id LEFT JOIN pc ON pc.id = pb.y AND pc.z > $1 ORDER BY 1",
+         "SELECT pa.id, pc.z FROM pa JOIN pb ON pa.id = pb.id LEFT JOIN pc ON pc.id = pb.y AND pc.z > 2.00 ORDER BY 1",
+         1, {IMDB_T_DECIMAL}, {2}, {{.type = IMDB_T_DECIMAL, .scale = 2, .i = 200}}},
+        {"SELECT pa.id, $1 + pc.z, pb.y FROM pa JOIN pb ON pa.id = pb.id JOIN pc ON pc.id = pb.y ORDER BY 1",
+         "SELECT pa.id, 1.25 + pc.z, pb.y FROM pa JOIN pb ON pa.id = pb.id JOIN pc ON pc.id = pb.y ORDER BY 1",
+         1, {IMDB_T_DECIMAL}, {2}, {{.type = IMDB_T_DECIMAL, .scale = 2, .i = 125}}},
+        {"SELECT pa.id FROM pa JOIN pb ON pa.id = pb.id JOIN pc ON pc.id = pb.y WHERE pa.s = $1 OR $1 IS NULL ORDER BY 1",
+         "SELECT pa.id FROM pa JOIN pb ON pa.id = pb.id JOIN pc ON pc.id = pb.y ORDER BY 1",
+         1, {IMDB_T_TEXT}, {0}, {{.type = IMDB_T_TEXT, .null = true}}},
+        {"SELECT pb.id, COUNT(*) FROM pa, pb, pc WHERE pa.x = pb.y AND pc.id = pb.y AND pa.s = $1 AND pb.id >= $2 GROUP BY pb.id "
+         "ORDER BY 1",
+         "SELECT pb.id, COUNT(*) FROM pa, pb, pc WHERE pa.x = pb.y AND pc.id = pb.y AND pa.s = 'p' AND pb.id >= 2 GROUP BY pb.id "
+         "ORDER BY 1",
+         2, {IMDB_T_TEXT, IMDB_T_INT64}, {0, 0}, {{.type = IMDB_T_TEXT, .s = (const uint8_t *)"p", .len = 1}, {.type = IMDB_T_INT64, .i = 2}}},
+    };
+    /* the 13:3x review: a nested statement's outer reference to the first relation, nothing else naming the column (pa.x):
+     * the keep rule carries it through the step's row set (an item, WHERE EXISTS, two outer columns of two relations) */
+    SOFT(run("CREATE TABLE pd (id INT64 PRIMARY KEY, k INT64)") == 0 && run("INSERT INTO pd VALUES (1, 10), (2, 10), (3, 30)") == 0);
+    SOFT(!strcmp(body(csv("SELECT pa.id, (SELECT COUNT(*) FROM pd WHERE pd.k = pa.x) FROM pa JOIN pb ON pa.id = pb.id JOIN pc ON "
+                          "pc.id = pb.y ORDER BY 1")), "1,2\n2,0\n3,0\n4,1\n"));
+    SOFT(!strcmp(body(csv("SELECT pa.id FROM pa JOIN pb ON pa.id = pb.id JOIN pc ON pc.id = pb.y WHERE EXISTS (SELECT 1 FROM pd "
+                          "WHERE pd.k = pa.x) ORDER BY 1")), "1\n4\n"));
+    SOFT(!strcmp(body(csv("SELECT pb.id, (SELECT MAX(pd.id) FROM pd WHERE pd.k = pa.x AND pd.id <> pb.id) FROM pa JOIN pb ON "
+                          "pa.id = pb.id JOIN pc ON pc.id = pb.y ORDER BY 1")), "1,2\n2,\n3,\n4,3\n"));
+    const char *ca = csv("SELECT pa.id FROM pa JOIN pb ON pa.id = pb.id JOIN pc ON pc.id = pb.y WHERE pa.id IN (SELECT pd.id FROM "
+                         "pd WHERE pd.k = pa.x UNION ALL SELECT 99)");
+    SOFT(!strncmp(ca, "ERR ", 4) && strstr(ca, "correlated set operations are a later step"));
+    if (strncmp(ca, "ERR ", 4) || !strstr(ca, "correlated set operations are a later step")) fprintf(stderr, "    arm: %.200s\n", ca);
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "cp%zu", i);
+        imdb_err_clear(&g_e);
+        SOFT(imdb_prepare(&g_s, name, c[i].q, strlen(c[i].q), &g_e) == 0);
+        imdb_param_desc pd[IMDB_MAX_PARAMS];
+        uint16_t npd = 0;
+        imdb_result dr, xr;
+        imdb_err_clear(&g_e);
+        int drc = imdb_describe(&g_s, name, &dr, pd, &npd, &g_e);
+        SOFT(drc == 0 && npd == c[i].np);
+        for (uint16_t k = 0; !drc && k < npd && k < 2; k++) {
+            bool ok = pd[k].type == c[i].pty[k] && (pd[k].type != IMDB_T_DECIMAL || pd[k].scale == c[i].psc[k]);
+            if (!ok) fprintf(stderr, "    case %zu $%u: type %u scale %u\n", i, k + 1u, pd[k].type, pd[k].scale);
+            SOFT(ok);
+        }
+        imdb_err_clear(&g_e);
+        int xrc = imdb_execute(&g_s, name, c[i].pv, c[i].np, &xr, &g_e);
+        SOFT(xrc == 0);
+        if (xrc) fprintf(stderr, "    case %zu: %s\n", i, g_e.msg);
+        if (!drc && !xrc) { /* the describe's columns the run's */
+            bool same = dr.ncols == xr.ncols;
+            for (uint16_t k = 0; same && k < dr.ncols; k++)
+                same = dr.ctype[k] == xr.ctype[k] && dr.cscale[k] == xr.cscale[k] && !strcmp(dr.names[k], xr.names[k]);
+            if (!same) fprintf(stderr, "    case %zu: the describe's columns are not the run's\n", i);
+            SOFT(same);
+        }
+        if (!drc) imdb_result_free(&dr);
+        static char got[1 << 14];
+        snprintf(got, sizeof got, "%s", xrc ? "ERR" : render_res(&xr));
+        if (!xrc) imdb_result_free(&xr);
+        const char *want = csv(c[i].twin);
+        bool eq = strncmp(want, "ERR", 3) && !strcmp(body(got), body(want)) && strchr(body(want), '\n');
+        if (!eq) fprintf(stderr, "    case %zu: %.200s\n    want: %.200s\n", i, got, want);
+        SOFT(eq);
+    }
+    imdb_session_close(&g_s);
+    imdb_close(db);
+}
+
+static int srun_s(imdb_session *s, const char *sql)
+{
+    imdb_result r;
+    imdb_err_clear(&g_e);
+    int rc = imdb_exec_one(s, sql, strlen(sql), NULL, 0, &r, &g_e);
+    if (!rc) imdb_result_free(&r);
+    return rc;
+}
+
+/* N (s91), the 15:44 review: a chain is a read form of its own, held to the rules of every read: a role lacking SELECT on
+ * its third relation refused (the run and a describe), no step run; a SERIALIZABLE writer that read a table only as a
+ * chain's third relation refused after a commit to it (and not after one to another table); AS OF answering the commit's
+ * rows, and a history error below the third relation's horizon; FOR UPDATE refused before any step */
+static void t_jkind_chain_reads(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_open_opts op = {.sync = 0};
+    imdb_db *db = NULL;
+    CHECK(imdb_open(dir, &op, &db, &e) == 0);
+    if (!db) return;
+    imdb_session r, b;
+    imdb_session_init(&g_s, db);
+    imdb_session_init(&r, db);
+    imdb_session_init(&b, db);
+    SOFT(run("CREATE TABLE ca (id INT64 PRIMARY KEY, x INT64)") == 0 && run("CREATE TABLE cb (id INT64 PRIMARY KEY, y INT64)") == 0);
+    SOFT(run("CREATE TABLE cc (id INT64 PRIMARY KEY, z INT64)") == 0 && run("CREATE TABLE cd (id INT64 PRIMARY KEY)") == 0);
+    SOFT(run("INSERT INTO ca VALUES (1, 1), (2, 2)") == 0 && run("INSERT INTO cb VALUES (1, 1), (2, 2)") == 0);
+    SOFT(run("INSERT INTO cc VALUES (1, 10), (2, 20)") == 0);
+    static const char q3[] = "SELECT ca.id, cc.z FROM ca JOIN cb ON ca.id = cb.id JOIN cc ON cc.id = cb.y";
+    /* privileges: SELECT on ca and cb alone */
+    SOFT(run("CREATE ROLE rr") == 0 && run("GRANT SELECT ON ca TO rr") == 0 && run("GRANT SELECT ON cb TO rr") == 0);
+    r.enforce = true;
+    r.role = imdb_role_by_name(db, "rr")->id;
+    uint64_t s0 = imdb_sql_chain_steps_run();
+    SOFT(srun_s(&r, q3) == IMDB_ERR_PRIVILEGE && strstr(g_e.msg, "permission denied for table cc"));
+    SOFT(imdb_sql_chain_steps_run() == s0);
+    SOFT(srun_s(&r, "SELECT ca.id FROM ca JOIN cb ON ca.id = cb.id") == 0);
+    imdb_err_clear(&g_e);
+    int prc = imdb_prepare(&r, "pq", q3, strlen(q3), &g_e);
+    if (!prc) {
+        imdb_result dr;
+        imdb_param_desc pd[IMDB_MAX_PARAMS];
+        uint16_t npd = 0;
+        imdb_err_clear(&g_e);
+        int drc = imdb_describe(&r, "pq", &dr, pd, &npd, &g_e);
+        if (!drc) imdb_result_free(&dr);
+        SOFT(drc == IMDB_ERR_PRIVILEGE && strstr(g_e.msg, "permission denied for table cc"));
+    } else {
+        SOFT(prc == IMDB_ERR_PRIVILEGE && strstr(g_e.msg, "permission denied for table cc"));
+    }
+    SOFT(run("GRANT SELECT ON cc TO rr") == 0 && srun_s(&r, q3) == 0);
+    /* SERIALIZABLE: cc read only as the third relation */
+    SOFT(srun_s(&b, "BEGIN ISOLATION LEVEL SERIALIZABLE") == 0 && srun_s(&b, q3) == 0);
+    SOFT(run("INSERT INTO cd VALUES (1)") == 0); /* a commit to a table it never read */
+    SOFT(srun_s(&b, "UPDATE ca SET x = 5 WHERE id = 2") == 0 && srun_s(&b, "COMMIT") == 0);
+    SOFT(srun_s(&b, "BEGIN ISOLATION LEVEL SERIALIZABLE") == 0 && srun_s(&b, q3) == 0);
+    SOFT(run("UPDATE cc SET z = 11 WHERE id = 1") == 0); /* a commit to the chain's third relation */
+    SOFT(srun_s(&b, "UPDATE ca SET x = 6 WHERE id = 2") == 0);
+    SOFT(srun_s(&b, "COMMIT") == IMDB_ERR_CONFLICT);
+    if (b.txn.open) srun_s(&b, "ROLLBACK");
+    /* AS OF: the commit's rows; a history error below cc's horizon */
+    uint64_t before = db->seq;
+    static char want[1024], q[512];
+    snprintf(want, sizeof want, "%s", csv("SELECT ca.id, cc.z FROM ca JOIN cb ON ca.id = cb.id JOIN cc ON cc.id = cb.y ORDER BY 1"));
+    SOFT(run("UPDATE cb SET y = 1 WHERE id = 2") == 0 && run("UPDATE cc SET z = 99 WHERE id = 1") == 0);
+    snprintf(q, sizeof q, "%s AS OF %llu ORDER BY 1", q3, (unsigned long long)before);
+    SOFT(!strcmp(csv(q), want) && strncmp(want, "ERR", 3) && !strcmp(body(want), "1,11\n2,20\n"));
+    SOFT(run("CHECKPOINT") == 0);
+    char pq2[96];
+    snprintf(pq2, sizeof pq2, "COMPACT cc PURGE BEFORE %llu", (unsigned long long)db->seq);
+    SOFT(run(pq2) == 0);
+    const char *g = csv(q);
+    SOFT(!strncmp(g, "ERR ", 4) && strstr(g, "history of cc before commit"));
+    if (strncmp(g, "ERR ", 4) || !strstr(g, "history of cc")) fprintf(stderr, "    as of: %.200s\n", g);
+    /* FOR UPDATE: refused before any step */
+    uint64_t s1 = imdb_sql_chain_steps_run();
+    g = csv("SELECT ca.id FROM ca JOIN cb ON ca.id = cb.id JOIN cc ON cc.id = cb.y FOR UPDATE");
+    SOFT(!strncmp(g, "ERR ", 4) && strstr(g, "FOR UPDATE") && imdb_sql_chain_steps_run() == s1);
+    imdb_session_close(&b);
+    imdb_session_close(&r);
+    imdb_session_close(&g_s);
+    imdb_close(db);
+}
+
 static void t_jkind_aggregates(void)
 {
     const char *dir = test_tmpdir();
@@ -270,5 +1046,11 @@ static void t_jkind_aggregates(void)
 const test_case jkind_tests[] = {
     {"jkind_model", t_jkind_model},
     {"jkind_aggregates", t_jkind_aggregates},
+    {"jkind_chain", t_jkind_chain},
+    {"jkind_chain_rules", t_jkind_chain_rules},
+    {"jkind_chain_pushdown", t_jkind_chain_pushdown},
+    {"jkind_chain_types", t_jkind_chain_types},
+    {"jkind_chain_reads", t_jkind_chain_reads},
+    {"jkind_chain_prepared", t_jkind_chain_prepared},
 };
 const size_t jkind_ntests = sizeof jkind_tests / sizeof *jkind_tests;

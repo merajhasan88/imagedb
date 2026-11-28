@@ -793,6 +793,9 @@ bool imdb_view_deps_live(const imdb_db *db, const imdb_viewdef *def);
 /* replay's and VERIFY's check of a view's text (sql_exec.c): bound against db's catalog now, it must yield def's
  * columns and dependencies exactly; IMDB_ERR_CORRUPT when it does not, or does not bind; a resource's error as it is */
 int imdb_view_rebind(imdb_db *db, const imdb_viewdef *def, imdb_err *e);
+/* the 14:2x finding: ALTER TABLE t ADD COLUMN refused where a live view joins t and the join would then hold more than 64
+ * columns (a view's join holds 64 at most: format 1's binders); imdb_alter_table asks it */
+int imdb_view_add_check(imdb_db *db, const imdb_table *t, imdb_err *e);
 /* F1: an ADD COLUMN's rule on the views: *name the first live view that reads table (directly or through views) and
  * whose text holds col as an identifier, NULL when none. A view keeps its text, not a bound tree, and views refuse *:
  * a name its text never holds cannot bind otherwise, but an added column of a name it holds could capture it (a bare

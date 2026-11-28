@@ -2347,7 +2347,7 @@ static void view_lie(const char *dir, const char *kind)
     memset(&d, 0, sizeof d);
     imdb_viewcol col = {.type = IMDB_T_INT64};
     imdb_viewdep dep = {IMDB_VIEWDEP_TABLE, 0};
-    char text[2 * IMDB_MAX_IDENT + 32];
+    char text[8 * IMDB_MAX_IDENT + 96]; /* (N, s91: the chain view names eight) */
     const imdb_table *t = db->t[0];
     if (strcmp(kind, "drop-table") == 0) {
         op.code = IMDB_OP_DROP_TABLE;
@@ -2389,7 +2389,8 @@ static void view_lie(const char *dir, const char *kind)
         d.text = text;
         d.text_len = (uint32_t)strlen(text);
         op.vdef = &d;
-    } else if ((strcmp(kind, "comment") == 0 || strcmp(kind, "version") == 0) && t->s.cols[0].type == IMDB_T_INT64) {
+    } else if ((strcmp(kind, "comment") == 0 || strcmp(kind, "version") == 0 || strcmp(kind, "chain") == 0) &&
+               t->s.cols[0].type == IMDB_T_INT64) { /* N (s91): chain, a view of three relations (format 1's binders read two) */
         /* s89 (M5, C): a view text outside format 1's grammar, which the CREATE refuses at its door: a block comment in its
          * body, or a call of version(); the re-bind of replay and VERIFY must refuse it too */
         op.code = IMDB_OP_CREATE_VIEW;
@@ -2403,6 +2404,10 @@ static void view_lie(const char *dir, const char *kind)
         d.ndeps = !ver;
         d.deps = &dep;
         if (ver) snprintf(text, sizeof text, "SELECT version() AS v");
+        else if (!strcmp(kind, "chain"))
+            snprintf(text, sizeof text, "SELECT a.%s FROM %s AS a JOIN %s AS b ON a.%s = b.%s JOIN %s AS c ON c.%s = a.%s",
+                     t->s.cols[0].name, t->s.name, t->s.name, t->s.cols[0].name, t->s.cols[0].name, t->s.name,
+                     t->s.cols[0].name, t->s.cols[0].name);
         else snprintf(text, sizeof text, "SELECT /* c */ %s FROM %s", t->s.cols[0].name, t->s.name);
         d.text = text;
         d.text_len = (uint32_t)strlen(text);
@@ -2424,7 +2429,7 @@ static void view_lie(const char *dir, const char *kind)
         op.code = IMDB_OP_DROP_VIEW;
         op.view = 0;
     } else {
-        fputs("imdb-forge: view-lie DIR drop-table | name | deps | type (table 0's first column INT64) | drop-named (two views) | catalog | public | bare | comment | version\n", stderr);
+        fputs("imdb-forge: view-lie DIR drop-table | name | deps | type (table 0's first column INT64) | drop-named (two views) | catalog | public | bare | chain | comment | version\n", stderr);
         exit(1);
     }
     append_commit(dir, db, &op, 1, &sg, NULL);

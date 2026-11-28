@@ -6338,6 +6338,23 @@ static void t_server_pg_ext(void)
     px_exec(c.fd, "", 0);
     pg_send(c.fd, 'S', NULL, 0);
     PGQ(&c, NULL, "2 D[1|one|1.50] D[2|~|-0.07] C[SELECT 2] Z[I]");
+    /* N (s91): a join of three relations through Parse, Describe, Bind and Execute ($1 in a later step's ON, $2 in WHERE) */
+    PGQ(&c, "CREATE TABLE ya (id INT64 PRIMARY KEY, x INT64)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "CREATE TABLE yb (id INT64 PRIMARY KEY, y INT64)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "INSERT INTO ya VALUES (1, 10), (2, 20)", "C[INSERT 0 2] Z[I]");
+    PGQ(&c, "INSERT INTO yb VALUES (10, 1), (20, 2)", "C[INSERT 0 2] Z[I]");
+    px_parse(c.fd, "ch", "SELECT ya.id, xt.s, yb.y FROM ya JOIN yb ON yb.id = ya.x JOIN xt ON xt.id = ya.id AND xt.n > $1 "
+                         "WHERE yb.y >= $2 ORDER BY ya.id", 0, NULL);
+    px_named(c.fd, 'D', 'S', "ch");
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 t T[id:20 s:25 y:20] Z[I]");
+    const char *cv1[2] = {"-1.00", "1"}, *cv2[2] = {"-1", "2"};
+    px_bind(c.fd, "", "ch", 2, cv1, 0, 0);
+    px_exec(c.fd, "", 0);
+    px_bind(c.fd, "", "ch", 2, cv2, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 D[1|one|1] D[2|~|2] C[SELECT 2] 2 D[2|~|2] C[SELECT 1] Z[I]");
     /* slice 2b: a binary value too short for its type refused (08P01, PostgreSQL's), one of its width taken; a binary
      * result format taken (the bytes: pgx/pqbin against PostgreSQL 14); then slice 2's refusals: a row count, a name taken,
      * a wrong count of values */
