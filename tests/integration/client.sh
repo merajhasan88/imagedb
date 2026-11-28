@@ -90,6 +90,19 @@ EXPLAIN SELECT * FROM a WHERE id = 1;
 SELECT 1/0;
 SELECT 'never reached';"
 same "the same, --csv" sock $none -- --csv -c "SELECT * FROM a ORDER BY id; SELECT m, COUNT(*) FROM a GROUP BY m"
+for path in sock tcp; do # s89: statements that commit as they go (UNIQUE's indexes, a DROP list with CASCADE), block comments
+  same "s89 over $path" $path $none -- -c "/* a block comment; a ; inside */ CREATE TABLE u (id INT64 PRIMARY KEY, a TEXT UNIQUE, b INT64, UNIQUE (b));
+CREATE VIEW uv AS SELECT id /* -- */ FROM u;
+CREATE TABLE uc (id INT64 PRIMARY KEY, u_id INT64 REFERENCES u (id));
+INSERT INTO u VALUES (1, 'x', 1), (2, 'y', 2);
+INSERT INTO uc VALUES (5, 1);
+SHOW INDEXES;
+DROP TABLE IF EXISTS u, nosuch CASCADE;
+SELECT current_schema(), current_database(), version();
+SELECT id, u_id FROM uc;
+DROP TABLE uc;
+INSERT INTO a (id) VALUES (3);"
+done
 same "a zone across New York's spring change" sock $none -- -c "SET TIME ZONE 'America/New_York';
 SELECT id, tz FROM a ORDER BY id; SHOW TIME ZONE; SET TIME ZONE 'UTC'; SELECT id, tz FROM a ORDER BY id"
 printf '%s\n' "CREATE TABLE c (id INT64 PRIMARY KEY, name TEXT, v INT64);" "COPY c FROM STDIN;" '1,one,10' '2,"t,wo",20' \
@@ -102,6 +115,9 @@ same "-c COPY with its data on stdin" sock "$WORK/data" -- -c "COPY c FROM STDIN
 printf '%s\n' "SELECT 7;" "COPY c FROM STDIN;" '8,eight,80' '\.' "SELECT id FROM c WHERE id >= 6 ORDER BY id;" > "$WORK/s2.sql"
 same "piped stdin" sock "$WORK/s2.sql" --
 same "piped stdin over TCP" tcp "$WORK/s2.sql" -- -c "DELETE FROM c WHERE id = 8"
+printf '%s\n' "/* an ORM's comment; a ; in it */ COPY c FROM STDIN; /* after it */" '31,thirty-one,31' '\.' \
+  "/* x */ SELECT id, name FROM c WHERE id = 31;" "DELETE FROM c WHERE id = 31;" > "$WORK/s3.sql" # s89 (M5)
+same "-f: a COPY behind a block comment" sock $none -- -f "$WORK/s3.sql"
 same "an open transaction at exit" sock $none -- -c "BEGIN; INSERT INTO c VALUES (9, 'nine', 90); SELECT COUNT(*) FROM c"
 same "errors' words" sock $none -- -c "SELEC 1" -c "INSERT INTO c VALUES (1, 'dup', 1)" -c "SELECT missing FROM c"
 printf '10,ten,100\n' > "$WORK/data2"
@@ -224,6 +240,8 @@ for p in $gpids; do wait "$p" || fail "a group commit client failed: $(cat "$WOR
   fail "the group commit server's rows"
 gs=$("$CLI" --socket "$WORK/gs" --user admin --csv -c "SHOW STATS" | awk -F, '{ gsub(/"/, "", $1) } $1 == "server.group.syncs" { print $2 }')
 [ "${gs:-0}" -ge 1 ] || fail "server.group.syncs: ${gs:-none}"
+"$CLI" --socket "$WORK/gs" --user admin -c "CREATE TABLE gu (id INT64 PRIMARY KEY, a INT64 UNIQUE); CREATE VIEW guv AS SELECT id FROM gu; DROP TABLE gu CASCADE; SELECT COUNT(*) FROM g" > "$WORK/gu.out" 2>&1 ||
+  fail "s89: a statement that commits as it goes under --group-commit: $(cat "$WORK/gu.out")" # its commits each synced in turn
 kill -TERM "$gpid"
 gsc=0
 wait "$gpid" || gsc=$?

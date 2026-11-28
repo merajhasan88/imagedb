@@ -6471,6 +6471,10 @@ static int cmp_viewdep(const void *a, const void *b)
  * VIEW's probe and the re-bind of replay and VERIFY both pass here, so neither path takes a text the other refuses */
 static int view_text_plain(const sql_stmt *s, imdb_err *e)
 {
+    if (s->bcomment) /* s89 (M5): its text read whole at the re-bind (the CREATE refuses one inside its body first) */
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a view's query holds no /* */ comment (format 1's binders read none)");
+    if (s->s89_call) /* s89 (C): the re-bind's, as the CREATE's */
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a view's query calls no current_schema, current_database or version (format 1's binders know none)");
     if (s->from_ext)
         return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a view's query names its tables unqualified (t, not public.t) and its "
                                                   "aliases with AS (FROM t AS x)");
@@ -6565,14 +6569,368 @@ static int exec_create_view(xctx *x, const sql_stmt *st, imdb_result *r, imdb_er
     return IMDB_OK;
 }
 
-static int exec_drop_view(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e)
+/* s89 (M4): the other relation a name holds, PostgreSQL's one name space of tables, views, sequences and indexes (imagedb's
+ * indexes have their own, asked too: s89/pgdrop2.out), NULL for none; want the DROP's own kind's word */
+static const char *other_rel(imdb_db *db, const char *nm, const char *want)
 {
-    imdb_view *v = imdb_view_by_name(x->db, st->table);
-    if (!v) return imdb_fail(e, IMDB_ERR_NOTFOUND, "no view %s", st->table);
-    if (imdb_drop_view(x->db, v, e)) return e->code;
-    snprintf(r->status, sizeof r->status, "DROP VIEW %s", st->table);
+    if (strcmp(want, "table") && imdb_table_by_name(db, nm)) return "TABLE";
+    if (strcmp(want, "view") && imdb_view_by_name(db, nm)) return "VIEW";
+    if (strcmp(want, "sequence") && imdb_seq_by_name(db, nm)) return "SEQUENCE";
+    if (strcmp(want, "index") && imdb_index_find(db, nm, NULL)) return "INDEX";
+    return NULL;
+}
+
+/* s89 (M4): a DROP's name another kind holds: PostgreSQL's refusal even under IF EXISTS ("ix" is not a table) */
+static int not_a(imdb_db *db, const char *nm, const char *want, imdb_err *e)
+{
+    const char *o = other_rel(db, nm, want);
+    return o ? imdb_fail(e, IMDB_ERR_INVALID, "\"%s\" is not %s %s: DROP %s drops it", nm, want[0] == 'i' ? "an" : "a", want, o) : IMDB_OK;
+}
+
+/* s89 (M4): does table c reference table pid
+ by a FOREIGN KEY (a self-reference goes with its table) */
+static bool fk_refs(const imdb_table *c, uint32_t pid)
+{
+    if (c->s.id == pid) return false;
+    for (uint16_t i = 0; i < c->hist.nfk; i++)
+        if (c->hist.fk[i].parent == pid) return true;
+    return false;
+}
+
+/* s89 (M4): the names a DROP TABLE or VIEW names, a list's or st->table alone */
+static const char *drop_name(const sql_stmt *st, uint8_t i) { return st->dnames ? st->dnames[i] : st->table; }
+
+/* between two drops of one statement (op 19 and op 21 each alone in its commit): the first's commit, maintenance as after
+ * a statement, the next's transaction (COPY ... BATCH's way) */
+static int drop_next(xctx *x, imdb_err *e)
+{
+    if (imdb_commit(x->db, e)) return e->code;
+    imdb_err em = {0};
+    if (!x->db->in_txn && !x->db->active) imdb_maintain(x->db, &em);
+    return imdb_begin(x->db, e);
+}
+
+/* s89 (M4, P1): a statement that commits as it goes (a DROP list, CASCADE's dependents, CREATE TABLE's UNIQUEs): what it
+ * made, in order, and how much of that is committed. A drop or index pends until the next commit (dnext), so a failed
+ * commit never lists the one it was committing; a failure says only what committed before it (COPY ... BATCH's way) */
+typedef struct {
+    char s[200];   /* "view pv2, foreign key ch_pid_fkey, table a" */
+    size_t n, ncom; /* the bytes written, and the committed prefix's */
+    uint16_t k;    /* the entries made (pending or committed) */
+    bool cut, ccut; /* a name past the room ("...") in all, in the committed prefix */
+} dlog;
+
+static void dlog_add(dlog *d, const char *kind, const char *name)
+{
+    d->k++;
+    if (d->cut) return;
+    int w = snprintf(d->s + d->n, sizeof d->s - d->n, "%s%s %s", d->n ? ", " : "", kind, name);
+    if (w < 0 || (size_t)w >= sizeof d->s - d->n) {
+        d->s[d->n] = 0; /* the entry left out whole */
+        d->cut = true;
+        return;
+    }
+    d->n += (size_t)w;
+}
+
+/* the commit before the next drop: everything made so far is then committed */
+static int dnext(xctx *x, dlog *d, imdb_err *e)
+{
+    if (drop_next(x, e)) return e->code;
+    d->ncom = d->n;
+    d->ccut = d->cut;
     return IMDB_OK;
 }
+
+/* a failure part way: its message, then what committed before it (nothing: the bare error) */
+static int dlog_fail(imdb_err *e, const dlog *d)
+{
+    if (!d->ncom && !d->ccut) return e->code;
+    char m[sizeof e->msg + sizeof d->s + 32]; /* (imdb_fail cuts it to the message's size) */
+    snprintf(m, sizeof m, "%s; committed before it: %.*s%s", e->msg, (int)d->ncom, d->s, d->ccut ? ", ..." : "");
+    int code = e->code;
+    imdb_err_clear(e);
+    return imdb_fail(e, code, "%s", m);
+}
+
+/* s89 (M4): the status line, "DROP TABLE a, b" of the names dropped ("DROP TABLE" alone when IF EXISTS skipped each) */
+static void drop_status(imdb_result *r, const char *verb, const char *const *names, uint8_t n)
+{
+    size_t at = (size_t)snprintf(r->status, sizeof r->status, "%s", verb);
+    for (uint8_t i = 0; i < n && at < sizeof r->status; i++)
+        at += (size_t)snprintf(r->status + at, sizeof r->status - at, "%s%s", i ? ", " : " ", names[i]);
+}
+
+/* s89 (P1): a CREATE TABLE's UNIQUE constraints as index definitions over st->schema, each checked by imdb_index_check (the
+ * one function CREATE INDEX asks) before the table commits: its name the CONSTRAINT's or PostgreSQL's t_a_b_key (1, 2, ...
+ * after it while an index, or an earlier one of this statement, holds the name); two of one name refused */
+static int uniq_defs(xctx *x, const sql_stmt *st, imdb_index_def *d, imdb_err *e)
+{
+    for (uint8_t u = 0; u < st->nuniq; u++) {
+        const sql_uniq *q = &st->uniq[u];
+        memset(&d[u], 0, sizeof d[u]);
+        d[u].flags = IMDB_INDEX_UNIQUE;
+        d[u].ncols = q->ncols;
+        for (uint8_t c = 0; c < q->ncols; c++) d[u].cols[c] = (uint16_t)imdb_schema_col(&st->schema, q->cols[c]);
+        if (q->name[0]) {
+            snprintf(d[u].name, sizeof d[u].name, "%s", q->name);
+        } else {
+            char nm[(IMDB_MAX_INDEX_COLS + 1) * (IMDB_MAX_IDENT + 1) + 16]; /* room for any; the parse bound its length */
+            size_t at = (size_t)snprintf(nm, sizeof nm, "%s", st->schema.name);
+            for (uint8_t c = 0; c < q->ncols; c++) at += (size_t)snprintf(nm + at, sizeof nm - at, "_%s", q->cols[c]);
+            for (unsigned k = 0;; k++) {
+                if (k) snprintf(nm + at, sizeof nm - at, "_key%u", k);
+                else snprintf(nm + at, sizeof nm - at, "_key");
+                if (strlen(nm) > IMDB_MAX_IDENT || k > 99)
+                    return imdb_fail(e, IMDB_ERR_LIMIT, "a UNIQUE constraint's own name past %u bytes: name it (CONSTRAINT name UNIQUE)", IMDB_MAX_IDENT);
+                bool held = imdb_index_find(x->db, nm, NULL) != NULL;
+                for (uint8_t v = 0; v < u && !held; v++) held = !strcmp(d[v].name, nm);
+                if (!held) break;
+            }
+            memcpy(d[u].name, nm, strlen(nm) + 1);
+        }
+        for (uint8_t v = 0; v < u; v++)
+            if (!strcmp(d[v].name, d[u].name)) return imdb_fail(e, IMDB_ERR_INVALID, "two UNIQUE constraints named %s", d[u].name);
+        if (imdb_index_check(x->db, &st->schema, &d[u], e)) return e->code;
+    }
+    return IMDB_OK;
+}
+
+/* s89 (P1): the indexes uniq_defs made, each after the commit before it (op 14 alone in its commit: format 1; PostgreSQL's in
+ * the CREATE's transaction); one failing says what committed before it (dlog) */
+static int create_uniques(xctx *x, const sql_stmt *st, const imdb_index_def *d, imdb_err *e)
+{
+    imdb_table *t = imdb_table_by_name(x->db, st->schema.name);
+    if (!t) return imdb_fail(e, IMDB_ERR_STATE, "table %s not found after its CREATE", st->schema.name);
+    dlog dl = {0};
+    dlog_add(&dl, "table", t->s.name); /* the CREATE's own, pending */
+    for (uint8_t u = 0; u < st->nuniq; u++) {
+        if (dnext(x, &dl, e) || imdb_create_index(x->db, t, &d[u], e)) return dlog_fail(e, &dl);
+        dlog_add(&dl, "index", d[u].name);
+    }
+    return dl.ncom && dnext(x, &dl, e) ? dlog_fail(e, &dl) : IMDB_OK; /* the last index's commit here (exec_drop_tables') */
+}
+
+/* s89 (M4): a live view naming view id, apart from those this statement dropped already (gone, by index into db->views): a
+ * drop is pending until the next commit installs it, so the view still looks live to imdb_view_dependent */
+static const imdb_view *view_named_by(const imdb_db *db, uint32_t id, const uint8_t *gone)
+{
+    for (uint32_t i = 0; i < db->nviews; i++) {
+        const imdb_view *w = &db->views[i];
+        if (w->dropped_at || !w->def || (gone && gone[i])) continue;
+        for (uint16_t d = 0; d < w->def->ndeps; d++)
+            if (w->def->deps[d].kind == IMDB_VIEWDEP_VIEW && w->def->deps[d].id == id) return w;
+    }
+    return NULL;
+}
+
+/* s89 (M4): CASCADE's dependents, PostgreSQL's
+ (s89/pgdrop.out: a referencing FOREIGN KEY and a view go, the child table
+ * stays): every live view naming a listed table or view (tables[] and views[]), closed over the views naming those, dropped
+ * dependents first (op 21 each); then every FOREIGN KEY of a table outside tables[] that references one in it (op 22's DROP
+ * CONSTRAINT each); each its own commit (dl: this statement's drops and commits). PostgreSQL's NOTICE not sent */
+static int drop_dependents(xctx *x, imdb_table *const *tables, uint8_t nt, imdb_view *const *views, uint8_t nv, dlog *dl,
+                           imdb_err *e)
+{
+    imdb_db *db = x->db;
+    uint8_t *mark = db->nviews ? imdb_alloc_array(db->nviews, 1, e) : NULL; /* 1: in the cascade (2: listed itself; 3: gone) */
+    if (db->nviews && !mark) return e->code;
+    uint8_t *gone = db->nviews ? imdb_alloc_array(db->nviews, 1, e) : NULL;
+    if (db->nviews && !gone) {
+        imdb_free(mark);
+        return e->code;
+    }
+    for (uint8_t j = 0; j < nv; j++) mark[views[j] - db->views] = 2;
+    for (bool grew = true; grew;) { /* the closure: a live view naming a listed table, or a view already in it */
+        grew = false;
+        for (uint32_t i = 0; i < db->nviews; i++) {
+            const imdb_view *w = &db->views[i];
+            if (mark[i] || w->dropped_at || !w->def) continue;
+            for (uint16_t d = 0; d < w->def->ndeps && !mark[i]; d++) {
+                const imdb_viewdep *p = &w->def->deps[d];
+                for (uint8_t j = 0; p->kind == IMDB_VIEWDEP_TABLE && j < nt; j++)
+                    if (p->id == tables[j]->s.id) mark[i] = 1;
+                for (uint32_t v = 0; p->kind == IMDB_VIEWDEP_VIEW && v < db->nviews; v++)
+                    if (mark[v] && db->views[v].id == p->id) mark[i] = 1;
+            }
+            grew |= mark[i] != 0;
+        }
+    }
+    int rc = IMDB_OK;
+    for (bool moved = true; !rc && moved;) { /* the cascade's views and the listed ones, one set: each once no live view names it */
+        moved = false;
+        for (uint32_t i = 0; !rc && i < db->nviews; i++) {
+            imdb_view *w = &db->views[i];
+            if ((mark[i] != 1 && mark[i] != 2) || w->dropped_at || view_named_by(db, w->id, gone)) continue;
+            if (dl->k && dnext(x, dl, e)) rc = e->code;
+            else if (imdb_drop_view(db, w, e)) rc = e->code;
+            else moved = true, gone[i] = 1, mark[i] = 3, dlog_add(dl, "view", w->name);
+        }
+    }
+    for (uint32_t i = 0; !rc && i < db->nviews; i++) /* every one gone, or the rounds stopped short */
+        if ((mark[i] == 1 || mark[i] == 2) && !db->views[i].dropped_at && !gone[i])
+            rc = imdb_fail(e, IMDB_ERR_STATE, "view %s: the views dropped depend on each other", db->views[i].name);
+    imdb_free(mark);
+    imdb_free(gone);
+    for (uint32_t ci = 0; !rc && ci < db->nt; ci++) { /* the FOREIGN KEYs of the tables outside the list */
+        imdb_table *c = db->t[ci];
+        if (!c || c->dropped_at) continue;
+        bool listed = false;
+        for (uint8_t j = 0; j < nt; j++) listed |= tables[j] == c;
+        char fkn[IMDB_MAX_FKS][IMDB_MAX_IDENT + 1]; /* its referencing ones named first: a drop pends until the next commit */
+        uint16_t nf = 0;
+        for (uint16_t f = 0; !listed && f < c->hist.nfk && nf < IMDB_MAX_FKS; f++)
+            for (uint8_t j = 0; j < nt; j++)
+                if (c->hist.fk[f].parent == tables[j]->s.id && c->s.id != tables[j]->s.id) {
+                    snprintf(fkn[nf++], sizeof fkn[0], "%s", c->hist.fk[f].name);
+                    break;
+                }
+        for (uint16_t f = 0; !rc && f < nf; f++) {
+            imdb_op o;
+            memset(&o, 0, sizeof o);
+            o.akind = IMDB_ALTER_DROP_FK;
+            o.aname = fkn[f];
+            if (dl->k && dnext(x, dl, e)) rc = e->code;
+            else if (imdb_alter_table(db, c, &o, e)) rc = e->code;
+            else dlog_add(dl, "foreign key", fkn[f]);
+        }
+    }
+    return rc;
+}
+
+/* s89 (M4): DROP TABLE [IF EXISTS] a, b
+
+
+, ... [CASCADE | RESTRICT] [RETENTION]: every name resolved and every RESTRICT
+ * checked before the first drop, as PostgreSQL 14 answers (s89/pgdrop.out): a name twice taken once; a view's or a
+ * sequence's name not a table even under IF EXISTS; a missing one skipped under IF EXISTS (PostgreSQL's NOTICE not sent);
+ * a dependent itself in the list ignored, the list dropped in an order that works (a table another listed one references
+ * after it; a cycle refused by name). Each its own commit (op 19 alone in its commit: format 1), so a list commits as it
+ * goes, outside an explicit transaction alone (COPY ... BATCH's rule), a failure part way saying what committed (dlog).
+ * CASCADE drops the dependents first (drop_dependents) */
+static int exec_drop_tables(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e)
+{
+    imdb_db *db = x->db;
+    uint8_t n = st->dnames ? st->ndrop : 1, k = 0;
+    if (n > 1 && !x->autocommit)
+        return imdb_fail(e, IMDB_ERR_STATE, "DROP TABLE of several tables commits as it goes: run it outside an explicit transaction");
+    imdb_table *t[IMDB_MAX_DROP_NAMES];
+    for (uint8_t i = 0; i < n; i++) {
+        const char *nm = drop_name(st, i);
+        imdb_table *ti = imdb_table_by_name(db, nm);
+        if (!ti) {
+            if (not_a(db, nm, "table", e)) return e->code;
+            if (!st->if_exists) return imdb_fail(e, IMDB_ERR_NOTFOUND, "no table %s", nm);
+            continue;
+        }
+        bool dup = false;
+        for (uint8_t j = 0; j < k; j++) dup |= t[j] == ti;
+        if (!dup) t[k++] = ti;
+    }
+    imdb_table *ord[IMDB_MAX_DROP_NAMES];
+    bool done[IMDB_MAX_DROP_NAMES] = {false};
+    for (uint8_t no = 0; no < k;) { /* a table no undropped listed one references, each round */
+        bool moved = false;
+        for (uint8_t i = 0; i < k; i++) {
+            if (done[i]) continue;
+            bool held = false;
+            for (uint8_t j = 0; j < k && !held; j++) held = j != i && !done[j] && fk_refs(t[j], t[i]->s.id);
+            if (!held) ord[no++] = t[i], done[i] = true, moved = true;
+        }
+        if (!moved)
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "the tables dropped reference each other in a cycle of FOREIGN KEYs: drop one of those constraints first");
+    }
+    uint32_t ids[IMDB_MAX_DROP_NAMES];
+    for (uint8_t i = 0; i < k; i++) ids[i] = t[i]->s.id;
+    for (uint8_t i = 0; i < k; i++) /* every rule, a listed dependent apart: imdb_drop_table's own function */
+        if (imdb_drop_table_check(db, ord[i], st->has_retention ? st->retention_us : 0, ids, k, !st->drop_cascade, e)) return e->code;
+    const char *names[IMDB_MAX_DROP_NAMES]; /* the status in the written order, made before the drops */
+    for (uint8_t i = 0; i < k; i++) names[i] = t[i]->s.name;
+    drop_status(r, "DROP TABLE", names, k);
+    dlog dl = {0}; /* s89 (M4): CASCADE's dependents first, each its own commit; the last committed before the tables */
+    if (st->drop_cascade && drop_dependents(x, t, k, NULL, 0, &dl, e)) return dlog_fail(e, &dl);
+    for (uint8_t i = 0; i < k; i++) {
+        if (dl.k && dnext(x, &dl, e)) return dlog_fail(e, &dl);
+        if (imdb_drop_table(db, ord[i], st->has_retention ? st->retention_us : 0, e)) return dlog_fail(e, &dl);
+        dlog_add(&dl, "table", ord[i]->s.name);
+    }
+    /* the last one committed here too when another committed before it, so a failure of its commit says so (the
+     * statement's own commit then finds nothing: it writes nothing, stmt_seq naming the last) */
+    return dl.ncom && dnext(x, &dl, e) ? dlog_fail(e, &dl) : IMDB_OK;
+}
+/* s89 (M4): a live view naming view id, outside the views listed (k of them in v, none dropped yet): RESTRICT's question,
+ * asked of every dependent before the first drop */
+static const imdb_view *view_dep_outside(const imdb_db *db, uint32_t id, imdb_view *const *v, uint8_t k)
+{
+    for (uint32_t i = 0; i < db->nviews; i++) {
+        const imdb_view *w = &db->views[i];
+        if (w->dropped_at || !w->def) continue;
+        bool names = false, listed = false;
+        for (uint16_t d = 0; d < w->def->ndeps && !names; d++) names = w->def->deps[d].kind == IMDB_VIEWDEP_VIEW && w->def->deps[d].id == id;
+        for (uint8_t j = 0; names && j < k; j++) listed |= v[j] == w;
+        if (names && !listed) return w;
+    }
+    return NULL;
+}
+
+/* s89 (M4): DROP VIEW [IF EXISTS] a, b, ... [CASCADE | RESTRICT]: as DROP TABLE's (a table's name not a view even under
+ * IF EXISTS); every dependent outside the list refusing before the first drop; a view a listed one names dropped after it
+ * (each round: those no live view names any more) */
+static int exec_drop_views(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e)
+{
+    imdb_db *db = x->db;
+    uint8_t n = st->dnames ? st->ndrop : 1, k = 0;
+    if (n > 1 && !x->autocommit)
+        return imdb_fail(e, IMDB_ERR_STATE, "DROP VIEW of several views commits as it goes: run it outside an explicit transaction");
+    imdb_view *v[IMDB_MAX_DROP_NAMES];
+    for (uint8_t i = 0; i < n; i++) {
+        const char *nm = drop_name(st, i);
+        imdb_view *vi = imdb_view_by_name(db, nm);
+        if (!vi) {
+            if (not_a(db, nm, "view", e)) return e->code;
+            if (!st->if_exists) return imdb_fail(e, IMDB_ERR_NOTFOUND, "no view %s", nm);
+            continue;
+        }
+        bool dup = false;
+        for (uint8_t j = 0; j < k; j++) dup |= v[j] == vi;
+        if (!dup) v[k++] = vi;
+    }
+    for (uint8_t i = 0; !st->drop_cascade && i < k; i++) {
+        const imdb_view *dv = view_dep_outside(db, v[i]->id, v, k);
+        if (dv) return imdb_fail(e, IMDB_ERR_INVALID, "view %s names view %s: drop it first", dv->name, v[i]->name);
+    }
+    const char *names[IMDB_MAX_DROP_NAMES]; /* the status in the written order, made before the drops */
+    for (uint8_t i = 0; i < k; i++) names[i] = v[i]->name;
+    drop_status(r, "DROP VIEW", names, k);
+    dlog dl = {0};
+    if (st->drop_cascade) /* s89 (M4): the list and its dependents one set, ordered once (drop_dependents) */
+        return drop_dependents(x, NULL, 0, v, k, &dl, e) || (dl.ncom && dnext(x, &dl, e)) ? dlog_fail(e, &dl) : IMDB_OK;
+    /* this statement's pending drops: a list's alone (one view drops once: no marks, the fault tables' counts as before) */
+    uint8_t *gone = k > 1 && db->nviews ? imdb_alloc_array(db->nviews, 1, e) : NULL;
+    if (k > 1 && db->nviews && !gone) return e->code;
+    bool done[IMDB_MAX_DROP_NAMES] = {false};
+    for (uint8_t no = 0; no < k;) {
+        bool moved = false;
+        for (uint8_t i = 0; i < k; i++) {
+            if (done[i] || view_named_by(db, v[i]->id, gone)) continue; /* a listed dependent first */
+            no++;
+            if ((dl.k && dnext(x, &dl, e)) || imdb_drop_view(db, v[i], e)) {
+                imdb_free(gone);
+                return dlog_fail(e, &dl);
+            }
+            done[i] = moved = true;
+            if (gone) gone[v[i] - db->views] = 1;
+            dlog_add(&dl, "view", v[i]->name);
+        }
+        if (!moved) {
+            imdb_free(gone);
+            return imdb_fail(e, IMDB_ERR_STATE, "the views dropped depend on each other");
+        }
+    }
+    imdb_free(gone);
+    return dl.ncom && dnext(x, &dl, e) ? dlog_fail(e, &dl) : IMDB_OK;
+}
+
 
 static int exec_show_views(xctx *x, imdb_result *r, imdb_err *e)
 {
@@ -6905,6 +7263,8 @@ static int chk_compile_ex(const imdb_schema *s, const char *const *text, const u
         }
         c->sql[o] = 0;
         rc = imdb_sql_parse(c->sql, o, &c->st, e);
+        if (!rc && c->st.bcomment) /* s89 (M5): a stored CHECK or generated text holds none (one text's could close in the next) */
+            rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a CHECK's or a generated column's text holds no /* */ comment");
     }
     const sql_stmt *st = &c->st;
     if (!rc && st->nsub)
@@ -12755,6 +13115,10 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
     switch (st->kind) {
     case ST_EMPTY: break;
     case ST_CREATE: { /* F2a: its columns' DEFAULTs (op 23): each a value of its column, or a clock its type suits */
+        imdb_index_def udef[IMDB_MAX_INDEXES]; /* s89 (P1): its UNIQUEs, checked before the table commits */
+        if (st->nuniq && !x.autocommit)
+            rc = imdb_fail(e, IMDB_ERR_STATE, "CREATE TABLE ... UNIQUE commits as it goes: run it outside an explicit transaction");
+        if (!rc && st->nuniq) rc = uniq_defs(&x, st, udef, e);
         for (uint16_t c = 0; !rc && c < st->schema.ncols; c++) /* F3g: an ENUM column's type, live, by its name */
             if (st->schema.cols[c].type == IMDB_T_ENUM) rc = enum_live(db, st->ctname ? st->ctname[c] : "", &st->schema.cols[c].eid, e);
         imdb_coldef cd[IMDB_MAX_COLS];
@@ -12823,6 +13187,7 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
         if (!rc && st->nchecks) rc = imdb_create_table_checks(db, st->schema.id, ck, st->nchecks, e);
         if (!rc && st->nfks) rc = imdb_create_table_fks(db, st->schema.id, fk, st->nfks, e);
         if (!rc) snprintf(r->status, sizeof r->status, "CREATE TABLE %s", st->schema.name);
+        if (!rc && st->nuniq) rc = create_uniques(&x, st, udef, e); /* s89 (P1): after the table's commit */
         break;
     }
     case ST_CREATE_TYPE: { /* F3g: op 30, alone: the labels as written, each read ('' its quote) and checked by the builder */
@@ -12866,8 +13231,10 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
     }
     case ST_DROP_SEQUENCE: { /* F2a-2: RESTRICT (op 25, alone) */
         imdb_sequence *s = imdb_seq_by_name(db, st->table);
-        rc = s ? imdb_drop_sequence(db, s, e) : imdb_fail(e, IMDB_ERR_NOTFOUND, "no sequence %s", st->table);
-        if (!rc) snprintf(r->status, sizeof r->status, "DROP SEQUENCE %s", st->table);
+        if (!s && (rc = not_a(db, st->table, "sequence", e))) break; /* s89 (M4) */
+        rc = s ? imdb_drop_sequence(db, s, e) : st->if_exists ? IMDB_OK /* s89 (M4) */ : imdb_fail(e, IMDB_ERR_NOTFOUND, "no sequence %s", st->table);
+        if (!rc && s) snprintf(r->status, sizeof r->status, "DROP SEQUENCE %s", st->table);
+        else if (!rc) snprintf(r->status, sizeof r->status, "DROP SEQUENCE");
         break;
     }
     case ST_ALTER_TABLE: { /* F1: op 22 */
@@ -12976,20 +13343,15 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
         if (!rc) snprintf(r->status, sizeof r->status, "CREATE %sINDEX %s", st->index_unique ? "UNIQUE " : "", st->index_name);
         break;
     }
-    case ST_DROP_TABLE: { /* 1f: its history kept for its retention (RETENTION here sets one first) */
-        imdb_table *t = imdb_table_by_name(db, st->table);
-        rc = t ? imdb_drop_table(db, t, st->has_retention ? st->retention_us : 0, e)
-               : imdb_fail(e, IMDB_ERR_NOTFOUND, "no table %s", st->table);
-        if (!rc) snprintf(r->status, sizeof r->status, "DROP TABLE %s", st->table);
-        break;
-    }
+    case ST_DROP_TABLE: rc = exec_drop_tables(&x, st, r, e); break; /* 1f: its history kept for its retention; s89 (M4): a list */
     case ST_CREATE_VIEW: /* P2 S7; F2a-2: a view's text calls no nextval or setval (a read of it would write); F3d: nor
                          * gen_random_uuid (a statement reading the view could not know to run one plan) */
         rc = st->seq_write ? imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a view's query calls no nextval or setval")
            : st->rand_call ? imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a view's query calls no gen_random_uuid")
+           : st->s89_call ? imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a view's query calls no current_schema, current_database or version (format 1's binders know none)")
                            : exec_create_view(&x, st, r, e);
         break;
-    case ST_DROP_VIEW: rc = exec_drop_view(&x, st, r, e); break;
+    case ST_DROP_VIEW: rc = exec_drop_views(&x, st, r, e); break; /* s89 (M4): a list */
     case ST_SHOW_VIEWS: rc = exec_show_views(&x, r, e); break;
     case ST_SHOW_ROLES: rc = exec_show_roles(&x, r, e); break; /* L */
     case ST_SHOW_GRANTS: rc = exec_show_grants(&x, st, r, e); break;
@@ -13026,10 +13388,15 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
         if (!rc) snprintf(r->status, sizeof r->status, "DROP ROLE %s", st->table);
         break;
     }
-    case ST_DROP_INDEX:
-        rc = imdb_drop_index(db, st->index_name, e);
-        if (!rc) snprintf(r->status, sizeof r->status, "DROP INDEX %s", st->index_name);
+    case ST_DROP_INDEX: {
+        uint32_t ipos;
+        bool have = imdb_index_find(db, st->index_name, &ipos) != NULL; /* s89 (M4): IF EXISTS skips a missing one */
+        if (!have && (rc = not_a(db, st->index_name, "index", e))) break;
+        rc = have || !st->if_exists ? imdb_drop_index(db, st->index_name, e) : IMDB_OK;
+        if (!rc && have) snprintf(r->status, sizeof r->status, "DROP INDEX %s", st->index_name);
+        else if (!rc) snprintf(r->status, sizeof r->status, "DROP INDEX");
         break;
+    }
     case ST_INSERT: rc = exec_insert(&x, st, r, e); break;
     case ST_COPY_FROM: rc = exec_copy_from(&x, st, r, e); break; /* P2 S10 */
     case ST_COPY_TO: rc = exec_copy_to(&x, st, r, e); break;
@@ -13948,6 +14315,18 @@ int imdb_split_statements(const char *s, size_t n, imdb_stmt_cb cb, void *arg, i
             while (i < n && s[i] != '\n') i++;
             continue;
         }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') { /* s89 (M5): a block comment, nested (the lexer's rule) */
+            uint32_t depth = 0;
+            while (i + 1 < n) {
+                if (s[i] == '/' && s[i + 1] == '*') depth++, i += 2;
+                else if (s[i] == '*' && s[i + 1] == '/') {
+                    i += 2;
+                    if (!--depth) break;
+                } else i++;
+            }
+            if (depth) return imdb_fail(e, IMDB_ERR_SYNTAX, "unterminated /* comment");
+            continue;
+        }
         if (c == ';') {
             int rc = cb(arg, s + start, i + 1 - start);
             if (rc) return rc;
@@ -13995,6 +14374,21 @@ int imdb_split_complete(const char *s, size_t n, imdb_stmt_cb cb, void *arg, siz
             if (s[i + 1] == '-') {
                 while (i < n && s[i] != '\n') i++;
                 if (i >= n) return IMDB_OK; /* the comment goes on in the next chunk */
+                continue;
+            }
+        }
+        if (c == '/') { /* s89 (M5): a block comment, nested: its end may be in the next chunk */
+            if (i + 1 == n) return IMDB_OK;
+            if (s[i + 1] == '*') {
+                uint32_t depth = 0;
+                while (i + 1 < n) {
+                    if (s[i] == '/' && s[i + 1] == '*') depth++, i += 2;
+                    else if (s[i] == '*' && s[i + 1] == '/') {
+                        i += 2;
+                        if (!--depth) break;
+                    } else i++;
+                }
+                if (depth) return IMDB_OK; /* the comment goes on in the next chunk */
                 continue;
             }
         }

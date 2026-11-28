@@ -21,6 +21,7 @@ int imdb_sql_lex(const char *s, size_t n, sql_tok **out, uint32_t *ntok, imdb_er
     sql_tok *t = imdb_alloc_array(cap, sizeof *t, e);
     if (!t) return e->code;
     size_t i = 0;
+    uint8_t bc = 0; /* s89 (M5): a block comment since the last token */
     while (i < n) {
         char c = s[i];
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
@@ -29,6 +30,30 @@ int imdb_sql_lex(const char *s, size_t n, sql_tok **out, uint32_t *ntok, imdb_er
         }
         if (c == '-' && i + 1 < n && s[i + 1] == '-') {
             while (i < n && s[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') { /* s89 (M5): a block comment, nested as PostgreSQL's */
+            size_t at = i;
+            uint32_t depth = 0;
+            while (i + 1 < n) {
+                if (s[i] == '/' && s[i + 1] == '*') {
+                    if (++depth > IMDB_MAX_COMMENT_DEPTH) {
+                        imdb_free(t);
+                        return imdb_fail(e, IMDB_ERR_LIMIT, "a block comment nested past %u levels", IMDB_MAX_COMMENT_DEPTH);
+                    }
+                    i += 2;
+                } else if (s[i] == '*' && s[i + 1] == '/') {
+                    i += 2;
+                    if (!--depth) break;
+                } else {
+                    i++;
+                }
+            }
+            if (depth) {
+                imdb_free(t);
+                return imdb_fail(e, IMDB_ERR_SYNTAX, "unterminated /* comment at offset %zu", at);
+            }
+            bc = 1;
             continue;
         }
         if (k + 1 >= cap) {
@@ -46,6 +71,7 @@ int imdb_sql_lex(const char *s, size_t n, sql_tok **out, uint32_t *ntok, imdb_er
         }
         sql_tok *tk = &t[k];
         tk->off = (uint32_t)i;
+        tk->bc = bc, bc = 0;
         if (is_alpha(c)) {
             size_t j = i;
             while (j < n && (is_alpha(s[j]) || is_digit(s[j]))) j++;
@@ -175,6 +201,7 @@ int imdb_sql_lex(const char *s, size_t n, sql_tok **out, uint32_t *ntok, imdb_er
         k++;
     }
     t[k].kind = TK_EOF;
+    t[k].bc = bc;
     t[k].off = (uint32_t)n;
     t[k].len = 0;
     *out = t;
@@ -196,6 +223,7 @@ typedef struct parser {
     bool win_ok;             /* P2 S6: parsing a SELECT item's expression, where a window function may stand */
     bool seqcall;            /* F2a-2: nextval or setval called anywhere in the statement: it writes */
     bool randcall;           /* F3d: gen_random_uuid called anywhere in it */
+    bool s89call;            /* s89 (C): current_schema, current_database or version called anywhere in it */
 } parser;
 
 static int parse_nested(parser *p, sql_stmt *outer, const char *name); /* P2 S4 */
@@ -212,6 +240,7 @@ static const char *const kReserved[] = {
 
 static bool tok_is_kw(const parser *p, uint32_t at, const char *kw)
 {
+    if (at > p->n) return false; /* s89: past the EOF token (index n): a look ahead of two after a last word */
     const sql_tok *t = &p->t[at];
     if (t->kind != TK_IDENT) return false;
     size_t kl = strlen(kw);
@@ -613,7 +642,8 @@ static uint8_t fn_named(const parser *p, uint32_t at)
              {"date_trunc", FN_DATE_TRUNC}, {"timezone", FN_TIMEZONE}, /* P2 */
              {"now", FN_NOW},                                    /* F2a */
              {"nextval", FN_NEXTVAL}, {"currval", FN_CURRVAL}, {"setval", FN_SETVAL}, {"lastval", FN_LASTVAL}, /* F2a-2 */
-             {"gen_random_uuid", FN_GEN_RANDOM_UUID}, {"octet_length", FN_OCTET_LENGTH}}; /* F3d */
+             {"gen_random_uuid", FN_GEN_RANDOM_UUID}, {"octet_length", FN_OCTET_LENGTH}, /* F3d */
+             {"current_schema", FN_CURRENT_SCHEMA}, {"current_database", FN_CURRENT_DATABASE}, {"version", FN_VERSION}}; /* s89 (C) */
     for (size_t i = 0; i < sizeof k / sizeof *k; i++)
         if (tok_is_kw(p, at, k[i].name)) return k[i].fn;
     return 0;
@@ -625,6 +655,7 @@ static int fn_call(parser *p, uint8_t fn, uint16_t *out, unsigned depth)
     p->i += 2; /* the name and its ( */
     if (fn == FN_NEXTVAL || fn == FN_SETVAL) p->seqcall = true; /* F2a-2: the statement writes */
     if (fn == FN_GEN_RANDOM_UUID) p->randcall = true; /* F3d */
+    if (fn == FN_CURRENT_SCHEMA || fn == FN_CURRENT_DATABASE || fn == FN_VERSION) p->s89call = true; /* s89 (C) */
     uint16_t args;
     uint32_t n;
     if (fn == FN_POSITION) {
@@ -1263,6 +1294,8 @@ static int parse_create_index(parser *p, sql_stmt *st, bool unique)
         if (st->index_ncols >= IMDB_MAX_INDEX_COLS)
             return imdb_fail(p->e, IMDB_ERR_LIMIT, "an index takes at most %u columns", IMDB_MAX_INDEX_COLS);
         if (ident(p, st->index_cols[st->index_ncols++])) return p->e->code;
+        if (kw(p, "desc")) return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "an index's columns ascend in imagedb (DESC: not built)"); /* s89 (P2) */
+        kw(p, "asc");
     } while (tok(p, TK_COMMA));
     return expect(p, TK_RP, ")");
 }
@@ -1342,6 +1375,8 @@ static int paren_span(parser *p, uint32_t *off, uint32_t *len, const char *what)
         if (k == TK_RP && !depth--) break;
     }
     if (p->i == t0) return imdb_fail(p->e, IMDB_ERR_SYNTAX, "%s is empty", what);
+    for (uint32_t k = t0 + 1; k < p->i; k++) /* s89 (M5): its text is stored and read again by format 1's binders */
+        if (p->t[k].bc) return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "%s holds no /* */ comment (a -- comment it may)", what);
     const sql_tok *a = &p->t[t0], *z = &p->t[p->i - 1];
     *off = a->off - (a->kind == TK_STR);
     *len = z->off + z->len + (z->kind == TK_STR) - *off;
@@ -1350,7 +1385,35 @@ static int paren_span(parser *p, uint32_t *off, uint32_t *len, const char *what)
     return IMDB_OK;
 }
 
-/* F2b-1: CHECK (condition), CHECK already read: the condition's text kept as written, from its first token to the end
+/* s89 (M4): DROP TABLE or VIEW's [IF EXISTS] n1 [, n2 ...] [CASCADE | RESTRICT]: the first in st->table, a list's every
+ * one in st->dnames (IMDB_MAX_DROP_NAMES at most), CASCADE noted (the run takes it only where nothing outside the list
+ * depends: imagedb's CASCADE drops nothing more) */
+static int parse_drop_names(parser *p, sql_stmt *st)
+{
+    if (tok_is_kw(p, p->i, "if") && tok_is_kw(p, p->i + 1, "exists")) {
+        p->i += 2;
+        st->if_exists = true;
+    }
+    if (ident(p, st->table)) return p->e->code;
+    st->ndrop = 1;
+    if (p->t[p->i].kind == TK_COMMA) {
+        st->dnames = imdb_alloc_array(IMDB_MAX_DROP_NAMES, sizeof *st->dnames, p->e);
+        if (!st->dnames) return p->e->code;
+        memcpy(st->dnames[0], st->table, sizeof st->dnames[0]);
+        while (tok(p, TK_COMMA)) {
+            if (st->ndrop >= IMDB_MAX_DROP_NAMES)
+                return imdb_fail(p->e, IMDB_ERR_LIMIT, "a DROP of more than %u names", IMDB_MAX_DROP_NAMES);
+            if (ident(p, st->dnames[st->ndrop])) return p->e->code;
+            st->ndrop++;
+        }
+    }
+    if (kw(p, "cascade")) st->drop_cascade = true;
+    else kw(p, "restrict");
+    return IMDB_OK;
+}
+
+/* F2b-1: CHECK (condition)
+, CHECK already read: the condition's text kept as written, from its first token to the end
  * of its last (balanced parentheses; the engine binds it on its own, as replay and the auditor do: design.md §5, CHECK
  * constraints); name: CONSTRAINT's, or "" for the engine to choose */
 static int parse_check(parser *p, sql_stmt *st, const char *name)
@@ -1368,6 +1431,8 @@ static int parse_check(parser *p, sql_stmt *st, const char *name)
         if (k == TK_RP && !depth--) break;
     }
     if (p->i == t0) return imdb_fail(p->e, IMDB_ERR_SYNTAX, "CHECK () holds no condition");
+    for (uint32_t k = t0 + 1; k < p->i; k++) /* s89 (M5): its text is stored and read again by format 1's binders */
+        if (p->t[k].bc) return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "a CHECK holds no /* */ comment (a -- comment it may)");
     const sql_tok *a = &p->t[t0], *z = &p->t[p->i - 1];
     uint32_t off = a->off - (a->kind == TK_STR), len = z->off + z->len + (z->kind == TK_STR) - off;
     if (len > IMDB_MAX_CHECK_TEXT) return imdb_fail(p->e, IMDB_ERR_LIMIT, "a CHECK's text of more than %u bytes", IMDB_MAX_CHECK_TEXT);
@@ -1616,6 +1681,17 @@ static int parse_alter(parser *p, sql_stmt *st)
     return ident(p, st->alter_new);
 }
 
+/* s89 (P1): a UNIQUE constraint more for the CREATE TABLE being read (IMDB_MAX_INDEXES at most: a table's indexes) */
+static int uniq_add(parser *p, sql_stmt *st, const char *name, sql_uniq **out)
+{
+    if (!st->uniq && !(st->uniq = imdb_alloc_array(IMDB_MAX_INDEXES, sizeof *st->uniq, p->e))) return p->e->code;
+    if (st->nuniq >= IMDB_MAX_INDEXES)
+        return imdb_fail(p->e, IMDB_ERR_LIMIT, "a table has at most %u indexes (its UNIQUE constraints among them)", IMDB_MAX_INDEXES);
+    *out = &st->uniq[st->nuniq++];
+    snprintf((*out)->name, sizeof (*out)->name, "%s", name);
+    return IMDB_OK;
+}
+
 static int parse_create(parser *p, sql_stmt *st)
 {
     st->kind = ST_CREATE;
@@ -1629,6 +1705,23 @@ static int parse_create(parser *p, sql_stmt *st)
     int nkname = -1;
     bool said_null[IMDB_MAX_COLS] = {false};
     do {
+        char cname[IMDB_MAX_IDENT + 1] = ""; /* s89 (P1, P7): CONSTRAINT name before UNIQUE or PRIMARY KEY */
+        if (tok_is_kw(p, p->i, "constraint") && (tok_is_kw(p, p->i + 2, "primary") || tok_is_kw(p, p->i + 2, "unique"))) {
+            p->i++;
+            if (ident(p, cname)) return p->e->code; /* a PRIMARY KEY's name not kept: imagedb's key has none (D40) */
+        }
+        if (tok_is_kw(p, p->i, "unique") && p->t[p->i + 1].kind == TK_LP) { /* s89 (P1): a table's UNIQUE (a, b, ...) */
+            p->i += 2;
+            sql_uniq *q;
+            if (uniq_add(p, st, cname, &q)) return p->e->code;
+            do {
+                if (q->ncols >= IMDB_MAX_INDEX_COLS)
+                    return imdb_fail(p->e, IMDB_ERR_LIMIT, "a UNIQUE constraint takes at most %u columns", IMDB_MAX_INDEX_COLS);
+                if (ident(p, q->cols[q->ncols++])) return p->e->code;
+            } while (tok(p, TK_COMMA));
+            if (expect(p, TK_RP, ")")) return p->e->code;
+            continue; /* to the list's comma */
+        }
         int cki = maybe_check(p, st); /* F2b-1: a table's [CONSTRAINT name] CHECK (condition), anywhere among the columns */
         if (cki < 0) return cki;
         if (cki) continue;
@@ -1697,6 +1790,11 @@ static int parse_create(parser *p, sql_stmt *st)
                 if (cki < 0) return cki;
             } else if ((cki = maybe_check(p, st)) != 0) { /* F2b-1: a column's [CONSTRAINT name] CHECK (condition) */
                 if (cki < 0) return cki;
+            } else if (kw(p, "unique")) { /* s89 (P1): a column's UNIQUE: a UNIQUE index of it after the table's commit */
+                sql_uniq *q;
+                if (uniq_add(p, st, "", &q)) return p->e->code;
+                memcpy(q->cols[0], c->name, sizeof q->cols[0]);
+                q->ncols = 1;
             } else if (kw(p, "subject")) {
                 if (s->subject >= 0) return imdb_fail(p->e, IMDB_ERR_INVALID, "only one SUBJECT column is supported");
                 c->flags |= IMDB_COL_SUBJECT;
@@ -1729,6 +1827,18 @@ static int parse_create(parser *p, sql_stmt *st)
     } while (tok(p, TK_COMMA));
     if (expect(p, TK_RP, ")")) return p->e->code;
     if (!s->ncols) return imdb_fail(p->e, IMDB_ERR_INVALID, "table must have 1..%u columns", IMDB_MAX_COLS);
+    for (uint8_t u = 0; u < st->nuniq; u++) { /* s89 (P1): every UNIQUE's columns the table's, and a name that fits, now (the
+                                                * table commits before its indexes: nothing of them may fail after it) */
+        sql_uniq *q = &st->uniq[u];
+        size_t nl = strlen(s->name) + 4; /* t_..._key */
+        for (uint8_t c = 0; c < q->ncols; c++) {
+            if (imdb_schema_col(s, q->cols[c]) < 0)
+                return imdb_fail(p->e, IMDB_ERR_INVALID, "UNIQUE names column %s, which table %s lacks", q->cols[c], s->name);
+            nl += strlen(q->cols[c]) + 1;
+        }
+        if (!q->name[0] && nl + 2 > IMDB_MAX_IDENT)
+            return imdb_fail(p->e, IMDB_ERR_LIMIT, "a UNIQUE constraint's own name past %u bytes: name it (CONSTRAINT name UNIQUE)", IMDB_MAX_IDENT);
+    }
     if (pk >= 0) {
         s->npk = 1;
         s->key[0] = (uint16_t)pk;
@@ -2586,6 +2696,10 @@ static int parse_query(parser *p, sql_stmt *st)
 
 void imdb_sql_stmt_free(sql_stmt *st)
 {
+    imdb_free(st->dnames); /* s89 (M4) */
+    st->dnames = NULL;
+    imdb_free(st->uniq); /* s89 (P1) */
+    st->uniq = NULL;
     for (uint8_t i = 0; i < st->nsub; i++) { /* P2 S4 */
         if (!st->sub[i]) continue;
         imdb_sql_stmt_free(st->sub[i]);
@@ -2657,6 +2771,8 @@ static int parse_create_view(parser *p, sql_stmt *st)
     if (rc) return rc;
     for (uint32_t k = t0; k < p->i; k++)
         if (p->t[k].kind == TK_PARAM) return imdb_fail(p->e, IMDB_ERR_INVALID, "a view's query takes no parameter ($n)");
+    for (uint32_t k = t0 + 1; k < p->i; k++) /* s89 (M5): a view's text is stored and read again by format 1's binders */
+        if (p->t[k].bc) return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "a view's query holds no /* */ comment (a -- comment it may)");
     const sql_tok *a = &p->t[t0], *z = &p->t[p->i - 1];
     st->body_off = a->off - (a->kind == TK_STR);
     st->body_len = z->off + z->len + (z->kind == TK_STR) - st->body_off;
@@ -2911,7 +3027,9 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
     sql_tok *t;
     uint32_t nt;
     if (imdb_sql_lex(s, n, &t, &nt, e)) return e->code;
-    parser p = {s, t, nt, 0, e, st, 0, 0, 0, false, false, false};
+    parser p = {s, t, nt, 0, e, st, 0, 0, 0, false, false, false, false};
+    bool bcm = false; /* s89 (M5): a block comment anywhere, the EOF token's (a trailing one) too */
+    for (uint32_t k = 0; k <= nt; k++) bcm |= t[k].bc != 0;
     uint16_t maxp = 0; /* N2a: the greatest $n the text names (imdb_describe's count) */
     for (uint32_t k = 0; k < nt; k++)
         if (t[k].kind == TK_PARAM) {
@@ -2965,25 +3083,38 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
                 else kw(&p, "restrict");
             }
         } else
-        if (kw(&p, "sequence")) { /* F2a-2: RESTRICT, the default and only one */
+        if (kw(&p, "sequence")) { /* F2a-2: RESTRICT, the default and only one; s89 (M4): IF EXISTS */
             st->kind = ST_DROP_SEQUENCE;
+            if (tok_is_kw(&p, p.i, "if") && tok_is_kw(&p, p.i + 1, "exists")) {
+                p.i += 2;
+                st->if_exists = true;
+            }
             if (!(rc = ident(&p, st->table))) {
                 if (kw(&p, "cascade")) rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "DROP SEQUENCE ... CASCADE: drop the DEFAULT first");
                 else kw(&p, "restrict");
             }
         } else
-        if (kw(&p, "view")) { /* P2 S7 */
-            st->kind = ST_DROP_VIEW;
-            rc = ident(&p, st->table);
-        } else if (kw(&p, "table")) { /* DROP TABLE t [RETENTION n UNIT] (1f): its history kept, for that long */
-            st->kind = ST_DROP_TABLE;
-            if (!(rc = ident(&p, st->table)) && kw(&p, "retention")) {
-                st->has_retention = true;
-                rc = parse_retention(&p, &st->retention_us);
+        if (tok_is_kw(&p, p.i, "view") || tok_is_kw(&p, p.i, "table")) { /* P2 S7, 1f; s89 (M4): [IF EXISTS] a list */
+            bool view = kw(&p, "view");
+            if (!view) p.i++;
+            st->kind = view ? ST_DROP_VIEW : ST_DROP_TABLE;
+            rc = parse_drop_names(&p, st);
+            if (!rc && !view && kw(&p, "retention")) { /* DROP TABLE t [RETENTION n UNIT] (1f): its history kept that long */
+                if (st->ndrop > 1) rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "DROP TABLE ... RETENTION takes one table");
+                else {
+                    st->has_retention = true;
+                    rc = parse_retention(&p, &st->retention_us);
+                }
             }
         } else {
             st->kind = ST_DROP_INDEX;
-            if (!(rc = expect_kw(&p, "index"))) rc = ident(&p, st->index_name);
+            if (!(rc = expect_kw(&p, "index"))) {
+                if (tok_is_kw(&p, p.i, "if") && tok_is_kw(&p, p.i + 1, "exists")) { /* s89 (M4) */
+                    p.i += 2;
+                    st->if_exists = true;
+                }
+                if (!(rc = ident(&p, st->index_name)) && !kw(&p, "cascade")) kw(&p, "restrict"); /* nothing depends on an index */
+            }
         }
     }
     else if (kw(&p, "alter")) { /* ALTER TABLE t SET RETENTION ... | ADD ... | RENAME ... (F1) */
@@ -3206,6 +3337,8 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
     }
     if (!rc) st->seq_write = p.seqcall; /* F2a-2: nextval or setval anywhere in it, a nested SELECT's too */
     if (!rc) st->rand_call = p.randcall; /* F3d */
+    if (!rc) st->s89_call = p.s89call; /* s89 (C) */
+    if (!rc) st->bcomment = bcm; /* s89 (M5) */
     if (!rc && explain && p.seqcall) /* F2a-2: EXPLAIN runs nothing, and would hand out no value */
         rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "EXPLAIN of a statement calling nextval or setval");
     if (!rc && explain) { /* P1 Q1: its own kind, so no test of the inner kind (a write's autocommit, FOR UPDATE's locks) */

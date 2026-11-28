@@ -637,6 +637,219 @@ static void t_drop_backup(void)
     CHECK(memcmp(vt[0], vt[1], 32) != 0); /* the second copy is a commit later (u's row) */
 }
 
+/* s89 (M4, P1), the 00:1x review: a statement that commits as it goes, each of its allocations failed in turn on a fresh
+ * copy. Its rollback puts back the drop or index that was pending, so what is gone (or made) afterwards is exactly what
+ * committed: a refusal's "committed before it: ..." names exactly that, in order, and a refusal before the first commit
+ * names nothing. CASCADE's views (vb, then va), the unlisted child's FOREIGN KEY, the two tables; then CREATE TABLE's two
+ * UNIQUE indexes after the table */
+static long g_part_n, g_part_at;
+static long part_fail(imdb_io_call *c, void *ctx)
+{
+    (void)ctx;
+    if (c->op != IMDB_IO_ALLOC) return 0;
+    return ++g_part_n == g_part_at ? -1 : 0;
+}
+static const imdb_io_hooks g_part_hooks = {.before = part_fail};
+
+static void part_expect(char *m, size_t cap, const char *const *kind, const char *const *name, const bool *gone, int n)
+{
+    size_t at = 0;
+    m[0] = 0;
+    for (int i = 0; i < n; i++)
+        if (gone[i]) at += (size_t)snprintf(m + at, cap - at, "%s%s %s", at ? ", " : "", kind[i], name[i]);
+}
+
+static void t_drop_partial(void)
+{
+    const char *base = test_tmpdir();
+    int refused = 0, said = 0;
+    for (int form = 0; form < 2; form++) {
+        bool ran = false;
+        for (long at = 1; at < 4000 && !ran; at++) {
+            char dir[700];
+            snprintf(dir, sizeof dir, "%s/p%d-%ld", base, form, at);
+            OK(imdb_init(dir, false, NULL, E));
+            imdb_db *db = dopen(dir, false);
+            CHECK(db);
+            if (!db) return;
+            imdb_session s;
+            imdb_session_init(&s, db);
+            if (form == 0) {
+                OK(ex(&s, "CREATE TABLE a (id INT64 PRIMARY KEY)"));
+                OK(ex(&s, "CREATE TABLE b (id INT64 PRIMARY KEY)"));
+                OK(ex(&s, "CREATE TABLE c (id INT64 PRIMARY KEY, b_id INT64 REFERENCES b (id))"));
+                OK(ex(&s, "CREATE VIEW va AS SELECT id FROM a"));
+                OK(ex(&s, "CREATE VIEW vb AS SELECT id FROM va"));
+            }
+            uint64_t s0 = db->seq;
+            g_part_n = 0;
+            g_part_at = at;
+            imdb_io_set_hooks(&g_part_hooks);
+            int rc = ex(&s, form == 0 ? "DROP TABLE a, b CASCADE"
+                                      : "CREATE TABLE u (id INT64 PRIMARY KEY, x INT64 UNIQUE, y INT64 UNIQUE)");
+            imdb_io_set_hooks(NULL);
+            if (!rc) {
+                ran = g_part_n < at; /* nothing failed: every allocation passed */
+            } else if (!db->failed) {
+                refused++;
+                bool gone[5];
+                const char *const k0[] = {"view", "view", "foreign key", "table", "table"};
+                const char *const n0[] = {"vb", "va", "c_b_id_fkey", "a", "b"};
+                const char *const k1[] = {"table", "index", "index"};
+                const char *const n1[] = {"u", "u_x_key", "u_y_key"};
+                int n;
+                if (form == 0) {
+                    gone[0] = !imdb_view_by_name(db, "vb"), gone[1] = !imdb_view_by_name(db, "va");
+                    gone[2] = imdb_table_by_name(db, "c") && imdb_table_by_name(db, "c")->hist.nfk == 0;
+                    gone[3] = !imdb_table_by_name(db, "a"), gone[4] = !imdb_table_by_name(db, "b");
+                    n = 5;
+                } else {
+                    gone[0] = imdb_table_by_name(db, "u") != NULL;
+                    gone[1] = imdb_index_find(db, "u_x_key", NULL) != NULL, gone[2] = imdb_index_find(db, "u_y_key", NULL) != NULL;
+                    n = 3;
+                }
+                char want[256];
+                part_expect(want, sizeof want, form ? k1 : k0, form ? n1 : n0, gone, n);
+                const char *c = strstr(E->msg, "; committed before it: ");
+                bool good = want[0] ? c && !strcmp(c + strlen("; committed before it: "), want) : !c;
+                if (!good) fprintf(stderr, "    form %d at %ld: \"%s\", want \"%s\"\n", form, at, E->msg, want);
+                SOFT(good); /* (SOFT: the handle is closed below) */
+                if (want[0]) said++;
+                SOFT(!want[0] || db->seq > s0);
+                for (int i = 1; i < n; i++) /* in order: nothing after a missing one is gone */
+                    SOFT(gone[i - 1] || !gone[i]);
+            }
+            imdb_session_close(&s);
+            imdb_close(db);
+        }
+        CHECK(ran);
+    }
+    CHECK(refused > 10 && said > 4); /* not vacuous: refusals before and after a first commit, of both forms */
+    if (refused <= 10 || said <= 4) fprintf(stderr, "    refused %d, said %d\n", refused, said);
+}
+
+/* s89 (M4): DROP's lists and IF EXISTS
+ as PostgreSQL 14 answers them (s89/pgdrop.out): a view's name not a table even
+ * under IF EXISTS, and the reverse; a list of missing names skipped; a name twice taken once; RESTRICT ignoring a listed
+ * dependent and ordering the list (a child before its parent), refusing one outside it before the first drop (nothing
+ * dropped); a cycle refused; CASCADE dropping the dependents first; one commit a name (the
+ * statement's reported commit its last); a list refused inside an explicit transaction; IF EXISTS of an index, a sequence,
+ * a list of views; views dropped dependents first; RETENTION with one table; the bound; a reopen, a full replay, the auditor */
+static void t_drop_lists(void)
+{
+    const char *dir = test_tmpdir();
+    OK(imdb_init(dir, false, NULL, E));
+    imdb_db *db = dopen(dir, false);
+    CHECK(db);
+    if (!db) return;
+    imdb_session s;
+    imdb_session_init(&s, db);
+    OK(ex(&s, "CREATE TABLE a (id INT64 PRIMARY KEY)"));
+    OK(ex(&s, "CREATE TABLE b (id INT64 PRIMARY KEY, a_id INT64 REFERENCES a (id))"));
+    OK(ex(&s, "CREATE VIEW v AS SELECT id FROM a"));
+    uint64_t s0 = db->seq;
+    CHECK(ex(&s, "DROP TABLE IF EXISTS v") == IMDB_ERR_INVALID && strstr(E->msg, "\"v\" is not a table"));
+    CHECK(ex(&s, "DROP VIEW IF EXISTS a") == IMDB_ERR_INVALID && strstr(E->msg, "\"a\" is not a view"));
+    OK(ex(&s, "CREATE INDEX a_ix ON a (id)")); /* every kind against every DROP (s89/pgdrop2.out) */
+    OK(ex(&s, "CREATE SEQUENCE sq"));
+    CHECK(ex(&s, "DROP TABLE IF EXISTS sq") == IMDB_ERR_INVALID && strstr(E->msg, "\"sq\" is not a table: DROP SEQUENCE"));
+    CHECK(ex(&s, "DROP TABLE IF EXISTS a_ix") == IMDB_ERR_INVALID && strstr(E->msg, "\"a_ix\" is not a table: DROP INDEX"));
+    CHECK(ex(&s, "DROP INDEX IF EXISTS a") == IMDB_ERR_INVALID && strstr(E->msg, "\"a\" is not an index: DROP TABLE"));
+    CHECK(ex(&s, "DROP SEQUENCE IF EXISTS a_ix") == IMDB_ERR_INVALID && strstr(E->msg, "is not a sequence: DROP INDEX"));
+    CHECK(ex(&s, "DROP VIEW IF EXISTS sq") == IMDB_ERR_INVALID && strstr(E->msg, "is not a view: DROP SEQUENCE"));
+    CHECK(ex(&s, "DROP SEQUENCE IF EXISTS v") == IMDB_ERR_INVALID && strstr(E->msg, "is not a sequence: DROP VIEW"));
+    OK(ex(&s, "DROP INDEX a_ix"));
+    OK(ex(&s, "DROP SEQUENCE sq"));
+    s0 = db->seq;
+    OK(ex(&s, "DROP TABLE IF EXISTS nosuch, alsonot"));
+    CHECK(ex(&s, "DROP TABLE nosuch") == IMDB_ERR_NOTFOUND);
+    CHECK(ex(&s, "DROP TABLE a, b") == IMDB_ERR_INVALID && strstr(E->msg, "view v names table a")); /* outside the list */
+    CHECK(db->seq == s0 && imdb_table_by_name(db, "a") && imdb_table_by_name(db, "b")); /* nothing dropped */
+    OK(ex(&s, "DROP VIEW v"));
+    CHECK(ex(&s, "DROP TABLE a") == IMDB_ERR_INVALID && strstr(E->msg, "foreign key"));
+    uint64_t s1 = db->seq;
+    imdb_result r;
+    imdb_err_clear(E);
+    OK(imdb_exec_one(&s, "DROP TABLE a, b", 15, NULL, 0, &r, E)); /* written parent first: b dropped first */
+    CHECK(r.has_commit && r.commit == s1 + 2 && db->seq == s1 + 2 && !strcmp(r.status, "DROP TABLE a, b"));
+    imdb_result_free(&r);
+    CHECK(!imdb_table_by_name(db, "a") && !imdb_table_by_name(db, "b"));
+    OK(ex(&s, "CREATE TABLE d (id INT64 PRIMARY KEY)"));
+    uint64_t s2 = db->seq;
+    OK(ex(&s, "DROP TABLE d, d")); /* a name twice: once */
+    CHECK(db->seq == s2 + 1);
+    OK(ex(&s, "CREATE TABLE c1 (id INT64 PRIMARY KEY, d INT64)"));
+    OK(ex(&s, "CREATE TABLE c2 (id INT64 PRIMARY KEY, c INT64 REFERENCES c1 (id))"));
+    OK(ex(&s, "ALTER TABLE c1 ADD CONSTRAINT c1_d FOREIGN KEY (d) REFERENCES c2 (id)"));
+    uint64_t s3 = db->seq;
+    CHECK(ex(&s, "DROP TABLE c1, c2") == IMDB_ERR_UNSUPPORTED && strstr(E->msg, "cycle"));
+    CHECK(db->seq == s3);
+    OK(ex(&s, "CREATE TABLE p (id INT64 PRIMARY KEY)"));
+    OK(ex(&s, "DROP TABLE IF EXISTS p CASCADE")); /* nothing depends */
+    CHECK(!imdb_table_by_name(db, "p"));
+    OK(ex(&s, "CREATE TABLE p (id INT64 PRIMARY KEY)"));
+    OK(ex(&s, "CREATE VIEW pv AS SELECT id FROM p"));
+    OK(ex(&s, "CREATE VIEW pv2 AS SELECT id FROM pv"));
+    OK(ex(&s, "CREATE TABLE ch (id INT64 PRIMARY KEY, p_id INT64 REFERENCES p (id))"));
+    CHECK(ex(&s, "DROP TABLE p RESTRICT") == IMDB_ERR_INVALID);
+    uint64_t s5 = db->seq;
+    OK(ex(&s, "DROP TABLE p CASCADE")); /* PostgreSQL's: pv2, pv and ch's FOREIGN KEY go, ch stays */
+    CHECK(db->seq == s5 + 4); /* pv2, pv, the constraint, p: a commit each */
+    CHECK(!imdb_table_by_name(db, "p") && !imdb_view_by_name(db, "pv") && !imdb_view_by_name(db, "pv2") && imdb_table_by_name(db, "ch"));
+    CHECK(imdb_table_by_name(db, "ch") && imdb_table_by_name(db, "ch")->hist.nfk == 0);
+    OK(ex(&s, "INSERT INTO ch VALUES (1, 99)")); /* its FOREIGN KEY gone */
+    OK(ex(&s, "CREATE TABLE p (id INT64 PRIMARY KEY)"));
+    OK(ex(&s, "CREATE VIEW pv AS SELECT id FROM p"));
+    OK(ex(&s, "CREATE VIEW vc1 AS SELECT id FROM p"));
+    OK(ex(&s, "CREATE VIEW vc2 AS SELECT id FROM vc1"));
+    OK(ex(&s, "DROP VIEW vc1 CASCADE")); /* vc2 first */
+    CHECK(!imdb_view_by_name(db, "vc1") && !imdb_view_by_name(db, "vc2") && imdb_view_by_name(db, "pv"));
+    OK(ex(&s, "CREATE VIEW va1 AS SELECT id FROM p"));
+    OK(ex(&s, "CREATE VIEW va2 AS SELECT id FROM va1"));
+    OK(ex(&s, "DROP VIEW va1, va2")); /* two alone: the dependent's drop pending when its parent is asked */
+    CHECK(!imdb_view_by_name(db, "va1") && !imdb_view_by_name(db, "va2"));
+    OK(ex(&s, "CREATE VIEW ca AS SELECT id FROM p"));
+    OK(ex(&s, "CREATE VIEW cb AS SELECT id FROM ca"));
+    OK(ex(&s, "CREATE VIEW cc AS SELECT id FROM cb"));
+    OK(ex(&s, "DROP VIEW ca, cc CASCADE")); /* the 23:3x review: the listed and the cascade's views one set (cc, cb, ca) */
+    CHECK(!imdb_view_by_name(db, "ca") && !imdb_view_by_name(db, "cb") && !imdb_view_by_name(db, "cc"));
+    OK(ex(&s, "BEGIN"));
+    CHECK(ex(&s, "DROP TABLE c1, c2") == IMDB_ERR_STATE && strstr(E->msg, "commits on its own")); /* DDL's rule in a block */
+    OK(ex(&s, "ROLLBACK"));
+    OK(ex(&s, "DROP INDEX IF EXISTS nosuch"));
+    OK(ex(&s, "DROP SEQUENCE IF EXISTS nosuch"));
+    OK(ex(&s, "DROP VIEW IF EXISTS nv1, nv2"));
+    OK(ex(&s, "CREATE VIEW w1 AS SELECT id FROM p"));
+    OK(ex(&s, "CREATE VIEW w2 AS SELECT id FROM w1"));
+    CHECK(ex(&s, "DROP VIEW w1") == IMDB_ERR_INVALID && strstr(E->msg, "view w2 names view w1"));
+    CHECK(ex(&s, "DROP VIEW w1, pv") == IMDB_ERR_INVALID && strstr(E->msg, "view w2")); /* w2 outside the list */
+    CHECK(imdb_view_by_name(db, "pv") != NULL); /* nothing dropped */
+    OK(ex(&s, "DROP VIEW w1, w2, pv")); /* w2 before w1 */
+    CHECK(!imdb_view_by_name(db, "w1") && !imdb_view_by_name(db, "w2") && !imdb_view_by_name(db, "pv"));
+    CHECK(ex(&s, "DROP TABLE p, c1 RETENTION 7 DAYS") == IMDB_ERR_UNSUPPORTED);
+    OK(ex(&s, "CREATE TABLE fz (id INT64 PRIMARY KEY) RETENTION FOREVER")); /* the 12:4x review: every rule before the first drop */
+    OK(ex(&s, "CREATE TABLE fy (id INT64 PRIMARY KEY)"));
+    uint64_t s4 = db->seq;
+    CHECK(ex(&s, "DROP TABLE fy, fz") == IMDB_ERR_INVALID && strstr(E->msg, "FOREVER"));
+    CHECK(db->seq == s4 && imdb_table_by_name(db, "fy") && imdb_table_by_name(db, "fz")); /* fy kept: nothing dropped */
+    char big[64 * 8 + 64];
+    size_t o = (size_t)snprintf(big, sizeof big, "DROP TABLE IF EXISTS x0");
+    for (int i = 1; i <= 64; i++) o += (size_t)snprintf(big + o, sizeof big - o, ", x%d", i);
+    CHECK(ex(&s, big) == IMDB_ERR_LIMIT); /* 65 names */
+    imdb_session_close(&s);
+    CHECK(imdb_close(db) == 0);
+    for (int fr = 0; fr < 2; fr++) { /* a reopen, then a full replay: the same catalog */
+        db = dopen(dir, fr == 1);
+        CHECK(db);
+        if (!db) return;
+        CHECK(!imdb_table_by_name(db, "a") && !imdb_table_by_name(db, "b") && !imdb_table_by_name(db, "d"));
+        CHECK(imdb_table_by_name(db, "c1") && imdb_table_by_name(db, "c2") && imdb_table_by_name(db, "p"));
+        CHECK(!imdb_view_by_name(db, "w1") && !imdb_view_by_name(db, "pv"));
+        CHECK(imdb_close(db) == 0);
+    }
+    CHECK(audit_ok(dir));
+}
+
 const test_case drop_tests[] = {
     {"drop_basics", t_drop_basics},
     {"drop_rules", t_drop_rules},
@@ -647,5 +860,7 @@ const test_case drop_tests[] = {
     {"drop_erase_subject", t_drop_erase_subject},
     {"drop_hostile", t_drop_hostile},
     {"drop_backup", t_drop_backup},
+    {"drop_lists", t_drop_lists},
+    {"drop_partial", t_drop_partial},
 };
 const size_t drop_ntests = sizeof drop_tests / sizeof *drop_tests;

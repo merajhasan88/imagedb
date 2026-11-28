@@ -88,6 +88,7 @@ static void t_parser_rejects(void)
 {
     const char *bad[] = {
         "SELECT * FROM t; DROP TABLE t",                  /* one statement per call */
+        "CREATE TABLE t (CONSTRAINT", "CREATE TABLE t (id INT64 PRIMARY KEY, CONSTRAINT", /* s89: a look ahead past the end */
         "SELECT * FROM \"t\"",                            /* no quoted identifiers */
         "SELECT * FROM t WHERE s = 'unterminated",
         "SELECT * FROM t WHERE id = 1.2.3",
@@ -1051,10 +1052,151 @@ static void t_random_nulls(void)
     imdb_close(db);
 }
 
+/* s89 (M5): block comments, nested as PostgreSQL's: skipped by the lexer, the splitters (a ; inside one no statement's
+ * end; every chunk size of a stream), the shape (never copied); a string's slash-star its text; unterminated and too deep refused;
+ * refused inside a stored text (a view's, a CHECK's, a generated column's: format 1's binders read none), taken beside it */
+static int bc_count(void *arg, const char *sql, size_t len)
+{
+    (void)sql, (void)len;
+    ++*(int *)arg;
+    return 0;
+}
+
+typedef struct { int n; char s[8][96]; } bc_list;
+static int bc_keep(void *arg, const char *sql, size_t len)
+{
+    bc_list *l = arg;
+    if (l->n < 8) snprintf(l->s[l->n], sizeof l->s[0], "%.*s", (int)len, sql);
+    l->n++;
+    return 0;
+}
+
+static void t_sql_block_comments(void)
+{
+    imdb_db *db = fresh();
+    CHECK(db);
+    if (!db) return;
+    imdb_result r;
+    CHECK(q("/* pavlo@cs.brown.edu */ SELECT 1 /* a ; b */ AS x", &r) == 0 && r.nrows == 1 && cell_i(&r, 0, 0) == 1);
+    if (!g_e.code) imdb_result_free(&r);
+    CHECK(q("SELECT 2 /* one /* two */ still one */ AS y", &r) == 0 && r.nrows == 1 && cell_i(&r, 0, 0) == 2);
+    if (!g_e.code) imdb_result_free(&r);
+    CHECK(q("SELECT '/* not a comment */' AS s", &r) == 0 && r.nrows == 1 && r.cells[0].v.len == 19);
+    if (!g_e.code) imdb_result_free(&r);
+    CHECK(run("SELECT 1 /* open") == IMDB_ERR_SYNTAX && strstr(g_e.msg, "unterminated"));
+    CHECK(run("SELECT 1 /* a /* b */") == IMDB_ERR_SYNTAX);
+    char deep[64 * 2 + 70 * 2 + 32];
+    size_t o = (size_t)snprintf(deep, sizeof deep, "SELECT 1 ");
+    for (int i = 0; i < 65; i++) o += (size_t)snprintf(deep + o, sizeof deep - o, "/*");
+    for (int i = 0; i < 65; i++) o += (size_t)snprintf(deep + o, sizeof deep - o, "*/");
+    CHECK(run(deep) == IMDB_ERR_LIMIT);
+    /* the splitters: a ; inside a comment ends nothing, at every chunk size of the stream */
+    static const char st[] = "SELECT 1; /* ; x; */ SELECT 2; -- ; \n /* /* ; */ ; */ SELECT 3;";
+    int n = 0;
+    imdb_err e = {0};
+    CHECK(imdb_split_statements(st, sizeof st - 1, bc_count, &n, &e) == 0 && n == 3);
+    bc_list want = {0};
+    CHECK(imdb_split_statements(st, sizeof st - 1, bc_keep, &want, &e) == 0 && want.n == 3);
+    for (size_t piece = 1; piece <= sizeof st - 1; piece++) { /* the CLI's reader: complete ones as the stream grows */
+        bc_list got = {0};
+        size_t base = 0, have = 0;
+        while (have < sizeof st - 1) {
+            have = have + piece < sizeof st - 1 ? have + piece : sizeof st - 1;
+            size_t used = 0;
+            CHECK(imdb_split_complete(st + base, have - base, bc_keep, &got, &used, &e) == 0);
+            base += used;
+        }
+        CHECK(imdb_split_statements(st + base, sizeof st - 1 - base, bc_keep, &got, &e) == 0); /* the stream's end */
+        bool same = got.n == want.n;
+        for (int i = 0; same && i < want.n; i++) same = !strcmp(got.s[i], want.s[i]);
+        if (!same) fprintf(stderr, "    piece %zu: %d statements\n", piece, got.n);
+        CHECK(same);
+    }
+    n = 0;
+    CHECK(imdb_split_statements("SELECT 1 /* open", 16, bc_count, &n, &e) == IMDB_ERR_SYNTAX);
+    char shape[200];
+    imdb_sql_shape("SELECT /* secret 42 */ a FROM t", 31, shape, sizeof shape);
+    CHECK(!strstr(shape, "secret") && strstr(shape, "SELECT"));
+    /* stored texts: refused inside, taken beside */
+    CHECK(run("CREATE VIEW w AS SELECT 1 /* c */ AS x") == IMDB_ERR_UNSUPPORTED);
+    RUN("CREATE VIEW w AS /* lead */ SELECT 1 AS x");
+    CHECK(run("CREATE TABLE ck (id INT64 PRIMARY KEY, c INT64 CHECK (c > /* x */ 0))") == IMDB_ERR_UNSUPPORTED);
+    RUN("CREATE TABLE ck (id INT64 PRIMARY KEY, c INT64 CHECK (c > 0) /* after */)");
+    CHECK(run("ALTER TABLE ck ADD CONSTRAINT k2 CHECK (c /* y */ < 9)") == IMDB_ERR_UNSUPPORTED);
+    CHECK(run("CREATE TABLE g (id INT64 PRIMARY KEY, a INT64, b INT64 GENERATED ALWAYS AS (a /* m */ + 1) STORED)") == IMDB_ERR_UNSUPPORTED);
+    imdb_close(db);
+}
+
+/* s89 (C, P1, P2, P7): PostgreSQL's current_schema(), current_database() and version() (constants; refused in a view: format
+ * 1's binders know none); CREATE TABLE's UNIQUE (a column's, a table's, a named one) as UNIQUE indexes after the table's
+ * commit, each its own, named t_a_key (t_a_key1 when held) or by the CONSTRAINT, enforced; a UNIQUE naming a column the
+ * table lacks refused with nothing committed; CONSTRAINT name PRIMARY KEY taken (the name not kept); an index's ASC taken
+ * and DESC refused by name; the indexes through a reopen */
+static void t_sql_parity_ddl(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_db *db = fresh();
+    CHECK(db);
+    if (!db) return;
+    imdb_result r;
+    CHECK(q("SELECT current_schema() AS s, current_database() AS d, version() AS v", &r) == 0 && r.nrows == 1);
+    if (!g_e.code) {
+        CHECK(r.cells[0].v.len == 6 && !memcmp(r.cells[0].v.s, "public", 6));
+        CHECK(r.cells[1].v.len == 7 && !memcmp(r.cells[1].v.s, "imagedb", 7));
+        CHECK(r.cells[2].v.len == 25 && !memcmp(r.cells[2].v.s, "PostgreSQL 14.0 (imagedb)", 25));
+        imdb_result_free(&r);
+    }
+    CHECK(run("SELECT version(1)") == IMDB_ERR_INVALID);
+    CHECK(run("CREATE VIEW cv AS SELECT current_schema() AS s") == IMDB_ERR_UNSUPPORTED);
+    CHECK(run("CREATE TABLE ck (id INT64 PRIMARY KEY, s TEXT CHECK (s <> version()))") == IMDB_ERR_INVALID && strstr(g_e.msg, "a CHECK calls")); /* its subset has none */
+    CHECK(run("CREATE TABLE gv (id INT64 PRIMARY KEY, v TEXT GENERATED ALWAYS AS (version()) STORED)") == IMDB_ERR_INVALID && strstr(g_e.msg, "a generation expression calls"));
+    uint64_t sq = db->seq; /* a sequence, the table and its index: the CREATE's commit, then the index's */
+    CHECK(q("CREATE TABLE us (id SERIAL PRIMARY KEY, name TEXT UNIQUE)", &r) == 0);
+    if (!g_e.code) {
+        CHECK(db->seq == sq + 2 && r.has_commit && r.commit == db->seq && imdb_index_find(db, "us_name_key", NULL));
+        imdb_result_free(&r);
+    }
+    RUN("INSERT INTO us (name) VALUES ('a')");
+    CHECK(run("INSERT INTO us (name) VALUES ('a')") == IMDB_ERR_CONSTRAINT);
+    RUN("CREATE TABLE u1 (id INT64 PRIMARY KEY, a TEXT UNIQUE, b INT64, c INT64, CONSTRAINT u1_bc UNIQUE (b, c), UNIQUE (c))");
+    CHECK(imdb_index_find(db, "u1_a_key", NULL) && imdb_index_find(db, "u1_bc", NULL) && imdb_index_find(db, "u1_c_key", NULL));
+    RUN("INSERT INTO u1 VALUES (1, 'x', 1, 1)");
+    CHECK(run("INSERT INTO u1 VALUES (2, 'x', 2, 2)") == IMDB_ERR_CONSTRAINT && strstr(g_e.msg, "u1_a_key"));
+    CHECK(run("INSERT INTO u1 VALUES (3, 'y', 2, 1)") == IMDB_ERR_CONSTRAINT && strstr(g_e.msg, "u1_c_key")); /* (b, c) new, c held */
+    RUN("CREATE INDEX u2_a_key ON u1 (b)"); /* a name the next table's default would take */
+    RUN("CREATE TABLE u2 (id INT64 PRIMARY KEY, a INT64 UNIQUE)");
+    CHECK(imdb_index_find(db, "u2_a_key1", NULL) != NULL);
+    uint64_t seq = db->seq;
+    CHECK(run("CREATE TABLE u3 (id INT64 PRIMARY KEY, z INT64 UNIQUE, CONSTRAINT x UNIQUE (nope))") == IMDB_ERR_INVALID);
+    CHECK(db->seq == seq && !imdb_table_by_name(db, "u3")); /* nothing committed */
+    seq = db->seq; /* every UNIQUE checked before the table commits (the 12:4x review) */
+    CHECK(run("CREATE TABLE u6 (id INT64 PRIMARY KEY, w DECIMAL(30,2) UNIQUE)") == IMDB_ERR_UNSUPPORTED);
+    CHECK(run("CREATE TABLE u6 (id INT64 PRIMARY KEY, a INT64, CONSTRAINT u1_bc UNIQUE (a))") == IMDB_ERR_INVALID && strstr(g_e.msg, "exists already"));
+    CHECK(run("CREATE TABLE u6 (id INT64 PRIMARY KEY, a INT64, b INT64, CONSTRAINT k UNIQUE (a), CONSTRAINT k UNIQUE (b))") == IMDB_ERR_INVALID);
+    CHECK(run("CREATE TABLE u6 (id INT64 PRIMARY KEY, a INT64 UNIQUE, UNIQUE (a, a))") == IMDB_ERR_INVALID);
+    CHECK(db->seq == seq && !imdb_table_by_name(db, "u6")); /* none committed */
+    RUN("CREATE TABLE u4 (id INT64, v INT64, CONSTRAINT pk_u4 PRIMARY KEY (id))");
+    CHECK(imdb_table_by_name(db, "u4") != NULL);
+    RUN("CREATE INDEX u4_v ON u4 (v ASC)");
+    CHECK(run("CREATE INDEX u4_w ON u4 (v DESC)") == IMDB_ERR_UNSUPPORTED);
+    RUN("BEGIN");
+    CHECK(run("CREATE TABLE u5 (id INT64 PRIMARY KEY, a INT64 UNIQUE)") != 0); /* DDL's rule in a block */
+    RUN("ROLLBACK");
+    imdb_session_close(&g_ss); /* (its currval, the SERIAL's nextval) */
+    imdb_close(db);
+    db = open_db(dir);
+    CHECK(db);
+    if (!db) return;
+    CHECK(imdb_index_find(db, "u1_a_key", NULL) && imdb_index_find(db, "u1_bc", NULL) && imdb_index_find(db, "u2_a_key1", NULL));
+    imdb_close(db);
+}
+
 const test_case sql_tests[] = {
     {"null_float_sql", t_null_float_sql},
     {"random_nulls", t_random_nulls},
     {"parser_accepts", t_parser_accepts},
+    {"sql_block_comments", t_sql_block_comments},
+    {"sql_parity_ddl", t_sql_parity_ddl},
     {"parser_rejects", t_parser_rejects},
     {"binding_exact", t_binding_exact},
     {"transactions_sql", t_transactions_sql},

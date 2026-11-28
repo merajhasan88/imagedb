@@ -122,6 +122,20 @@ int cli_copy_write(void *arg, const char *b, size_t n)
     return fwrite(b, 1, n, stdout) == n ? 0 : -1;
 }
 
+/* s89 (M5): past a block comment opening at s[i] (a slash and a star), nested as the lexer's; n when it never closes */
+static size_t past_block(const char *s, size_t n, size_t i)
+{
+    unsigned depth = 0;
+    while (i + 1 < n) {
+        if (s[i] == '/' && s[i + 1] == '*') depth++, i += 2;
+        else if (s[i] == '*' && s[i + 1] == '/') {
+            i += 2;
+            if (--depth == 0) return i;
+        } else i++;
+    }
+    return n;
+}
+
 /* the statement's first word is COPY (the cheap test before parsing it as one) */
 static bool starts_copy(const char *s, size_t n)
 {
@@ -130,6 +144,10 @@ static bool starts_copy(const char *s, size_t n)
         while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
         if (i + 1 < n && s[i] == '-' && s[i + 1] == '-') {
             while (i < n && s[i] != '\n') i++;
+            continue;
+        }
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') { /* s89 (M5): an ORM's leading comment */
+            i = past_block(s, n, i);
             continue;
         }
         break;
@@ -150,6 +168,18 @@ static int skip_rest_of_line(cli_src *s)
         }
         if (ch == '-' && src_need(s, 2) >= 2 && s->b[s->pos + 1] == '-') {
             while (src_need(s, 1) && s->b[s->pos] != '\n') s->pos++;
+            continue;
+        }
+        if (ch == '/' && src_need(s, 2) >= 2 && s->b[s->pos + 1] == '*') { /* s89 (M5): closed on this line, nested */
+            unsigned depth = 0;
+            for (;;) {
+                if (src_need(s, 2) < 2 || s->b[s->pos] == '\n') return s->err ? -1 : 1; /* (the line's data refused) */
+                if (s->b[s->pos] == '/' && s->b[s->pos + 1] == '*') depth++, s->pos += 2;
+                else if (s->b[s->pos] == '*' && s->b[s->pos + 1] == '/') {
+                    s->pos += 2;
+                    if (--depth == 0) break;
+                } else s->pos++;
+            }
             continue;
         }
         if (ch == '\r' && src_need(s, 2) >= 2 && s->b[s->pos + 1] == '\n') {
@@ -349,15 +379,25 @@ int cli_repl(cli_runner *rn)
             continue;
         }
         imdb_buf_put_str(&acc, line);
-        /* run once the buffer ends with ';' outside a string literal */
+        /* run once the buffer ends with ';' outside a string literal and a block comment (s89, M5: nested) */
         bool in_str = false, done = false;
+        unsigned depth = 0;
         for (size_t i = 0; i < acc.len; i++) {
-            if (acc.p[i] == '\'') in_str = !in_str;
-            if (!in_str && acc.p[i] == ';') done = true;
-            if (!in_str && acc.p[i] == '-' && i + 1 < acc.len && acc.p[i + 1] == '-')
+            char c = (char)acc.p[i];
+            bool two = i + 1 < acc.len;
+            if (depth) {
+                if (c == '*' && two && acc.p[i + 1] == '/') depth--, i++;
+                else if (c == '/' && two && acc.p[i + 1] == '*') depth++, i++;
+                continue;
+            }
+            if (c == '\'') in_str = !in_str;
+            if (in_str) continue;
+            if (c == ';') done = true;
+            else if (c == '/' && two && acc.p[i + 1] == '*') depth++, i++;
+            else if (c == '-' && two && acc.p[i + 1] == '-')
                 while (i < acc.len && acc.p[i] != '\n') i++;
         }
-        if (done && !in_str) {
+        if (done && !in_str && !depth) {
             cli_run_text(rn, (const char *)acc.p, acc.len);
             acc.len = 0;
         }

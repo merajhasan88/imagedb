@@ -2015,6 +2015,15 @@ static void index_lie(const char *dir, const char *kind)
         op.chk = &fc;
         op.nchk = 1;
         op.iname = NULL;
+    } else if (strcmp(kind, "check-comment") == 0) { /* s89 (M5): ADD CHECK forged to table 0 whose text holds a block comment
+                                                    * (every row passes it: only the text's form is wrong) */
+        static imdb_check fc = {.name = "forged_c", .len = 15, .text = "a > /* c */ -99"};
+        op.code = IMDB_OP_ALTER_TABLE;
+        op.table = db->t[0]->s.id;
+        op.akind = IMDB_ALTER_ADD_CHECK;
+        op.chk = &fc;
+        op.nchk = 1;
+        op.iname = NULL;
     } else if (strcmp(kind, "check-row") == 0) { /* F2b-1: an INSERT into the last table of a live row's values under a new INT64
                                                 * key, its column a -1 (the test's CHECK (a > 0) refuses it), its digest right */
         imdb_table *t = db->t[db->nt - 1];
@@ -2294,7 +2303,8 @@ static void index_lie(const char *dir, const char *kind)
         fputs("imdb-forge: index-lie DIR column | duplicate (needs an index) | drop-absent | unique-dup (needs a unique index) | "
               "pk-dup (a live row in the last table) | alter-view (ADD COLUMN k to table 0) | alter-not-null | "
               "alter-drop-indexed | date-range (a DATE column and an INT64 key in the last table) | varchar-long (a VARCHAR(n <= 200)) | alter-varchar-default | create-default-clock | alter-clock-type (a TEXT column in table 0) | seq-back | seq-drop-owned | "
-              "check-add (ADD CHECK forged: a > 100, to table 0) | check-row (a -1 in the last table's column a) | "
+              "check-add (ADD CHECK forged: a > 100, to table 0) | "
+              "check-comment (ADD CHECK forged of a text holding a block comment, to table 0) | check-row (a -1 in the last table's column a) | "
               "gen-row | gen-update (column w one past its expression in the last table) | "
               "fk-orphan (a child of no parent in the last table) | fk-delete (table 0's first live row) | "
               "fk-erase-other | fk-erase-named (that DELETE beside an ERASE of an ended version, or of the row itself) | erase-role-live |\n"
@@ -2379,6 +2389,24 @@ static void view_lie(const char *dir, const char *kind)
         d.text = text;
         d.text_len = (uint32_t)strlen(text);
         op.vdef = &d;
+    } else if ((strcmp(kind, "comment") == 0 || strcmp(kind, "version") == 0) && t->s.cols[0].type == IMDB_T_INT64) {
+        /* s89 (M5, C): a view text outside format 1's grammar, which the CREATE refuses at its door: a block comment in its
+         * body, or a call of version(); the re-bind of replay and VERIFY must refuse it too */
+        op.code = IMDB_OP_CREATE_VIEW;
+        d.id = db->nviews;
+        snprintf(d.name, sizeof d.name, "lie_%s", kind);
+        bool ver = strcmp(kind, "version") == 0;
+        snprintf(col.name, sizeof col.name, "%s", ver ? "v" : t->s.cols[0].name);
+        if (ver) col.type = IMDB_T_TEXT;
+        d.ncols = 1;
+        d.cols = &col;
+        d.ndeps = !ver;
+        d.deps = &dep;
+        if (ver) snprintf(text, sizeof text, "SELECT version() AS v");
+        else snprintf(text, sizeof text, "SELECT /* c */ %s FROM %s", t->s.cols[0].name, t->s.name);
+        d.text = text;
+        d.text_len = (uint32_t)strlen(text);
+        op.vdef = &d;
     } else if (strcmp(kind, "catalog") == 0) { /* E4: a view reading a catalog view, which no view may */
         op.code = IMDB_OP_CREATE_VIEW;
         d.id = db->nviews;
@@ -2396,7 +2424,7 @@ static void view_lie(const char *dir, const char *kind)
         op.code = IMDB_OP_DROP_VIEW;
         op.view = 0;
     } else {
-        fputs("imdb-forge: view-lie DIR drop-table | name | deps | type (table 0's first column INT64) | drop-named (two views) | catalog | public | bare\n", stderr);
+        fputs("imdb-forge: view-lie DIR drop-table | name | deps | type (table 0's first column INT64) | drop-named (two views) | catalog | public | bare | comment | version\n", stderr);
         exit(1);
     }
     append_commit(dir, db, &op, 1, &sg, NULL);

@@ -269,8 +269,8 @@ static void t_view_refusals(void)
     REFUSED("UPDATE t SET g = 1 FROM v WHERE t.id = v.id", "a view: a later step");
     REFUSED("SELECT id FROM v AS OF 3", "AS OF with a view");
     REFUSED("DROP VIEW nosuch", "no view nosuch");
-    REFUSED("DROP VIEW t", "no view t");
-    REFUSED("DROP TABLE v", "no table v");
+    REFUSED("DROP VIEW t", "\"t\" is not a view: DROP TABLE drops it"); /* s89 (M4): PostgreSQL's refusal (s89/pgdrop.out) */
+    REFUSED("DROP TABLE v", "\"v\" is not a table: DROP VIEW drops it");
     CHECK(run("BEGIN") == 0);
     REFUSED("CREATE VIEW w AS SELECT id FROM t", "CREATE VIEW commits on its own");
     REFUSED("DROP VIEW v", "DROP VIEW commits on its own");

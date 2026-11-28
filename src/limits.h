@@ -11,6 +11,8 @@
 
 #define IMDB_MAX_IDENT          63u          /* identifier bytes (no NUL)            */
 #define IMDB_MAX_COLS           64u          /* user columns per table               */
+#define IMDB_MAX_DROP_NAMES     64u          /* s89 (M4): DROP TABLE or VIEW a, b, ...: the names one statement drops */
+#define IMDB_MAX_COMMENT_DEPTH  64u          /* s89 (M5): a block comment's nesting (PostgreSQL nests them) */
 #define IMDB_MAX_TABLES         1024u        /* tables per database                  */
 #define IMDB_MAX_TEXT           65535u       /* bytes in one TEXT value              */
 #define IMDB_MAX_ROW            (1u << 20)   /* canonical row bytes                  */

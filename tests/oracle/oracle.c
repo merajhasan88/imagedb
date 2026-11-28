@@ -4198,6 +4198,8 @@ static void reset_all(unsigned seed)
             snprintf(e->dir, sizeof e->dir, "%s/imagedb-%u", g_root, seed);
             nftw(e->dir, rm_entry, 16, FTW_DEPTH | FTW_PHYS);
             imdb_up(e, true);
+            must(e, "DROP VIEW IF EXISTS vu, vt"); /* s89 (M4): the others' setup, as lists (a new directory: each skipped) */
+            must(e, "DROP TABLE IF EXISTS u, t");
         } else if (d == D_SQLITE) {
             if (e->lite) sqlite3_close(e->lite);
             if (sqlite3_open(":memory:", &e->lite) != SQLITE_OK) exit(2);
@@ -4896,7 +4898,7 @@ static int bytes_battery(unsigned seed)
     for (int d = 0; d < ND; d++) {
         eng *e = &g_eng[d];
         if (!e->on) continue;
-        if ((d != D_IMDB && bx_exec(seed, d, "DROP TABLE IF EXISTS x")) || bx_exec(seed, d, DDL[d])) return -1;
+        if (bx_exec(seed, d, "DROP TABLE IF EXISTS x") || bx_exec(seed, d, DDL[d])) return -1;
         sb ins = {0};
         sb_str(&ins, "INSERT INTO x VALUES ");
         for (int i = 0; i < nrow; i++) {
@@ -5090,7 +5092,7 @@ static int dec38_battery(unsigned seed)
         "CREATE TABLE y (id BIGINT NOT NULL PRIMARY KEY, d DECIMAL(38,10), e DECIMAL(30,0))"};
     for (int d = 0; d < ND; d++) {
         if (!g_eng[d].on || d == D_SQLITE) continue;
-        if ((d != D_IMDB && bx_exec(seed, d, "DROP TABLE IF EXISTS y")) || bx_exec(seed, d, DDL[d])) return -1;
+        if (bx_exec(seed, d, "DROP TABLE IF EXISTS y") || bx_exec(seed, d, DDL[d])) return -1;
         sb ins = {0};
         sb_str(&ins, "INSERT INTO y VALUES ");
         for (int i = 0; i < nrow; i++) {
@@ -5317,7 +5319,7 @@ static int iv_battery(unsigned seed)
                                         "", "", ""};
     for (int d = 0; d < ND; d++) {
         if (!g_eng[d].on || (d != D_IMDB && d != D_PG)) continue;
-        if ((d != D_IMDB && bx_exec(seed, d, "DROP TABLE IF EXISTS x2")) || bx_exec(seed, d, DDL[d])) return -1;
+        if (bx_exec(seed, d, "DROP TABLE IF EXISTS x2") || bx_exec(seed, d, DDL[d])) return -1;
         sb ins = {0};
         sb_str(&ins, "INSERT INTO x2 VALUES ");
         for (int i = 0; i < nrow; i++) {
@@ -5470,7 +5472,7 @@ static int iv_battery(unsigned seed)
                                                  "CREATE TABLE x2u (id BIGINT NOT NULL PRIMARY KEY, ts DATETIME2(6))"};
             for (int d = 0; d < ND; d++) {
                 if (!g_eng[d].on || d == D_SQLITE) continue;
-                if ((d != D_IMDB && bx_exec(seed, d, "DROP TABLE IF EXISTS x2u")) || bx_exec(seed, d, UDDL[d])) return -1;
+                if (bx_exec(seed, d, "DROP TABLE IF EXISTS x2u") || bx_exec(seed, d, UDDL[d])) return -1;
                 sb ins = {0};
                 sb_str(&ins, "INSERT INTO x2u VALUES ");
                 for (int i = 0; i < nrow; i++) {

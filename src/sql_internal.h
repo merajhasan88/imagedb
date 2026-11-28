@@ -12,6 +12,7 @@ enum {
 
 typedef struct sql_tok {
     uint8_t kind;
+    uint8_t bc;              /* s89 (M5): a block comment between the token before it and this one */
     uint32_t off, len;       /* span in the statement text */
 } sql_tok;
 
@@ -72,7 +73,8 @@ enum { FN_ABS = 1, FN_SIGN, FN_ROUND, FN_CEIL, FN_FLOOR, FN_MOD, FN_LENGTH, FN_S
        FN_NOW, FN_LOCALTIMESTAMP, FN_CURRENT_DATE, FN_LOCALTIME, /* F2a: the clock (the transaction's start) */
        FN_NEXTVAL, FN_CURRVAL, FN_SETVAL, FN_LASTVAL, /* F2a-2: sequences (a statement calling nextval or setval writes) */
        FN_GEN_RANDOM_UUID, /* F3d: a version-4 UUID drawn at each call (a statement calling it runs one plan) */
-       FN_OCTET_LENGTH }; /* F3d: a TEXT's or a BYTEA's bytes */
+       FN_OCTET_LENGTH, /* F3d: a TEXT's or a BYTEA's bytes */
+       FN_CURRENT_SCHEMA, FN_CURRENT_DATABASE, FN_VERSION }; /* s89 (C): PostgreSQL's, a constant each (never in stored text) */
 
 /* col op a (BETWEEN: a AND b), today's form, whose literals bind to the column (an index may serve it); or with lx a
  * residual: a boolean tree (1c), tested on every row that passed the bound conjuncts, kept when TRUE */
@@ -160,6 +162,14 @@ typedef struct sql_fkdef {
     uint8_t ncols, npcols, on_delete, on_update;
     char cols[IMDB_MAX_KEY_COLS][IMDB_MAX_IDENT + 1], pcols[IMDB_MAX_KEY_COLS][IMDB_MAX_IDENT + 1];
 } sql_fkdef;
+
+/* s89 (P1): a CREATE TABLE's UNIQUE constraint (a column's, or a table's UNIQUE (a, b, ...)): a UNIQUE index made after the
+ * table's commit, named by its CONSTRAINT or PostgreSQL's t_a_b_key */
+typedef struct sql_uniq {
+    char name[IMDB_MAX_IDENT + 1];
+    uint8_t ncols;
+    char cols[IMDB_MAX_INDEX_COLS][IMDB_MAX_IDENT + 1];
+} sql_uniq;
 
 typedef struct sql_stmt {
     uint8_t kind;
@@ -272,6 +282,8 @@ typedef struct sql_stmt {
     sql_seqopt seqopt;                          /* F2a-2: CREATE SEQUENCE's (its name in table) */
     bool seq_write;                             /* F2a-2: it calls nextval or setval: a write, its commit the marks */
     bool rand_call;                             /* F3d: it calls gen_random_uuid: one plan runs (two would draw twice) */
+    bool s89_call;                              /* s89 (C): it calls current_schema, current_database or version: never in a view */
+    bool bcomment;                              /* s89 (M5): a block comment anywhere in its text (a stored text holds none) */
     uint8_t overriding;                         /* F2a-2: INSERT ... OVERRIDING SYSTEM VALUE (1), USER VALUE (2) */
     bool default_values;                        /* F2a-2: INSERT ... DEFAULT VALUES */
     uint8_t nchecks;                            /* F2b-1: CREATE TABLE's CHECKs in order (ALTER TABLE ... ADD CHECK: one): each its
@@ -290,6 +302,11 @@ typedef struct sql_stmt {
     char (*ctname)[IMDB_MAX_IDENT + 1];         /* F3g: CREATE TABLE's (and ADD COLUMN's, at 0) ENUM columns' type names by
                                                    position, allocated (IMDB_MAX_COLS) at the first one; NULL: none */
     bool if_exists, if_not_exists;              /* F3g: DROP TYPE IF EXISTS; ALTER TYPE ... ADD VALUE IF NOT EXISTS */
+    char (*dnames)[IMDB_MAX_IDENT + 1];         /* s89 (M4): DROP TABLE or VIEW's names, a list's (NULL: st->table alone) */
+    uint8_t ndrop;                              /* their count */
+    bool drop_cascade;                          /* CASCADE: taken where nothing outside the list depends */
+    sql_uniq *uniq;                             /* s89 (P1): CREATE TABLE's UNIQUE constraints (allocated) */
+    uint8_t nuniq;
     /* L: a role statement's attributes named (rattr_set) and their values, its options counted, PASSWORD (rpw 0 none,
      * 1 NULL, 2 rpw_lit), CREATE USER (ruser), RENAME TO (rrename, rnew); GRANT and REVOKE: the privileges (gprivs, 0:
      * a membership; gall: ALL), the objects or the roles granted (gobj) and the grantees or members (gto), each list

@@ -538,6 +538,7 @@ PFV=$WORK/fv; "$BIN" init "$PFV" >/dev/null
   -c "INSERT INTO z VALUES (1, 2, 'x'), (2, 5, NULL);" >/dev/null
 "$BIN" verify "$PFV" >/dev/null && "$AUD" verify "$PFV" >/dev/null || fail "the honest directory must verify"
 cp -r "$PFV" "$WORK/fw"
+cp -r "$PFV" "$WORK/fw.honest"
 "$FORGE" index-lie "$PFV" check-row
 must_fail "violates check constraint z_a_check" "$BIN" verify "$PFV"   # the open's replay refuses it
 must_fail "violates CHECK z_a_check" "$AUD" verify "$PFV"
@@ -545,6 +546,10 @@ PFW=$WORK/fw
 "$FORGE" index-lie "$PFW" check-add
 must_fail "check constraint forged of table z is violated by some row" "$BIN" verify "$PFW"
 must_fail "ADD CHECK forged of table z, which a live row violates" "$AUD" verify "$PFW"
+PCM=$WORK/fcm; cp -r "$PFW.honest" "$PCM" # s89 (M5): a signed ADD CHECK whose text holds a block comment (every row passes it)
+"$FORGE" index-lie "$PCM" check-comment
+must_fail "holds no /* */ comment" "$BIN" verify "$PCM"
+must_fail "CHECK" "$AUD" verify "$PCM"
 PFX=$WORK/fx; "$BIN" init "$PFX" >/dev/null
 "$BIN" sql "$PFX" --nosync -c "CREATE TABLE z (id INT64 PRIMARY KEY, a INT64 CHECK (a > 0));" \
   -c "INSERT INTO z VALUES (1, 2);" -c "CHECKPOINT;" >/dev/null
@@ -767,6 +772,15 @@ done
 echo "   VA a table dropped under a view, VB a view named as a table, VC a view dropped under another: both refuse;
    VD a view whose dependencies omit what its text reads, VE one whose column it types otherwise: the engine's
    re-bind and the auditor's own binder (P2 S7b) refuse both (design.md §5, Views)"
+for kind in comment version; do # s89 (M5, C): a view's text holding a block comment, or calling version()
+  PV=$WORK/view-$kind; make_vdb "$PV"
+  "$FORGE" view-lie "$PV" "$kind"
+  case $kind in comment) we="holds no /* */ comment" ;; version) we="calls no current_schema, current_database or version" ;; esac
+  must_fail "$we" "$BIN" verify "$PV"
+  must_fail "view lie_$kind: its text does not bind" "$AUD" verify "$PV"
+done
+echo "   VG (s89) a signed CREATE VIEW whose text holds a block comment, VH one calling version(): outside format 1's grammar
+   for a view (the CREATE refuses both at its door), refused by the engine's re-bind by name and by the auditor's binder"
 for kind in catalog public bare; do
   PV=$WORK/view-$kind; make_vdb "$PV"
   "$FORGE" view-lie "$PV" "$kind"

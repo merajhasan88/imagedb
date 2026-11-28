@@ -699,6 +699,9 @@ imdb_table *imdb_index_find(const imdb_db *db, const char *name, uint32_t *pos);
 /* a definition's own rules, whatever its table: a name, known flags, 1..IMDB_MAX_INDEX_COLS
  * distinct columns of s, none a DECIMAL past 18 digits (F3e: D25) (the decoders' strictness and CREATE INDEX share it) */
 bool imdb_index_def_ok(const imdb_index_def *d, const imdb_schema *s);
+/* s89 (P1): CREATE INDEX's rules for d over schema s (its name's form and that no index holds it, each column's type, the
+ * definition), the one function deciding: imdb_create_index's, and CREATE TABLE ... UNIQUE's before the table commits */
+int imdb_index_check(const imdb_db *db, const imdb_schema *s, const imdb_index_def *d, imdb_err *e);
 /* adds or removes a definition, kept sorted by name (shared by the commit path and replay) */
 int imdb_index_add(imdb_table *t, const imdb_index_def *d, imdb_err *e);
 void imdb_index_remove(imdb_table *t, uint32_t pos);
@@ -730,6 +733,11 @@ imdb_table *imdb_table_at(imdb_db *db, const char *name, uint64_t snap);
  * DROP TABLE t RETENTION r), and a table kept FOREVER needs one, so its history can expire. The commit ends every
  * live version and makes the table a tombstone (imdb_table_drop_install, after its frame is durable) */
 int imdb_drop_table(imdb_db *db, imdb_table *t, uint64_t retention_us, imdb_err *e);
+/* s89 (M4): DROP TABLE's rules for t alone (dropped already; RESTRICT by a view, and by a FOREIGN KEY of a live table whose id
+ * skip lacks; the retention's), the one function deciding, asked of every listed table before a list's first drop and by
+ * imdb_drop_table; restrict_deps false: CASCADE's (its dependents dropped first: no view's or FOREIGN KEY's refusal) */
+int imdb_drop_table_check(const imdb_db *db, const imdb_table *t, uint64_t retention_us, const uint32_t *skip, uint32_t nskip,
+                          bool restrict_deps, imdb_err *e);
 /* ALTER TABLE (F1, op 22), alone in its transaction: proto's akind and payload (acol and adef, apos, aname), checked
  * against the table now; the next schema version from the commit */
 int imdb_alter_table(imdb_db *db, imdb_table *t, const imdb_op *proto, imdb_err *e);

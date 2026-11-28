@@ -745,7 +745,8 @@ static const char *fn_name(uint8_t fn)
                                     "LOWER",  "UPPER", "REPLACE", "||",     "DATE_TRUNC", "TIMEZONE", "NOW",
                                     "LOCALTIMESTAMP", "CURRENT_DATE", "LOCALTIME", /* F2a */
                                     "NEXTVAL", "CURRVAL", "SETVAL", "LASTVAL", /* F2a-2 */
-                                    "GEN_RANDOM_UUID", "OCTET_LENGTH"}; /* F3d */
+                                    "GEN_RANDOM_UUID", "OCTET_LENGTH", /* F3d */
+                                    "CURRENT_SCHEMA", "CURRENT_DATABASE", "VERSION"}; /* s89 (C) */
     return fn < sizeof n / sizeof *n ? n[fn] : "?";
 }
 
@@ -789,6 +790,12 @@ int imdb_x_fn_type(uint8_t fn, uint8_t nargs, const uint8_t *ta, const uint8_t *
     case FN_GEN_RANDOM_UUID: /* F3d */
         if (fn_args(fn, nargs, 0, 0, e)) return e->code;
         *rt = IMDB_T_UUID;
+        return IMDB_OK;
+    case FN_CURRENT_SCHEMA: /* s89 (C): PostgreSQL's, a constant: the one schema, the one database, its version */
+    case FN_CURRENT_DATABASE:
+    case FN_VERSION:
+        if (fn_args(fn, nargs, 0, 0, e)) return e->code;
+        *rt = IMDB_T_TEXT;
         return IMDB_OK;
     case FN_OCTET_LENGTH: /* F3d: bytes, of a TEXT or a BYTEA */
         if (fn_args(fn, nargs, 1, 1, e)) return e->code;
@@ -985,6 +992,17 @@ static int fn_eval(uint8_t fn, const imdb_xval *a, uint8_t nargs, uint8_t rt, ui
     case FN_LASTVAL:
         if (!env || !env->seqfn) return imdb_fail(e, IMDB_ERR_STATE, "%s outside a statement's run", fn_name(fn));
         return env->seqfn(env->ctx, fn, a, nargs, out, e);
+    /* s89 (C): public (the one schema: E4's catalog views), imagedb (the one database), the front end's server_version */
+    case FN_CURRENT_SCHEMA:
+    case FN_CURRENT_DATABASE:
+    case FN_VERSION: {
+        const char *c = fn == FN_CURRENT_SCHEMA ? "public" : fn == FN_CURRENT_DATABASE ? "imagedb" : "PostgreSQL 14.0 (imagedb)";
+        size_t cl = strlen(c);
+        uint8_t *p = x_text(env, (uint32_t)cl, out, e);
+        if (!p) return e->code;
+        memcpy(p, c, cl);
+        return IMDB_OK;
+    }
     case FN_GEN_RANDOM_UUID: { /* F3d: 16 bytes from the engine's random source, RFC 9562's version 4 */
         uint8_t *p = x_text(env, IMDB_UUID_LEN, out, e);
         if (!p || imdb_uuid_v4(p, e)) return e->code;

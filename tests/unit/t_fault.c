@@ -699,7 +699,7 @@ static void layer_rec(const char *dir)
 enum {
     VIOL_FAILSTOP = 3, VIOL_OPEN = 4, VIOL_PINNED = 5, VIOL_INDEX = 7, VIOL_ORDERED = 8, VIOL_JOIN = 9,
     VIOL_LEAK = 10, VIOL_FILL = 11, VIOL_PUTBACK = 12, VIOL_EXPIRE = 13, VIOL_RETIRE = 14, VIOL_VIEW = 15, VIOL_ALTER = 16,
-    VIOL_GROUP = 17
+    VIOL_GROUP = 17, VIOL_DDL = 18
 };
 
 typedef struct fscen {
@@ -1244,7 +1244,53 @@ static int run_view(const char *run)
 }
 
 
-/* P2 F1: ALTER TABLE (op 22) crashed at every point: a NOT NULL column added with its DEFAULT, a TEXT one, a row that
+/* s89 (M4, P1): statements that commit as they go, crashed at every point: a CREATE TABLE with two UNIQUEs (the table's
+ * commit, then each index's), rows both indexes take, a child table, and a DROP TABLE of a list (the child's commit, then
+ * the parent's), and its CASCADE (a view and a third table's FOREIGN KEY first): every state the log's prefix (the framework's reopen, VERIFY and the auditor), an earlier commit of a
+ * statement standing when a later one is lost, acknowledged at each statement's end */
+static int run_ddl_multi(const char *run)
+{
+    imdb_open_opts o = {.sync = 1};
+    imdb_db *db = NULL;
+    imdb_err e = {0};
+    if (imdb_open(dir_in(run, "p"), &o, &db, &e)) return 0;
+    db->warning[0] = 0;
+    imdb_session s;
+    imdb_session_init(&s, db);
+    static const char *const q[] = {
+        "CREATE TABLE m1 (id INT64 PRIMARY KEY, a INT64 UNIQUE, b INT64, c INT64, UNIQUE (b, c))",
+        "INSERT INTO m1 VALUES (1, 10, 1, 1), (2, 20, 1, 2)",
+        "CREATE TABLE m2 (id INT64 PRIMARY KEY, m1_id INT64 REFERENCES m1 (id))",
+        "INSERT INTO m2 VALUES (7, 1)",
+        "CREATE VIEW mv AS SELECT id FROM m1",
+        "CREATE TABLE m3 (id INT64 PRIMARY KEY, m1_id INT64 REFERENCES m1 (id))",
+        "DROP TABLE IF EXISTS m1, m2, nosuch CASCADE", /* mv, m3's FOREIGN KEY, then m2 and m1: a commit each */
+    };
+    int v = 0;
+    size_t done = 0;
+    for (size_t i = 0; i < sizeof q / sizeof *q && !v; i++) {
+        imdb_result r;
+        imdb_err_clear(&e);
+        if (imdb_exec_one(&s, q[i], strlen(q[i]), NULL, 0, &r, &e)) {
+            v = after_error(db);
+            break;
+        }
+        imdb_result_free(&r);
+        ack(db);
+        done++;
+    }
+    /* not vacuous: a run nothing faulted made both tables and m1's two indexes, then dropped both */
+    if (!v && done == sizeof q / sizeof *q && !db->warning[0] && !db->failed &&
+        (imdb_table_by_name(db, "m1") || imdb_table_by_name(db, "m2") || imdb_index_find(db, "m1_a_key", NULL) ||
+         imdb_view_by_name(db, "mv") || !imdb_table_by_name(db, "m3") || imdb_table_by_name(db, "m3")->hist.nfk))
+        v = VIOL_DDL;
+    imdb_session_close(&s);
+    imdb_close(db);
+    return v;
+}
+
+/* P2 F1: ALTER TABLE (op 22) crashed at every point
+: a NOT NULL column added with its DEFAULT, a TEXT one, a row that
  * leaves both out, a rename, CHECKPOINTs between (segments of each version, the manifest's schema history); F1 stage 4:
  * a column dropped before the others, a SET DEFAULT, a row taking it, a SET NOT NULL, and a CHECKPOINT whose memtable
  * holds rows from both sides of the drop (a segment of each version); F2a: a table of CREATE DEFAULTs (op 23) and a
@@ -3200,6 +3246,7 @@ static const fscen kScen[] = {
     {"iceberg", setup_txns, run_iceberg, false, NULL, NULL, false, false, false}, /* F5c */
     {"group", setup_txns, run_group, false, NULL, NULL, false, false, true}, /* group commit: deferred, strict */
     {"group_anchored", setup_txns, run_group, false, NULL, NULL, true, false, true}, /* and its anchor: never past a sync */
+    {"ddl_multi", setup_txns, run_ddl_multi, false, NULL, NULL, false, false, false}, /* s89 (M4, P1) */
 };
 
 static void t_fault_commits(void) { fault_scenario(&kScen[0]); }
@@ -3241,6 +3288,7 @@ static void t_fault_erase_role(void) { fault_scenario(&kScen[35]); }
 static void t_fault_iceberg(void) { fault_scenario(&kScen[36]); }
 static void t_fault_group(void) { fault_scenario(&kScen[37]); }
 static void t_fault_group_anchored(void) { fault_scenario(&kScen[38]); }
+static void t_fault_ddl_multi(void) { fault_scenario(&kScen[39]); }
 
 const test_case fault_tests[] = {
     {"fault_commits", t_fault_commits},     {"fault_nosync", t_fault_nosync}, {"fault_checkpoint", t_fault_checkpoint},
@@ -3277,5 +3325,6 @@ const test_case fault_tests[] = {
     {"fault_iceberg", t_fault_iceberg},       /* F5c */
     {"fault_group", t_fault_group},           /* group commit */
     {"fault_group_anchored", t_fault_group_anchored}, /* group commit with the external anchor */
+    {"fault_ddl_multi", t_fault_ddl_multi},     /* s89 (M4, P1): statements that commit as they go */
 };
 const size_t fault_ntests = sizeof fault_tests / sizeof *fault_tests;

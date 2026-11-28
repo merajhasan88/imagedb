@@ -2893,16 +2893,22 @@ int imdb_alter_table(imdb_db *db, imdb_table *t, const imdb_op *proto, imdb_err 
     return IMDB_OK;
 }
 
-int imdb_drop_table(imdb_db *db, imdb_table *t, uint64_t retention_us, imdb_err *e)
+int imdb_drop_table_check(const imdb_db *db, const imdb_table *t, uint64_t retention_us, const uint32_t *skip, uint32_t nskip,
+                          bool restrict_deps, imdb_err *e)
 {
-    if (!db->in_txn) return imdb_fail(e, IMDB_ERR_STATE, "no transaction");
-    if (db->ntx || db->ntxseq) return imdb_fail(e, IMDB_ERR_STATE, "DROP TABLE commits on its own");
     if (t->dropped_at) return imdb_fail(e, IMDB_ERR_NOTFOUND, "table %s was dropped already", t->s.name);
-    const imdb_view *dv = imdb_view_dependent(db, IMDB_VIEWDEP_TABLE, t->s.id); /* P2 S7: PostgreSQL's RESTRICT */
+    const imdb_view *dv = restrict_deps ? imdb_view_dependent(db, IMDB_VIEWDEP_TABLE, t->s.id) : NULL; /* P2 S7: PostgreSQL's RESTRICT */
     if (dv) return imdb_fail(e, IMDB_ERR_INVALID, "view %s names table %s: drop it first", dv->name, t->s.name);
-    const char *fkn = NULL; /* F2b-2: RESTRICT, as a view's */
-    if (imdb_fk_referenced(db, t->s.id, &fkn))
-        return imdb_fail(e, IMDB_ERR_INVALID, "foreign key %s references table %s: drop it first", fkn, t->s.name);
+    for (uint32_t ci = 0; restrict_deps && ci < db->nt; ci++) { /* F2b-2: RESTRICT, as a view's; s89 (M4): a listed child apart */
+        const imdb_table *c = db->t[ci];
+        if (!c || c->dropped_at || c->s.id == t->s.id) continue; /* a self-reference goes with its table */
+        bool listed = false;
+        for (uint32_t j = 0; j < nskip; j++) listed |= skip[j] == c->s.id;
+        if (listed) continue;
+        for (uint16_t i = 0; i < c->hist.nfk; i++)
+            if (c->hist.fk[i].parent == t->s.id)
+                return imdb_fail(e, IMDB_ERR_INVALID, "foreign key %s references table %s: drop it first", c->hist.fk[i].name, t->s.name);
+    }
     if (retention_us && !imdb_retention_ok(retention_us))
         return imdb_fail(e, IMDB_ERR_INVALID, "RETENTION is a second to a century, or FOREVER");
     uint64_t r = retention_us ? retention_us : t->retention_us;
@@ -2911,6 +2917,14 @@ int imdb_drop_table(imdb_db *db, imdb_table *t, uint64_t retention_us, imdb_err 
                          "table %s keeps its history FOREVER: give the drop a retention (DROP TABLE %s RETENTION 30 "
                          "DAYS) so its history can expire",
                          t->s.name, t->s.name);
+    return IMDB_OK;
+}
+
+int imdb_drop_table(imdb_db *db, imdb_table *t, uint64_t retention_us, imdb_err *e)
+{
+    if (!db->in_txn) return imdb_fail(e, IMDB_ERR_STATE, "no transaction");
+    if (db->ntx || db->ntxseq) return imdb_fail(e, IMDB_ERR_STATE, "DROP TABLE commits on its own");
+    if (imdb_drop_table_check(db, t, retention_us, NULL, 0, true, e)) return e->code;
     if (retention_us && imdb_set_retention(db, t, retention_us, e)) return e->code;
     imdb_op *op = tx_push(db, e);
     if (!op) {
@@ -4359,25 +4373,31 @@ static imdb_index_def op_def(const imdb_op *o)
     return d;
 }
 
-int imdb_create_index(imdb_db *db, imdb_table *t, const imdb_index_def *d, imdb_err *e)
+int imdb_index_check(const imdb_db *db, const imdb_schema *s, const imdb_index_def *d, imdb_err *e)
 {
-    if (!db->in_txn) return imdb_fail(e, IMDB_ERR_STATE, "no transaction");
-    if (db->ntx || db->ntxseq) return imdb_fail(e, IMDB_ERR_STATE, "CREATE INDEX commits on its own");
     size_t n = strlen(d->name);
     if (!imdb_ident_valid(d->name, n)) return imdb_fail(e, IMDB_ERR_INVALID, "invalid index name");
     for (size_t i = 0; i < n; i++)
         if (d->name[i] >= 'A' && d->name[i] <= 'Z') return imdb_fail(e, IMDB_ERR_INVALID, "index name not folded to lowercase");
     for (uint8_t i = 0; i < d->ncols && i < IMDB_MAX_INDEX_COLS; i++) /* F3e: its own words (D25), not yet */
-        if (d->cols[i] < t->s.ncols && t->s.cols[d->cols[i]].type == IMDB_T_DECIMAL && imdb_dec_wide(t->s.cols[d->cols[i]].precision))
+        if (d->cols[i] < s->ncols && s->cols[d->cols[i]].type == IMDB_T_DECIMAL && imdb_dec_wide(s->cols[d->cols[i]].precision))
             return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "an index on %s, a DECIMAL of more than 18 digits: not yet",
-                             t->s.cols[d->cols[i]].name);
+                             s->cols[d->cols[i]].name);
     for (uint8_t i = 0; i < d->ncols && i < IMDB_MAX_INDEX_COLS; i++) /* F3f: an INTERVAL's order is its span (D26) */
-        if (d->cols[i] < t->s.ncols && t->s.cols[d->cols[i]].type == IMDB_T_INTERVAL)
-            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "an index on %s, an INTERVAL: not yet", t->s.cols[d->cols[i]].name);
-    if (!imdb_index_def_ok(d, &t->s))
+        if (d->cols[i] < s->ncols && s->cols[d->cols[i]].type == IMDB_T_INTERVAL)
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "an index on %s, an INTERVAL: not yet", s->cols[d->cols[i]].name);
+    if (!imdb_index_def_ok(d, s))
         return imdb_fail(e, IMDB_ERR_INVALID, "an index takes 1 to %u distinct columns of table %s", IMDB_MAX_INDEX_COLS,
-                         t->s.name);
+                         s->name);
     if (imdb_index_find(db, d->name, NULL)) return imdb_fail(e, IMDB_ERR_INVALID, "index %s exists already", d->name);
+    return IMDB_OK;
+}
+
+int imdb_create_index(imdb_db *db, imdb_table *t, const imdb_index_def *d, imdb_err *e)
+{
+    if (!db->in_txn) return imdb_fail(e, IMDB_ERR_STATE, "no transaction");
+    if (db->ntx || db->ntxseq) return imdb_fail(e, IMDB_ERR_STATE, "CREATE INDEX commits on its own");
+    if (imdb_index_check(db, &t->s, d, e)) return e->code;
     if (imdb_index_add(t, d, e)) return e->code;
     uint32_t at = 0;
     imdb_index_find(db, d->name, &at);

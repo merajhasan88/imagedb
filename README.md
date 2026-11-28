@@ -150,6 +150,18 @@ transaction, and a transaction that wrote or locked rows of the table can then
 only roll back. `SHOW TABLES` lists a dropped table with the commit that
 dropped it (`dropped_at`); ERASE SUBJECT still reaches its history.
 
+`DROP TABLE [IF EXISTS] a, b, ... [CASCADE | RESTRICT]` and `DROP VIEW` of a list (64 names at most) answer as
+PostgreSQL 14's: under IF EXISTS a missing name is skipped (PostgreSQL's NOTICE is not sent), another kind's name
+is refused even so (`"v" is not a table: DROP VIEW drops it`), a name twice is dropped once, and a list is dropped
+children first, a view or FOREIGN KEY among the list itself no obstacle (a cycle of FOREIGN KEYs refused). CASCADE
+drops first every view naming a listed table or view (and the views naming those) and every FOREIGN KEY of an
+unlisted table referencing a listed one; the child table stays. DROP INDEX, DROP SEQUENCE, DROP TYPE and DROP ROLE
+take IF EXISTS too. Every rule is checked before anything is dropped, but each drop (a table, a view, a FOREIGN
+KEY) is its own commit, so such a statement commits as it goes and runs only outside an explicit transaction; a
+failure part way (a full disk) says which drops committed (at least: when a commit's sync fails, the handle
+stops and that drop may be in the log too; a reopen shows it). PostgreSQL's is one transaction; imagedb's will be one
+with a later format step.
+
 **Install.** `make install` puts `imagedb` and `imagedb-audit` in `PREFIX/bin`,
 `libimagedb.a` in `PREFIX/lib` and this README and the licence in
 `PREFIX/share/doc/imagedb` (`PREFIX=/usr/local` by default; `DESTDIR` stages
@@ -1072,8 +1084,8 @@ see a violation (`violates foreign key constraint t_pid_fkey`). A parent another
 table references is not dropped, nor a column a FOREIGN KEY names; ERASE SUBJECT
 runs no action. Every replica and the auditor hold every commit to the keys. The
 API's `imdb_delete` runs no action (the commit refuses a parent left referenced).
-Not yet: a reference to a UNIQUE index, ON UPDATE CASCADE, MATCH FULL, DEFERRABLE,
-DROP TABLE ... CASCADE.
+DROP TABLE parent CASCADE drops the FOREIGN KEYs referencing it (each child kept).
+Not yet: a reference to a UNIQUE index, ON UPDATE CASCADE, MATCH FULL, DEFERRABLE.
 
 Primary keys: every table has one, of one column (`id INT64 PRIMARY KEY`) or of
 up to eight (`PRIMARY KEY (region, day)`, a table constraint anywhere among the
@@ -1183,6 +1195,12 @@ SELECT CAST('42' AS INT64), 'a' || CAST(7 AS TEXT), LENGTH('héllo');   -- no FR
   it first), and a TEXT converts only when it is a valid literal of the type.
 - A select item may be named, `expr AS name` (or `expr name`), and ORDER BY may
   use the name. `SELECT` without `FROM` computes one row.
+- `current_schema()` (`public`), `current_database()` (`imagedb`) and `version()` (`PostgreSQL 14.0 (imagedb)`,
+  the PostgreSQL front end's server_version): what PostgreSQL's clients ask first. Not in a view, a CHECK or a
+  generated column.
+- Comments: `-- to the line's end` and `/* ... */`, nested as PostgreSQL's (64 levels), anywhere between tokens;
+  a `;` inside one ends nothing. A view's, a CHECK's and a generated column's text holds none (each is stored as
+  written and read again by format 1's binders).
 - New reserved words: `CASE WHEN THEN ELSE END CAST IN LIKE ESCAPE`.
 - IN and LIKE are tested on each row read: no index serves them yet.
   design.md §5 ("Functions, CASE, CAST, IN, LIKE").
@@ -1273,6 +1291,13 @@ SHOW INDEXES;
   it. CREATE UNIQUE INDEX over live duplicates is refused (SHOW INDEXES says
   `yes` or `no` in its TEXT column `unique`). Every replay
   (open, replica) and the independent auditor check it again.
+- **UNIQUE in CREATE TABLE:** a column's `UNIQUE`, a table's `UNIQUE (a, b)` and `CONSTRAINT name UNIQUE (...)`
+  make UNIQUE indexes, named by the constraint or as PostgreSQL names them (`t_a_key`, `t_a_b_key`, then `t_a_key1`
+  while another index holds the name). Each is checked by CREATE INDEX's rules before the table is made, but each is
+  its own commit after the table's (outside an explicit transaction), so a crash between them leaves the table
+  without the indexes still to come: CREATE UNIQUE INDEX makes one by hand. The catalog views list them as indexes,
+  not as UNIQUE constraints. `CONSTRAINT name PRIMARY KEY (...)` is taken; the key keeps no name (`t_pkey`).
+- An index's columns take ASC; DESC is refused (the ordered structure ascends and serves either direction).
 - The index structures are rebuilt at open and kept current on replicas; only
   the definitions are logged.
 
@@ -1434,8 +1459,10 @@ DROP VIEW big_eu;
   EXISTS (a view's columns stay what its creation saw), and so are FOR UPDATE, AS OF and `$n` in its query, AS OF on
   a view, writes through one (INSERT, UPDATE, DELETE, COPY) and UPDATE ... FROM one.
 - RESTRICT, as PostgreSQL has it: DROP TABLE or DROP VIEW of what a live view names is refused, naming the view; drop
-  that first. Tables and views share one name space. CREATE VIEW and DROP VIEW commit on their own, outside a
-  transaction; OR REPLACE, IF [NOT] EXISTS and CASCADE are not supported.
+  that first, or name it in the same DROP, or say CASCADE. Tables and views share one name space. CREATE VIEW and
+  DROP VIEW commit on their own, outside a transaction; DROP VIEW takes IF EXISTS, a list and CASCADE; OR REPLACE and
+  IF NOT EXISTS are not supported. A view's text holds no block comment and none of current_schema(),
+  current_database() and version(): format 1's binders read neither (refused at the CREATE).
 - A transaction reads the views of its snapshot: one older than a DROP VIEW still reads the view; one older than a
   CREATE VIEW reads it at its own snapshot, as a table created since answers.
 - Views inside views at most 4 deep; a view's text at most 64 KiB; 1,024 views a database, dropped ones counted.

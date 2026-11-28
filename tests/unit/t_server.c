@@ -7314,8 +7314,20 @@ static void t_server_pg_declared(void)
     px_exec(c.fd, "", 0);
     pg_send(c.fd, 'S', NULL, 0);
     PGQ(&c, NULL, "2 C[INSERT 0 1] Z[I]");
+    /* s89 (M5), the 00:1x review: an ORM's leading comment, a $9 in it and an $8 after -- no parameter */
+    px_parse(c.fd, "d3", "/* $9 */ SELECT id FROM dcl WHERE id = $1 -- $8", 0, NULL);
+    px_named(c.fd, 'D', 'S', "d3");
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 t[20] T[id:20/0] Z[I]");
     g_pg_hex = false;
     PGQ(&c, "SELECT s FROM dcl", "T[s:25] D[varchar declared] C[SELECT 1] Z[I]");
+    px_parse(c.fd, "", "/* c */ BEGIN", 0, NULL); /* a commented BEGIN and COMMIT: READY's state theirs */
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 C[BEGIN] Z[T]");
+    PGQ(&c, "/* c */ INSERT INTO dcl VALUES (2, 'b', 1); /* ; */ SELECT COUNT(*) FROM dcl", "C[INSERT 0 1] T[count:20] D[2] C[SELECT 1] Z[T]");
+    PGQ(&c, "/* c */ COMMIT", "C[COMMIT] Z[I]");
     close(c.fd);
     unserve(db, s);
 }
