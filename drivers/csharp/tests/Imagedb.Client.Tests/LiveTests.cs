@@ -285,9 +285,9 @@ public static class LiveTests
         T.Eq(6, r.Rows.Count, "six rows");
         // the columns' metadata (§4: precision and scale by type)
         var cols = r.Columns;
-        // what imagedb-server reports for a result: a DECIMAL's scale alone (precision 0: not known), an INT64's width and a
-        // VARCHAR's length as 0 (conv.c imdbw_columns_of): §4 lets them travel, the server does not send them
-        T.Eq("id INT64,i64 INT64,s INT64,n INT64,d DECIMAL(*,2),w DECIMAL(*,6),z DECIMAL(*,0),f FLOAT64,b BOOL,t TEXT,v TEXT," +
+        // what imagedb-server reports for a result (conv.c imdbw_columns_of; s101): a base table's plain column's declared
+        // width, VARCHAR length and DECIMAL precision (before s101 a DECIMAL's scale alone)
+        T.Eq("id INT64,i64 INT64,s SMALLINT,n INTEGER,d DECIMAL(10,2),w DECIMAL(38,6),z DECIMAL(38,0),f FLOAT64,b BOOL,t TEXT,v VARCHAR(5)," +
              "ts TIMESTAMP,tz TIMESTAMPTZ,dt DATE,tm TIME,u UUID,bb BYTEA,iv INTERVAL,m ENUM", string.Join(",", cols.Select(x => x.ToString())), "COLUMNS");
         T.Eq("sad,ok,happy,é", string.Join(",", cols[18].Labels), "the ENUM's labels in the type's order");
         for (int k = 0; k < 19; k++) T.Eq(types[k], cols[k].Type, "column type " + cols[k].Name);

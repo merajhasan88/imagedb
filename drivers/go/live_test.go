@@ -283,12 +283,12 @@ func TestLiveTypes(t *testing.T) {
 			t.Fatalf("column %s: %s, want %s", cols[i].Name, cols[i].Type, w)
 		}
 	}
-	// what the server reports of a result's columns (server/conv.c imdbw_columns_of): a DECIMAL's scale, never its precision
-	// (§4: not known), and no INT64 width or VARCHAR length either (§4's table names them: a defect of the note, not the
-	// codec), an ENUM's labels in the type's order
+	// what the server reports of a result's columns (server/conv.c imdbw_columns_of; s101): a base table's plain column's
+	// declared width, VARCHAR length and DECIMAL precision (before s101 0 for each), an ENUM's labels in the type's order
+	wantPrec := map[string]uint16{"s": 16, "i": 32, "vc": 5, "d38": 38, "d10": 38, "d2": 10}
 	for _, c := range cols {
-		if c.Precision != 0 {
-			t.Fatalf("column %s: precision %d (the server reports none)", c.Name, c.Precision)
+		if c.Precision != wantPrec[c.Name] {
+			t.Fatalf("column %s: precision %d, want %d", c.Name, c.Precision, wantPrec[c.Name])
 		}
 	}
 	if cols[8].Scale != 10 || cols[9].Scale != 2 || len(cols[17].Labels) != 4 || cols[17].Labels[2] != "é" {

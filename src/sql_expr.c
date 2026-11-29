@@ -747,7 +747,8 @@ static const char *fn_name(uint8_t fn)
                                     "NEXTVAL", "CURRVAL", "SETVAL", "LASTVAL", /* F2a-2 */
                                     "GEN_RANDOM_UUID", "OCTET_LENGTH", /* F3d */
                                     "CURRENT_SCHEMA", "CURRENT_DATABASE", "VERSION", /* s89 (C) */
-                                    "PG_GET_EXPR"}; /* N (s96) */
+                                    "PG_GET_EXPR", /* N (s96) */
+                                    "CURRENT_SCHEMAS"}; /* s100 (3) */
     return fn < sizeof n / sizeof *n ? n[fn] : "?";
 }
 
@@ -795,6 +796,10 @@ int imdb_x_fn_type(uint8_t fn, uint8_t nargs, const uint8_t *ta, const uint8_t *
     case FN_CURRENT_SCHEMA: /* s89 (C): PostgreSQL's, a constant: the one schema, the one database, its version */
     case FN_CURRENT_DATABASE:
     case FN_VERSION:
+        if (fn_args(fn, nargs, 0, 0, e)) return e->code;
+        *rt = IMDB_T_TEXT;
+        return IMDB_OK;
+    case FN_CURRENT_SCHEMAS: /* s100 (3): an element of current_schemas' list (its index the node's), TEXT or NULL */
         if (fn_args(fn, nargs, 0, 0, e)) return e->code;
         *rt = IMDB_T_TEXT;
         return IMDB_OK;
@@ -1439,6 +1444,374 @@ int imdb_x_like(const uint8_t *s, uint32_t n, const uint8_t *p, uint32_t m, uint
     return IMDB_OK;
 }
 
+/* ---- s100 (2): the regular expression operators ~, ~*, !~ and !~* (design.md §5, Regular expressions) ----------------
+ * imagedb's own matcher, never libc's regex.h (regexec cannot be ticked, allocates outside the heap counter and reads the
+ * thread's locale and bytes): the subset PostgreSQL's ARE and POSIX ERE share, compiled to a Thompson NFA over code points
+ * and simulated a state set a character, so nothing backtracks and a match costs at most (characters + 1) x states x 2
+ * state visits, each counted into env->steps (the statement's timeout and cancel asked every 2^16, as LIKE's); a pattern
+ * of m bytes makes at most 2m + 2 states (an empty branch and its ALT a | each; no {m,n}: nothing copies an atom); every
+ * array the counted heap's, freed before it returns. Neither the pattern's parser nor the closure recurses: the paren
+ * stack and the closure's work list are arrays bounded by the pattern */
+enum { RX_CHAR = 1, RX_ANY, RX_SET, RX_BOL, RX_EOL, RX_NOP, RX_SPLIT, RX_MATCH };
+enum { RP_CHAR = 1, RP_ANY, RP_SET, RP_BOL, RP_EOL, RP_EMPTY, RP_CAT, RP_ALT, RP_STAR, RP_PLUS, RP_QUEST }; /* postfix items */
+
+typedef struct {
+    uint8_t op;
+    uint32_t c; /* RP_CHAR's code point; RP_SET's set */
+} rx_item;
+
+typedef struct {
+    uint8_t op;
+    uint32_t c;        /* RX_CHAR's code point, RX_SET's set */
+    int32_t out, out1; /* the next states (RX_SPLIT both); while dangling, the next slot of a patch list, -1 its end */
+} rx_state;
+
+typedef struct {
+    uint32_t lo, hi;
+} rx_range;
+
+typedef struct {
+    uint32_t first, n;
+    bool neg;
+} rx_set;
+
+typedef struct {
+    rx_item *it;
+    uint32_t nit;
+    rx_state *s;
+    uint32_t ns, start;
+    rx_range *rg;
+    uint32_t nrg;
+    rx_set *set;
+    uint32_t nset;
+} rx_prog;
+
+static void rx_free(rx_prog *g)
+{
+    imdb_free(g->it);
+    imdb_free(g->s);
+    imdb_free(g->rg);
+    imdb_free(g->set);
+}
+
+static bool rx_alnum(uint32_t c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }
+
+/* a bracket expression from p[j], just past its [: its set appended, *end just past its ] */
+static int rx_bracket(rx_prog *g, const uint8_t *p, uint32_t m, uint32_t j, uint32_t at, uint32_t *end, imdb_err *e)
+{
+    rx_set *t = &g->set[g->nset];
+    t->first = g->nrg;
+    if (j < m && p[j] == '^') t->neg = true, j++;
+    for (bool first = true;; first = false) {
+        if (j >= m) return imdb_fail(e, IMDB_ERR_INVALID, "a regular expression's [ at offset %u is not closed", at);
+        uint32_t lo, j1 = u8_next(p, m, j, &lo);
+        if (lo == ']' && !first) { /* (a ] first, or after ^, is the character) */
+            *end = j1;
+            break;
+        }
+        uint32_t hi = lo, q = j;
+        for (int side = 0; side < 2; side++) { /* the character, then a range's end when a - not last follows it */
+            uint32_t c, nq = u8_next(p, m, q, &c);
+            if (c == '\\')
+                return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a \\ inside a regular expression's bracket (offset %u): an escape in "
+                                 "PostgreSQL's dialect, not taken", q);
+            if (c == '[' && nq < m && (p[nq] == ':' || p[nq] == '.' || p[nq] == '='))
+                return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "[:class:], [.x.] and [=x=] in a regular expression (offset %u) are "
+                                 "not taken: their meaning past ASCII is the server's locale's", q);
+            if (side) {
+                if (c < lo) return imdb_fail(e, IMDB_ERR_INVALID, "a regular expression's range out of order (offset %u)", j);
+                hi = c;
+                j1 = nq;
+            }
+            if (side || !(j1 + 1 < m && p[j1] == '-' && p[j1 + 1] != ']')) break;
+            q = j1 + 1;
+        }
+        g->rg[g->nrg].lo = lo;
+        g->rg[g->nrg].hi = hi;
+        g->nrg++;
+        j = j1;
+    }
+    t->n = g->nrg - t->first;
+    g->nset++;
+    return IMDB_OK;
+}
+
+/* the pattern to postfix items (an explicit CAT between atoms, Thompson's form) through a paren stack, every refusal by
+ * name: what is not in the subset is never read another way */
+static int rx_postfix(rx_prog *g, const uint8_t *p, uint32_t m, imdb_err *e)
+{
+    int32_t *pa = imdb_alloc_array(m + 1, sizeof *pa, e), *pl = pa ? imdb_alloc_array(m + 1, sizeof *pl, e) : NULL;
+    int rc = pl ? IMDB_OK : e->code;
+    int32_t natom = 0, nalt = 0;
+    uint32_t depth = 0, i = 0;
+    uint8_t last = 0; /* 0 nothing to quantify (the start, after ( or |), 1 an atom or ), 2 an anchor, 3 a quantifier */
+#define RX_EMIT(o, v) (g->it[g->nit].op = (o), g->it[g->nit].c = (v), g->nit++)
+    while (!rc && i < m) {
+        uint32_t c, ni = u8_next(p, m, i, &c), at = i;
+        if (c == '(') {
+            if (ni < m && p[ni] == '?') {
+                rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a regular expression's (? at offset %u: PostgreSQL's lookarounds, "
+                               "non-capturing groups and embedded options are not taken", at);
+                break;
+            }
+            if (natom > 1) natom--, RX_EMIT(RP_CAT, 0);
+            pa[depth] = natom, pl[depth] = nalt, depth++;
+            natom = nalt = 0, last = 0, i = ni;
+            continue;
+        }
+        if (c == '|' || c == ')') {
+            if (c == ')' && !depth) {
+                rc = imdb_fail(e, IMDB_ERR_INVALID, "a regular expression's ) at offset %u closes no (", at);
+                break;
+            }
+            if (!natom) RX_EMIT(RP_EMPTY, 0), natom = 1; /* an empty branch or group matches the empty string */
+            while (--natom > 0) RX_EMIT(RP_CAT, 0);
+            if (c == '|') {
+                nalt++, last = 0, i = ni;
+                continue;
+            }
+            for (; nalt > 0; nalt--) RX_EMIT(RP_ALT, 0);
+            depth--, natom = pa[depth] + 1, nalt = pl[depth], last = 1, i = ni;
+            continue;
+        }
+        if (c == '*' || c == '+' || c == '?') {
+            if (last != 1) {
+                rc = last == 3 ? imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a regular expression's quantifier after a quantifier "
+                                           "(offset %u: PostgreSQL's non-greedy *? +? ?? are not taken)", at)
+                               : imdb_fail(e, IMDB_ERR_INVALID, "a regular expression's quantifier at offset %u quantifies "
+                                           "nothing (a start, a ( or |, or an anchor before it)", at);
+                break;
+            }
+            RX_EMIT(c == '*' ? RP_STAR : c == '+' ? RP_PLUS : RP_QUEST, 0);
+            last = 3, i = ni;
+            continue;
+        }
+        if (c == '{') {
+            rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a regular expression's bound {m,n} (offset %u) is not taken yet (\\{ for "
+                           "a brace)", at);
+            break;
+        }
+        uint8_t op = RP_CHAR;
+        uint32_t v = c;
+        if (c == '\\') {
+            if (ni >= m) {
+                rc = imdb_fail(e, IMDB_ERR_INVALID, "a regular expression ends in \\");
+                break;
+            }
+            ni = u8_next(p, m, ni, &v);
+            if (rx_alnum(v)) {
+                rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a regular expression's \\ before a letter or a digit (offset %u): "
+                               "PostgreSQL's escapes and back-references are not taken", at);
+                break;
+            }
+        } else if (c == '.') op = RP_ANY;
+        else if (c == '^') op = RP_BOL;
+        else if (c == '$') op = RP_EOL;
+        else if (c == '[') {
+            op = RP_SET;
+            v = g->nset;
+            if ((rc = rx_bracket(g, p, m, ni, at, &ni, e))) break;
+        }
+        if (natom > 1) natom--, RX_EMIT(RP_CAT, 0);
+        RX_EMIT(op, v);
+        natom++;
+        last = op == RP_BOL || op == RP_EOL ? 2 : 1, i = ni;
+    }
+    if (!rc && depth) rc = imdb_fail(e, IMDB_ERR_INVALID, "a regular expression's ( is not closed");
+    if (!rc) {
+        if (!natom) RX_EMIT(RP_EMPTY, 0), natom = 1;
+        while (--natom > 0) RX_EMIT(RP_CAT, 0);
+        for (; nalt > 0; nalt--) RX_EMIT(RP_ALT, 0);
+    }
+#undef RX_EMIT
+    imdb_free(pa);
+    imdb_free(pl);
+    return rc;
+}
+
+static int32_t *rx_slot(rx_state *s, int32_t id) { return id & 1 ? &s[id >> 1].out1 : &s[id >> 1].out; }
+
+static void rx_patch(rx_state *s, int32_t l, int32_t to)
+{
+    while (l >= 0) {
+        int32_t *f = rx_slot(s, l);
+        l = *f;
+        *f = to;
+    }
+}
+
+static int32_t rx_append(rx_state *s, int32_t a, int32_t b)
+{
+    if (a < 0) return b;
+    int32_t l = a;
+    while (*rx_slot(s, l) >= 0) l = *rx_slot(s, l);
+    *rx_slot(s, l) = b;
+    return a;
+}
+
+/* a pattern into its NFA: the subset's checks (rx_postfix, rx_bracket), then Thompson's construction over a fragment
+ * stack. ~* takes an ASCII pattern alone (PostgreSQL folds the rest by its collation) */
+static int rx_compile(const uint8_t *p, uint32_t m, bool icase, rx_prog *g, imdb_err *e)
+{
+    memset(g, 0, sizeof *g);
+    if (m > IMDB_MAX_REGEX) return imdb_fail(e, IMDB_ERR_LIMIT, "a regular expression of more than %u bytes", IMDB_MAX_REGEX);
+    for (uint32_t i = 0; icase && i < m; i++)
+        if (p[i] >= 0x80)
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a ~* or !~* pattern holds ASCII alone (folding past ASCII is "
+                             "PostgreSQL's collation's)");
+    if (m >= 3 && p[0] == '*' && p[1] == '*' && p[2] == '*')
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a regular expression's *** director (PostgreSQL's) is not taken");
+    /* items: at most m + 1 atoms (each a byte, or an empty branch's: one a | or ) and one at the end), as many CATs,
+     * an ALT a |, a quantifier a byte; states: one an atom, an ALT or a quantifier (at most 2m + 1: an empty branch and
+     * its ALT share a |), and the MATCH */
+    uint32_t cap = 2 * m + 4;
+    g->it = imdb_alloc_array(cap, sizeof *g->it, e);
+    g->s = g->it ? imdb_alloc_array(cap, sizeof *g->s, e) : NULL;
+    g->rg = g->s ? imdb_alloc_array(m + 1, sizeof *g->rg, e) : NULL;
+    g->set = g->rg ? imdb_alloc_array(m + 1, sizeof *g->set, e) : NULL;
+    if (!g->set) return e->code;
+    if (rx_postfix(g, p, m, e)) return e->code;
+    int32_t *fs = imdb_alloc_array(g->nit + 1, sizeof *fs, e), *fo = fs ? imdb_alloc_array(g->nit + 1, sizeof *fo, e) : NULL;
+    if (!fo) {
+        imdb_free(fs);
+        return e->code;
+    }
+    uint32_t top = 0;
+    int rc = IMDB_OK;
+    for (uint32_t i = 0; !rc && i < g->nit; i++) {
+        uint8_t op = g->it[i].op;
+        bool bin = op == RP_CAT || op == RP_ALT, un = op == RP_STAR || op == RP_PLUS || op == RP_QUEST;
+        if (top < (bin ? 2u : un ? 1u : 0u) || g->ns + 2 > cap) { /* never for rx_postfix's items */
+            rc = imdb_fail(e, IMDB_ERR_STATE, "a regular expression's NFA past its bound");
+            break;
+        }
+        int32_t k = (int32_t)g->ns;
+        rx_state *s = &g->s[k];
+        s->out = s->out1 = -1;
+        if (op == RP_CAT) {
+            top--;
+            rx_patch(g->s, fo[top - 1], fs[top]);
+            fo[top - 1] = fo[top];
+            continue;
+        }
+        g->ns++;
+        if (op == RP_ALT) {
+            top--;
+            s->op = RX_SPLIT, s->out = fs[top - 1], s->out1 = fs[top];
+            fs[top - 1] = k, fo[top - 1] = rx_append(g->s, fo[top - 1], fo[top]);
+        } else if (un) {
+            s->op = RX_SPLIT, s->out = fs[top - 1];
+            if (op == RP_QUEST) fs[top - 1] = k, fo[top - 1] = rx_append(g->s, fo[top - 1], 2 * k + 1);
+            else {
+                rx_patch(g->s, fo[top - 1], k);
+                if (op == RP_STAR) fs[top - 1] = k;
+                fo[top - 1] = 2 * k + 1;
+            }
+        } else {
+            s->op = op == RP_CHAR ? RX_CHAR : op == RP_ANY ? RX_ANY : op == RP_SET ? RX_SET : op == RP_BOL ? RX_BOL
+                  : op == RP_EOL ? RX_EOL : RX_NOP;
+            s->c = g->it[i].c;
+            fs[top] = k, fo[top] = 2 * k, top++;
+        }
+    }
+    if (!rc && top != 1) rc = imdb_fail(e, IMDB_ERR_STATE, "a regular expression's NFA left %u fragments", top);
+    if (!rc) {
+        int32_t k = (int32_t)g->ns++;
+        g->s[k].op = RX_MATCH, g->s[k].out = g->s[k].out1 = -1;
+        rx_patch(g->s, fo[0], k);
+        g->start = (uint32_t)fs[0];
+    }
+    imdb_free(fs);
+    imdb_free(fo);
+    return rc;
+}
+
+static uint32_t rx_other(uint32_t c) { return c >= 'a' && c <= 'z' ? c - 32 : c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+static bool rx_in(const rx_prog *g, const rx_set *t, uint32_t c)
+{
+    for (uint32_t r = t->first; r < t->first + t->n; r++)
+        if (c >= g->rg[r].lo && c <= g->rg[r].hi) return true;
+    return false;
+}
+
+/* a consuming state against character c: under ~* the character or its other ASCII case against the set as written
+ * (a negated set's complement taken after: [^a] meets neither a nor A, PostgreSQL's rule) */
+static bool rx_takes(const rx_prog *g, const rx_state *s, uint32_t c, bool icase)
+{
+    if (s->op == RX_ANY) return true;
+    if (s->op == RX_CHAR) return s->c == c || (icase && s->c == rx_other(c));
+    const rx_set *t = &g->set[s->c];
+    bool in = rx_in(g, t, c) || (icase && rx_other(c) != c && rx_in(g, t, rx_other(c)));
+    return t->neg ? !in : in;
+}
+
+/* s0's closure at position pos (of n characters' bytes) into list: an explicit work list, each state once a generation,
+ * each visit counted; *hit at the MATCH state */
+static int rx_add(const rx_prog *g, uint32_t s0, uint32_t pos, uint32_t n, uint32_t gen, uint32_t *mark, uint32_t *stk,
+                  uint32_t *list, uint32_t *nl, bool *hit, imdb_xenv *env, imdb_err *e)
+{
+    uint32_t top = 0;
+    stk[top++] = s0;
+    while (top) {
+        uint32_t k = stk[--top];
+        if (mark[k] == gen) continue;
+        mark[k] = gen;
+        if (env && !(++env->steps & 0xFFFF) && env->check && env->check(env->ctx, e)) return e->code;
+        const rx_state *t = &g->s[k];
+        switch (t->op) {
+        case RX_SPLIT: stk[top++] = (uint32_t)t->out1, stk[top++] = (uint32_t)t->out; break;
+        case RX_NOP: stk[top++] = (uint32_t)t->out; break;
+        case RX_BOL: if (pos == 0) stk[top++] = (uint32_t)t->out; break;
+        case RX_EOL: if (pos == n) stk[top++] = (uint32_t)t->out; break;
+        case RX_MATCH: *hit = true; return IMDB_OK;
+        default: list[(*nl)++] = k; break;
+        }
+    }
+    return IMDB_OK;
+}
+
+/* does the pattern match anywhere in s (PostgreSQL's ~: a search, not a whole-string match): every position a thread
+ * may start at, all threads advanced one character at a time */
+static int rx_run(const rx_prog *g, const uint8_t *s, uint32_t n, bool icase, imdb_xenv *env, bool *match, imdb_err *e)
+{
+    uint32_t ns = g->ns, *cl = imdb_alloc_array(ns, sizeof *cl, e), *nl = cl ? imdb_alloc_array(ns, sizeof *nl, e) : NULL,
+             *mark = nl ? imdb_alloc_array(ns, sizeof *mark, e) : NULL,
+             *stk = mark ? imdb_alloc_array(2 * (size_t)ns + 2, sizeof *stk, e) : NULL; /* a state's two pushes, and s0 */
+    int rc = stk ? IMDB_OK : e->code;
+    uint32_t gen = 1, ncl = 0;
+    bool hit = false;
+    if (!rc) rc = rx_add(g, g->start, 0, n, gen, mark, stk, cl, &ncl, &hit, env, e);
+    for (uint32_t i = 0; !rc && !hit && i < n;) {
+        uint32_t c, ni = u8_next(s, n, i, &c), nnl = 0;
+        gen++;
+        for (uint32_t q = 0; !rc && !hit && q < ncl; q++) {
+            if (env && !(++env->steps & 0xFFFF) && env->check && env->check(env->ctx, e)) rc = e->code;
+            else if (rx_takes(g, &g->s[cl[q]], c, icase))
+                rc = rx_add(g, (uint32_t)g->s[cl[q]].out, ni, n, gen, mark, stk, nl, &nnl, &hit, env, e);
+        }
+        if (!rc && !hit) rc = rx_add(g, g->start, ni, n, gen, mark, stk, nl, &nnl, &hit, env, e); /* a match from here */
+        uint32_t *t = cl;
+        cl = nl, nl = t, ncl = nnl, i = ni;
+    }
+    *match = hit;
+    imdb_free(cl);
+    imdb_free(nl);
+    imdb_free(mark);
+    imdb_free(stk);
+    return rc;
+}
+
+int imdb_x_regex(const uint8_t *s, uint32_t n, const uint8_t *p, uint32_t m, bool icase, imdb_xenv *env, bool *match,
+                 imdb_err *e)
+{
+    rx_prog g;
+    int rc = rx_compile(p, m, icase, &g, e);
+    if (!rc && match) rc = rx_run(&g, s, n, icase, env, match, e);
+    rx_free(&g);
+    return rc;
+}
+
 int imdb_x_eval(const sql_stmt *st, const imdb_xnode *xn, uint16_t k, const imdb_value *row, const imdb_xval *slots,
                 imdb_xenv *env, imdb_xval *out, imdb_err *e)
 {
@@ -1556,6 +1929,16 @@ int imdb_x_eval(const sql_stmt *st, const imdb_xnode *xn, uint16_t k, const imdb
             truth(out, (x->cmp == CMP_LIKE) == m);
             return IMDB_OK;
         }
+        if (x->cmp >= CMP_RX && x->cmp <= CMP_NRXI) { /* s100 (2): NULL in, NULL out */
+            if (l.null || r.null) {
+                truth(out, -1);
+                return IMDB_OK;
+            }
+            bool m;
+            if (imdb_x_regex(l.s, l.len, r.s, r.len, x->cmp == CMP_RXI || x->cmp == CMP_NRXI, env, &m, e)) return e->code;
+            truth(out, (x->cmp == CMP_RX || x->cmp == CMP_RXI) == m);
+            return IMDB_OK;
+        }
         if (x->cmp != CMP_BETWEEN) {
             truth(out, cmp3(x->cmp, &l, &r));
             return IMDB_OK;
@@ -1590,6 +1973,16 @@ int imdb_x_eval(const sql_stmt *st, const imdb_xnode *xn, uint16_t k, const imdb
             out->scale = b->scale;
             return IMDB_OK;
         }
+        if (x->fn == FN_CURRENT_SCHEMAS) { /* s100 (3): PostgreSQL 14's current_schemas(TRUE) {pg_catalog, public}, (FALSE)
+                                            * {public} (search_path "$user", public, no schema of a user's name), element k */
+            static const char *const all[] = {"pg_catalog", "public"};
+            unsigned ix = x->sub & 0x7Fu, from = x->sub & 0x80u ? 0u : 1u;
+            memset(out, 0, sizeof *out);
+            out->type = IMDB_T_TEXT;
+            if (ix < 1 || from + ix > 2) out->null = true; /* past the list: NULL, an array's rule */
+            else out->s = (const uint8_t *)all[from + ix - 1], out->len = (uint32_t)strlen(all[from + ix - 1]);
+            return IMDB_OK;
+        }
         if (x->fn == FN_DATE_TRUNC || x->fn == FN_TIMEZONE) return x_zone_fn(x->fn, b, a, n, env, out, e); /* P2 */
         return imdb_x_fn(x->fn, a, (uint8_t)n, b->type, b->scale, env, out, e);
     }
@@ -1616,6 +2009,10 @@ int imdb_x_eval(const sql_stmt *st, const imdb_xnode *xn, uint16_t k, const imdb
         return IMDB_OK;
     }
     case EX_CAST: { /* P2 S1 */
+        if (x->oidk) { /* s100 (1): ::regclass, ::regtype: the OID its bind resolved */
+            *out = b->k;
+            return IMDB_OK;
+        }
         if (imdb_x_eval(st, xn, x->l, row, slots, env, &l, e)) return e->code;
         imdb_column c;
         memset(&c, 0, sizeof c);

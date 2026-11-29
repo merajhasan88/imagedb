@@ -5966,7 +5966,7 @@ static void t_server_pg_basic(void)
     PGQ(&c, "CREATE TABLE pt (id INT64 PRIMARY KEY, s TEXT, d DECIMAL(10,2), g SMALLINT, b BOOL)", "C[CREATE TABLE] Z[I]");
     PGQ(&c, "INSERT INTO pt VALUES (1, 'a', 1.50, 7, TRUE), (2, NULL, -0.07, -1, FALSE)", "C[INSERT 0 2] Z[I]");
     PGQ(&c, "SELECT id, s, d, g, b FROM pt ORDER BY id",
-        "T[id:20 s:25 d:1700 g:20 b:16] D[1|a|1.50|7|t] D[2|~|-0.07|-1|f] C[SELECT 2] Z[I]"); /* g SMALLINT: int8 (COLUMNS carries no width) */
+        "T[id:20 s:25 d:1700 g:21 b:16] D[1|a|1.50|7|t] D[2|~|-0.07|-1|f] C[SELECT 2] Z[I]"); /* g SMALLINT: int2 (s101: its width) */
     PGQ(&c, "UPDATE pt SET s = 'z' WHERE id = 2", "C[UPDATE 1] Z[I]");
     PGQ(&c, "SELECT * FROM nosuch", "E[42P01] Z[I]");
     PGQ(&c, "", "I Z[I]");
@@ -7499,10 +7499,26 @@ static void t_server_pg_errors(void)
     PGQ(&c, "TRUNCATE du RESTART IDENTITY", "E[0A000] Z[I]");
     PGQ(&c, "TRUNCATE du", "C[TRUNCATE TABLE] Z[I]");
     PGQ(&c, "SELECT COUNT(*) FROM du", "T[count:20] D[0] C[SELECT 1] Z[I]");
-    /* s97 (D40 #20): PostgreSQL's :: in a client's own statement, its columns named by PostgreSQL's rule; the object
-     * identifier types refused by name (0A000); a view's :: refused (0A000, format 1's binders read none) */
+    /* s97 (D40 #20): PostgreSQL's :: in a client's own statement, its columns named by PostgreSQL's rule; s100: ::regclass
+     * and ::regtype an OID (int8: a deviation, PostgreSQL's prints the name), the other object identifier types refused by
+     * name (0A000), a missing relation 42P01 and type 42704; a view's :: refused (0A000, format 1's binders read none) */
     PGQ(&c, "SELECT 1::int4 AS a, 'x'::text, id::text FROM p WHERE id = 1::int8", "T[a:20 text:25 id:25] D[1|x|1] C[SELECT 1] Z[I]");
-    PGQ(&c, "SELECT 'pg_class'::regclass", "E[0A000] Z[I]");
+    PGQ(&c, "SELECT 'pg_class'::regclass", "T[regclass:20] D[1259] C[SELECT 1] Z[I]");
+    PGQ(&c, "SELECT 'int4'::regtype, 'character varying'::regtype AS v", "T[regtype:20 v:20] D[23|1043] C[SELECT 1] Z[I]");
+    PGQ(&c, "SELECT 'nosuch'::regclass", "E[42P01] Z[I]");
+    PGQ(&c, "SELECT 'nosuch'::regtype", "E[42704] Z[I]");
+    PGQ(&c, "SELECT 1::oid", "E[0A000] Z[I]");
+    /* s100 (0, 0b): a quoted alias's name as written in RowDescription; pg_catalog.f(...) the function */
+    PGQ(&c, "SELECT 1 AS \"TABLE_CAT\", pg_catalog.lower('A') AS \"Low\"", "T[TABLE_CAT:20 Low:25] D[1|a] C[SELECT 1] Z[I]");
+    PGQ(&c, "SELECT id AS \"K\" FROM p WHERE id = 1 ORDER BY \"K\"", "T[K:20] D[1] C[SELECT 1] Z[I]");
+    PGQ(&c, "SELECT \"id\" FROM p", "E[0A000] Z[I]");
+    /* s100 (2, 3): the regular expression operators (BOOL), a construct outside the subset refused by name (0A000);
+     * current_schemas' two forms */
+    PGQ(&c, "SELECT 'abc' ~ 'b' AS m, 'abc' !~* 'B' AS n", "T[m:16 n:16] D[t|f] C[SELECT 1] Z[I]");
+    PGQ(&c, "SELECT 'a' ~ '\\d'", "E[0A000] Z[I]");
+    PGQ(&c, "SELECT 'public' = ANY (current_schemas(true)) AS a, (current_schemas(false))[1] AS b",
+        "T[a:16 b:25] D[t|public] C[SELECT 1] Z[I]");
+    PGQ(&c, "SELECT current_schemas(true)", "E[0A000] Z[I]");
     PGQ(&c, "CREATE VIEW pvc AS SELECT id::text FROM p", "E[0A000] Z[I]");
     PGQ(&c, "SELECT 1 : 2", "E[42601] Z[I]");
     /* s97: pgbench's statements: END (COMMIT's tag; an aborted block's ROLLBACK), VACUUM and ANALYZE (taken, of no effect;
@@ -7580,6 +7596,62 @@ static void t_server_pg_declared(void)
     PGQ(&c, NULL, "1 2 C[BEGIN] Z[T]");
     PGQ(&c, "/* c */ INSERT INTO dcl VALUES (2, 'b', 1); /* ; */ SELECT COUNT(*) FROM dcl", "C[INSERT 0 1] T[count:20] D[2] C[SELECT 1] Z[T]");
     PGQ(&c, "/* c */ COMMIT", "C[COMMIT] Z[I]");
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* s101: a base table's plain columns' declared widths and lengths in RowDescription (int2, int4, varchar(n)); and PostgreSQL's
+ * cached plan: a statement described, then DDL that changes its result's shape (a SET TYPE widening SMALLINT to INTEGER, a
+ * column added under its *), its Execute refused 0A000 before it runs, PostgreSQL 14's words; DDL that changes no shape (an
+ * index) runs it; a statement never described runs; the statement Parsed again runs, described anew */
+static void t_server_pg_cached_plan(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE cp (id INT64 PRIMARY KEY, g SMALLINT, n INTEGER, v VARCHAR(4), d DECIMAL(10,2))", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "INSERT INTO cp VALUES (1, 2, 3, 'ab', 1.50)", "C[INSERT 0 1] Z[I]");
+    PGQ(&c, "SELECT id, g, n, v, d, g + 1 AS e FROM cp", "T[id:20 g:21 n:23 v:1043 d:1700 e:20] D[1|2|3|ab|1.50|3] C[SELECT 1] Z[I]");
+    px_parse(c.fd, "s1", "SELECT * FROM cp", 0, NULL);
+    px_named(c.fd, 'D', 'S', "s1");
+    px_parse(c.fd, "s2", "SELECT id FROM cp", 0, NULL); /* never described */
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 t T[id:20 g:21 n:23 v:1043 d:1700] 1 Z[I]");
+    PGQ(&c, "CREATE INDEX cp_g ON cp (g)", "C[CREATE INDEX] Z[I]"); /* DDL that changes no shape */
+    px_bind(c.fd, "", "s1", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 D[1|2|3|ab|1.50] C[SELECT 1] Z[I]");
+    PGQ(&c, "DROP INDEX cp_g", "C[DROP INDEX] Z[I]");
+    PGQ(&c, "ALTER TABLE cp ALTER COLUMN g TYPE INTEGER", "C[ALTER TABLE] Z[I]"); /* g int2 to int4 */
+    px_bind(c.fd, "", "s1", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 E[0A000] Z[I]");
+    px_bind(c.fd, "", "s1", 0, NULL, 0, 0); /* again: the statement keeps its shape until it is Parsed again */
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 E[0A000] Z[I]");
+    px_bind(c.fd, "", "s2", 0, NULL, 0, 0); /* never described: no shape held, it runs */
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 D[1] C[SELECT 1] Z[I]");
+    px_named(c.fd, 'C', 'S', "s1");
+    px_parse(c.fd, "s1", "SELECT * FROM cp", 0, NULL);
+    px_named(c.fd, 'D', 'S', "s1");
+    px_bind(c.fd, "", "s1", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "3 1 t T[id:20 g:23 n:23 v:1043 d:1700] 2 D[1|2|3|ab|1.50] C[SELECT 1] Z[I]");
+    PGQ(&c, "ALTER TABLE cp ADD COLUMN z INT64", "C[ALTER TABLE] Z[I]"); /* a column more under its * */
+    px_bind(c.fd, "", "s1", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "2 E[0A000] Z[I]");
     close(c.fd);
     unserve(db, s);
 }
@@ -7718,7 +7790,7 @@ static void px_bind_x(int fd, const char *portal, const char *stmt, uint16_t np,
  * code for every column, one a column mixed, a portal's Describe carrying its codes, another count refused (08P01).
  * Parameters by the OIDs the ParameterDescription gave (no types declared): SMALLINT, DECIMAL, an ENUM, an undecided $n.
  * Values PostgreSQL takes and imagedb's types do not (24:00:00, a date past 9999) refused by the Execute, the session
- * going on. (SMALLINT and INTEGER results go as int8, 8 bytes, OID 20: the result's INT64 widths, a known gap) */
+ * going on. (s101: a base table's plain SMALLINT and INTEGER columns go as int2 and int4; an expression over them still int8, OID 20) */
 static void t_server_pg_bin(void)
 {
     imdbs *s = NULL;
@@ -8382,6 +8454,7 @@ const test_case server_tests[] = {
     {"server_pg_tz", t_server_pg_tz},
     {"server_pg_tz_paths", t_server_pg_tz_paths},
     {"server_pg_declared", t_server_pg_declared},
+    {"server_pg_cached_plan", t_server_pg_cached_plan},
     {"server_pg_errors", t_server_pg_errors},
     {"server_errors_sqlstate", t_server_errors_sqlstate},
     {"server_pg_tls_sha384", t_server_pg_tls_sha384},

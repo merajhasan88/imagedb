@@ -592,9 +592,10 @@ public final class LiveTests {
             String[] types = {"INT64", "INT64", "INT64", "INT64", "FLOAT64", "BOOL", "TEXT", "TEXT", "DECIMAL", "DECIMAL", "DECIMAL", "TIMESTAMP",
                               "TIMESTAMPTZ", "DATE", "TIME", "UUID", "BYTEA", "INTERVAL", "ENUM"};
             for (int i = 0; i < types.length; i++) eq(types[i], r.columns().get(i).type().name(), "column " + i + "'s type");
-            // a result column's precision as this server sends it (server/conv.c 52: a DECIMAL's scale alone; imdb_result holds
-            // no integer width and no VARCHAR length): 0 for every column, though §4 lets it carry 16, 32 and a length
-            for (int i : new int[] {2, 3, 7, 8, 9}) eq(0, r.columns().get(i).precision(), "column " + i + "'s precision as sent");
+            // a result column's precision as this server sends it (server/conv.c imdbw_columns_of; s101): a base table's plain
+            // column's declared width, VARCHAR length and DECIMAL precision (before s101 0 for each)
+            int[][] prec = {{2, 16}, {3, 32}, {7, 5}, {8, 38}, {9, 10}};
+            for (int[] p : prec) eq(p[1], r.columns().get(p[0]).precision(), "column " + p[0] + "'s precision as sent");
             eq(10, r.columns().get(8).scale(), "DECIMAL(38,10)'s scale");
             eq(2, r.columns().get(9).scale(), "DECIMAL(10,2)'s scale");
             eq(Arrays.asList("sad", "ok", "happy", "", "é"), r.columns().get(18).labels(), "the ENUM's labels in order");

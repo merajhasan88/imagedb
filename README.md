@@ -336,7 +336,13 @@ between Executes, at most 16 MiB a connection). Verified with psql 14 and libpq 
 Npgsql 8.0 (with `Server Compatibility Mode=NoTypeLoading`: below), each on the socket and over TLS, log in, take their
 startup settings, bind a parameter and cancel their own statements; pgjdbc 42.7 over TLS (below) runs a typed round trip
 of every type it binds (past its `prepareThreshold`, a named statement with binary results), a batch, `setQueryTimeout`,
-`setReadOnly` and `setTransactionIsolation`, each answer PostgreSQL 14's but the version and the default level. Values are PostgreSQL 14's text and binary forms (held byte for byte to
+`setReadOnly` and `setTransactionIsolation`, each answer PostgreSQL 14's but the version and the default level. A Describe's
+RowDescription names each plain column's table OID and attribute number (pg_catalog.pg_attribute's numbers), as
+PostgreSQL's does, for a column of one table; 0 for an expression or an aggregate (PostgreSQL's too), and for a view's, a
+derived table's or a join's column and in a simple Query's (PostgreSQL's name an origin there: a difference). A base
+table's SMALLINT, INTEGER, VARCHAR(n) and NUMERIC(p,s) columns go as int2, int4, varchar(n) and numeric(p,s) (an expression
+over them as int8, text or numeric), and a prepared statement whose columns DDL has changed since its Describe is refused
+at its Execute with 0A000, `cached plan must not change result type`, as PostgreSQL's. Values are PostgreSQL 14's text and binary forms (held byte for byte to
 a PostgreSQL 14 through libpq), with its CommandComplete tags, its SQLSTATEs and its transaction-block rule (an error aborts the block: 25P02 until
 ROLLBACK). An error carries PostgreSQL's SQLSTATE for its condition, not its class alone: 23505 a duplicate key, 23503 a
 foreign key, 23502 NOT NULL, 23514 CHECK, 42P01 a missing table, view or sequence, 42703 a missing column, 42883 an
@@ -758,6 +764,10 @@ its progress on stderr: the lake's segments loaded, the commits replayed.
 Every command-line option, session setting and environment variable, in one
 place; the sections above say more. `make lint` checks that each one the code
 reads is listed here.
+
+A session setting (`SET name = value`) is transactional as PostgreSQL's: one made inside a block is undone by its ROLLBACK
+(or a ROLLBACK TO a savepoint made before it) and kept by its COMMIT; `SET LOCAL name = value` lasts until the block ends
+(outside a block it is a WARNING and changes nothing); `SET SESSION name = value` is the plain SET.
 
 Command-line options (`imagedb` with no arguments prints the commands):
 
@@ -1243,21 +1253,48 @@ SELECT CAST('42' AS INT64), 'a' || CAST(7 AS TEXT), LENGTH('héllo');   -- no FR
 - `CASE` (searched and simple), `COALESCE` and `NULLIF`; `x [NOT] IN (list)`
   with three-valued logic; `[NOT] LIKE` (`%`, `_` one character, case-sensitive;
   no default escape: write `ESCAPE '!'`); `NOT BETWEEN`.
+- `~`, `~*`, `!~` and `!~*` (s100), PostgreSQL's regular expression match: a search anywhere in the text (anchor with
+  `^` and `$`), `~*` folding ASCII letters. The subset PostgreSQL's dialect and POSIX ERE share: characters, `.`, `^`,
+  `$`, `|`, `( )`, `*`, `+`, `?`, brackets (`[a-z]`, `[^x]`), and `\` before any character that is not a letter or a
+  digit. Refused by name, never read another way: `\` before a letter or a digit (PostgreSQL's escapes and
+  back-references), bounds `{m,n}` (a later step), `[:alpha:]` and the other classes, `(?...)`, non-greedy `*?`, `\`
+  inside brackets; a pattern of more than 512 bytes; a non-ASCII character in a `~*` pattern. imagedb's own matcher,
+  which never backtracks (a match costs at most the text's characters times the pattern's states) and which a
+  statement's timeout or cancel stops inside one match. A residual on every row: no index serves it. Not in a view, a
+  CHECK or a generated column (format 1's binders read none).
+- `x = ANY (current_schemas(true))` and `(current_schemas(true))[1]` (s100: pgjdbc's TypeInfoCache and getSchemas):
+  PostgreSQL 14's lists, `{pg_catalog, public}` for true and `{public}` for false. imagedb has no arrays, so `current_schemas`
+  stands in those two forms alone, and every other array form (`ARRAY[...]`, a subscript, `<> ANY`, `= ALL`) is refused by
+  name. Not in a view, a CHECK or a generated column.
 - `CAST(x AS type)` is exact or refused: a DECIMAL to fewer places rounds half
   away from zero, but a fraction cast to INT64 is an error (ROUND, FLOOR or CEIL
   it first), and a TEXT converts only when it is a valid literal of the type.
 - PostgreSQL's `x::type` is `CAST(x AS type)`, with the same type names and rules, binding tighter than every operator
   as PostgreSQL's does (`-1::INT` is `-(1::INT)`, `a + b::TEXT` casts b alone; `x::TEXT::INT64` casts twice). An
   item written so is named as PostgreSQL names it (`SELECT id::TEXT` is column `id`, `SELECT 1::INT` is `int4`); a
-  CAST item, and a RETURNING item, keep their text as their name. `x::regclass`, `::oid` and PostgreSQL's other object identifier types are
-  refused by name (imagedb has no OIDs). It is the front ends' form: a view, a CHECK and a generated column write
+  CAST item, and a RETURNING item, keep their text as their name. `'name'::regclass` and `'name'::regtype` (s100)
+  give the relation's or type's OID as its catalog views show it, an INT64, at the statement's read point
+  (`d.classoid = 'pg_class'::regclass`, pgjdbc's getTables): a string literal's name, PostgreSQL's rules (`public.t`,
+  `pg_catalog.pg_type`, `"t"` exactly, others folded; pg_catalog's relations first, by PostgreSQL 14's fixed OIDs; a type's
+  SQL spellings, `integer`, `character varying(10)`); a missing one 42P01 or 42704. PostgreSQL prints a regclass as its
+  name: imagedb prints the number. `::oid` and the other object identifier types are refused by name. It is the front ends' form: a view, a CHECK and a generated column write
   `CAST(x AS type)` (or nothing: a CHECK takes no cast), each refusing `::` by name, since their texts are stored and read
   again by format 1's binders. A DEFAULT takes a literal, not `'x'::text`.
 - A select item may be named, `expr AS name` (or `expr name`), and ORDER BY may
   use the name. `SELECT` without `FROM` computes one row.
+- A quoted name, PostgreSQL's (s100): `SELECT current_database() AS "TABLE_CAT"` names the column `TABLE_CAT`, its
+  case and bytes kept (`""` a quote; 1 to 63 bytes: a longer one is refused, where PostgreSQL cuts it), and ORDER BY may
+  name it (`ORDER BY "TABLE_SCHEM"`, by its exact bytes): how pgjdbc's metadata calls name their columns. For now it
+  stands there alone: a quoted table, column or other name is refused by name, and so is any in a view's, a CHECK's or a
+  generated column's text (format 1's binders read none). The name goes to a client as written, over IMDBWIR1 and in v3's
+  RowDescription.
 - `current_schema()` (`public`), `current_database()` (`imagedb`) and `version()` (`PostgreSQL 14.0 (imagedb)`,
   the PostgreSQL front end's server_version): what PostgreSQL's clients ask first. Not in a view, a CHECK or a
   generated column.
+- `pg_catalog.f(...)` calls `f` (s100: pgjdbc writes `pg_catalog.pg_get_expr(...)`), for every function and aggregate
+  imagedb has; `pg_catalog.coalesce`, `.nullif`, `.position`, `.trim` and `.cast` are refused by name (PostgreSQL's grammar
+  makes them syntax, not functions), and another qualifier names no function (42883). Not in a view, a CHECK or a generated
+  column.
 - Comments: `-- to the line's end` and `/* ... */`, nested as PostgreSQL's (64 levels), anywhere between tokens;
   a `;` inside one ends nothing. A view's, a CHECK's and a generated column's text holds none (each is stored as
   written and read again by format 1's binders), nor a `::` cast.
@@ -1565,7 +1602,7 @@ SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'orders'
 - information_schema's tables, columns, views, table_constraints, key_column_usage, check_constraints,
   referential_constraints and sequences, and pg_catalog's pg_indexes, pg_namespace, pg_class, pg_attribute, pg_type,
   pg_enum, pg_attrdef (adbin a DEFAULT's or a generated column's text as column_default spells it, which
-  `pg_get_expr(adbin, adrelid)` returns as is) and pg_description (empty: imagedb keeps no COMMENT ON), each with the columns tools read, named and meant as PostgreSQL 14's (pg_catalog's rows everyone's, as
+  `pg_get_expr(adbin, adrelid)` returns as is) and pg_description (empty: imagedb keeps no COMMENT ON) and (s100) pg_database (the one database, `imagedb`: datallowconn true, encoding UTF8, collation C), each with the columns tools read, named and meant as PostgreSQL 14's (pg_catalog's rows everyone's, as
   PostgreSQL's catalog is public: a role sees every relation's and column's name there, as in PostgreSQL, while
   information_schema shows it only what it holds a privilege on; each object's OID fixed by its kind and id, user objects from 16384; an oid an int8;
   enumsortorder the label's ordinal; dropped and system columns not listed); in FROM and JOIN (a SELECT's, a nested one's, WITH's), by its last part (`tables.table_name`) or AS;

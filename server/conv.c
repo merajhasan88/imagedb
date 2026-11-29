@@ -50,6 +50,12 @@ int imdbw_columns_of(const imdb_result *r, imdbw_msg *cols, imdb_err *e)
         if (r->ctype[i] && !c->type) return imdb_fail(e, IMDB_ERR_STATE, "a result column of engine type %u", r->ctype[i]);
         if (r->cwide[i] && (c->type == IMDBW_T_INT64 || c->type == IMDBW_T_DECIMAL)) c->type = IMDBW_T_DECIMAL;
         if (c->type == IMDBW_T_DECIMAL) c->scale = r->cscale[i]; /* precision 0: not known (38 digits) */
+        /* s101 (D40 #4): a base table's plain column's declared width, VARCHAR length or precision (the engine's cprec, set
+         * alike by a describe and a run), each within what n1-design section 4 takes: PostgreSQL's int2, int4, varchar(n) and numeric(p,s) */
+        uint16_t pc = r->cwide[i] ? 0 : r->cprec[i];
+        if (pc && c->type == IMDBW_T_INT64 && (pc == 16 || pc == 32)) c->precision = pc;
+        else if (pc && c->type == IMDBW_T_TEXT) c->precision = pc;
+        else if (pc && c->type == IMDBW_T_DECIMAL && pc <= 38 && pc >= c->scale) c->precision = pc;
         if (c->type == IMDBW_T_ENUM) {
             const imdb_enumdef *d = r->clab[i];
             if (!d) return imdb_fail(e, IMDB_ERR_STATE, "a result's ENUM column %u without its labels", i + 1u);

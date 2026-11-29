@@ -144,6 +144,39 @@ int imdb_sql_lex(const char *s, size_t n, sql_tok **out, uint32_t *ntok, imdb_er
             tk->off = (uint32_t)(i + 1);
             tk->len = (uint32_t)(j - i - 1);
             i = j + 1;
+        } else if (c == '"') { /* s100: a quoted identifier, PostgreSQL's: "" a quote, no NUL, 1 to 63 bytes once read */
+            size_t j = i + 1, content = 0;
+            for (;;) {
+                if (j >= n) {
+                    imdb_free(t);
+                    return imdb_fail(e, IMDB_ERR_SYNTAX, "unterminated quoted identifier starting at offset %zu", i);
+                }
+                if (s[j] == '"') {
+                    if (j + 1 < n && s[j + 1] == '"') {
+                        j += 2;
+                        content++;
+                        continue;
+                    }
+                    break;
+                }
+                if (!s[j]) {
+                    imdb_free(t);
+                    return imdb_fail(e, IMDB_ERR_SYNTAX, "a quoted identifier at offset %zu holds a NUL", i);
+                }
+                j++;
+                content++;
+            }
+            if (!content) {
+                imdb_free(t);
+                return imdb_fail(e, IMDB_ERR_SYNTAX, "zero-length delimited identifier at offset %zu", i);
+            }
+            if (content > IMDB_MAX_IDENT) { /* PostgreSQL cuts it with a NOTICE; imagedb refuses it, as an unquoted one */
+                imdb_free(t);
+                return imdb_fail(e, IMDB_ERR_LIMIT, "identifier at offset %zu longer than %u bytes", i, IMDB_MAX_IDENT);
+            }
+            tk->kind = TK_QIDENT;
+            tk->len = (uint32_t)(j + 1 - i); /* its quotes included: the event log's shape copies it as written */
+            i = j + 1;
         } else if (c == '$') {
             size_t j = i + 1;
             while (j < n && is_digit(s[j])) j++;
@@ -193,10 +226,21 @@ int imdb_sql_lex(const char *s, size_t n, sql_tok **out, uint32_t *ntok, imdb_er
                 }
                 imdb_free(t);
                 return imdb_fail(e, IMDB_ERR_SYNTAX, "unexpected character at offset %zu", i);
+            case '[': tk->kind = TK_LB; break; /* s100 (3): current_schemas' subscript alone (fail_at names the rest) */
+            case ']': tk->kind = TK_RB; break;
+            case '~': /* s100 (2): ~ and ~*, PostgreSQL's regular expression match (case-sensitive, ASCII-folded) */
+                if (i + 1 < n && s[i + 1] == '*') tk->kind = TK_RXI, tk->len = 2;
+                else tk->kind = TK_RX;
+                break;
             case '!':
                 if (i + 1 < n && s[i + 1] == '=') {
                     tk->kind = TK_NE;
                     tk->len = 2;
+                    break;
+                }
+                if (i + 1 < n && s[i + 1] == '~') { /* s100 (2): !~ and !~*, their negations */
+                    if (i + 2 < n && s[i + 2] == '*') tk->kind = TK_NRXI, tk->len = 3;
+                    else tk->kind = TK_NRX, tk->len = 2;
                     break;
                 }
                 /* fallthrough */
@@ -232,6 +276,7 @@ typedef struct parser {
     bool seqcall;            /* F2a-2: nextval or setval called anywhere in the statement: it writes */
     bool randcall;           /* F3d: gen_random_uuid called anywhere in it */
     bool s89call;            /* s89 (C): current_schema, current_database or version called anywhere in it */
+    uint8_t pgx;             /* s100: the front ends' forms taken anywhere in it (PGX_*), the top statement's at the end */
 } parser;
 
 static int parse_nested(parser *p, sql_stmt *outer, const char *name); /* P2 S4 */
@@ -282,10 +327,39 @@ static bool kw(parser *p, const char *k)
     return true;
 }
 
+/* s100: a quoted identifier where none is taken yet (every place but an output column's alias and an ORDER BY key
+ * naming one): by name, never as a syntax error past it */
+static int qident_refused(parser *p)
+{
+    return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "a quoted identifier (\"x\", at offset %u) names an output column (AS "
+                     "\"x\") alone, for now", p->t[p->i].off);
+}
+
 static int fail_at(parser *p, const char *what)
 {
+    if (p->t[p->i].kind == TK_QIDENT) return qident_refused(p); /* s100 */
+    if (p->t[p->i].kind == TK_LB || p->t[p->i].kind == TK_RB) /* s100 (3): arrays */
+        return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "an array subscript or ARRAY[...] (offset %u): imagedb has no arrays "
+                         "(current_schemas(b) alone, in = ANY (...) and (...)[k])", p->t[p->i].off);
     return imdb_fail(p->e, IMDB_ERR_SYNTAX, "syntax error at offset %u: expected %s", p->t[p->i].off, what);
 }
+
+/* s100: a quoted identifier's name, "" read as ", its bytes as written (the lexer bounded them: 1 to 63, no NUL) */
+static int qname(parser *p, char out[IMDB_MAX_IDENT + 1])
+{
+    const sql_tok *t = &p->t[p->i];
+    if (t->kind != TK_QIDENT) return fail_at(p, "a quoted identifier");
+    size_t k = 0;
+    for (uint32_t q = t->off + 1; q + 1 < t->off + t->len && k < IMDB_MAX_IDENT; q++) {
+        out[k++] = p->s[q];
+        if (p->s[q] == '"') q++; /* "" */
+    }
+    out[k] = 0;
+    p->pgx |= PGX_QUOTED;
+    p->i++;
+    return IMDB_OK;
+}
+
 
 static int expect_kw(parser *p, const char *k)
 {
@@ -322,6 +396,15 @@ static int ident(parser *p, char out[IMDB_MAX_IDENT + 1])
     if (t->kind != TK_IDENT || is_reserved(p, p->i)) return fail_at(p, "an identifier");
     if (!imdb_ident_fold(p->s + t->off, t->len, out)) return fail_at(p, "a valid identifier");
     p->i++;
+    return IMDB_OK;
+}
+
+/* s100: a SELECT item's alias: AS name, a name alone (not a reserved word), or either quoted (case and bytes kept) */
+static int item_alias(parser *p, char out[IMDB_MAX_IDENT + 1])
+{
+    bool as = kw(p, "as");
+    if (p->t[p->i].kind == TK_QIDENT) return qname(p, out);
+    if (as || (p->t[p->i].kind == TK_IDENT && !is_reserved(p, p->i))) return ident(p, out);
     return IMDB_OK;
 }
 
@@ -688,6 +771,32 @@ static int fn_call(parser *p, uint8_t fn, uint16_t *out, unsigned depth)
     return IMDB_OK;
 }
 
+/* s100 (3): [pg_catalog.]current_schemas(TRUE | FALSE) from token at: its tokens' count, 0 when not that form; *b the
+ * flag. Each token's kind read only when the one before it is no end */
+static uint32_t schemas_at(const parser *p, uint32_t at, bool *b)
+{
+    uint32_t i = at;
+    if (tok_is_kw(p, i, "pg_catalog") && p->t[i + 1].kind == TK_DOT) i += 2;
+    if (!tok_is_kw(p, i, "current_schemas") || p->t[i + 1].kind != TK_LP) return 0;
+    bool t = tok_is_kw(p, i + 2, "true");
+    if (!t && !tok_is_kw(p, i + 2, "false")) return 0;
+    if (p->t[i + 3].kind != TK_RP) return 0;
+    *b = t;
+    return i + 4 - at;
+}
+
+/* s100 (3): element k of current_schemas(b)'s list as its node: EX_FN FN_CURRENT_SCHEMAS, sub k (at most 127: past the
+ * list, NULL) with 0x80 for TRUE. The parser's alone: no name calls it (current_schemas returns an array imagedb has
+ * not, so = ANY (current_schemas(b)) is IN over its elements and (current_schemas(b))[k] the element) */
+static int schemas_elem(parser *p, bool b, uint64_t k, uint16_t *out)
+{
+    if (ex_new(p, EX_FN, 0, 0, out)) return p->e->code;
+    p->st->ex[*out].fn = FN_CURRENT_SCHEMAS;
+    p->st->ex[*out].sub = (uint8_t)((k > 127 ? 127u : (unsigned)k) | (b ? 0x80u : 0u));
+    p->pgx |= PGX_SCHEMAS;
+    return IMDB_OK;
+}
+
 /* CASE [operand] WHEN a THEN b ... [ELSE c] END (CASE eaten) */
 static int case_expr(parser *p, uint16_t *out, unsigned depth)
 {
@@ -889,6 +998,19 @@ static bool win_below(const sql_stmt *st, uint16_t k, bool root)
 static int primary(parser *p, uint16_t *out, unsigned depth)
 {
     if (depth > IMDB_MAX_EXPR_DEPTH) return too_deep(p);
+    if (p->t[p->i].kind == TK_LP) { /* s100 (3): (current_schemas(b))[k], getSchemas' form: the element */
+        bool b = false;
+        uint32_t n = schemas_at(p, p->i + 1, &b);
+        if (n && p->t[p->i + 1 + n].kind == TK_RP && p->t[p->i + 2 + n].kind == TK_LB) {
+            p->i += 3 + n;
+            uint64_t k;
+            if (p->t[p->i].kind != TK_INT)
+                return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "(current_schemas(b))[k] takes an integer literal k (offset %u)",
+                                 p->t[p->i].off);
+            if (uint_lit(p, &k) || expect(p, TK_RB, "]")) return p->e->code;
+            return schemas_elem(p, b, k, out);
+        }
+    }
     if (tok(p, TK_LP)) {
         if (tok_is_kw(p, p->i, "select")) return subq(p, 0, out); /* P2 S4: a scalar subquery */
         if (bexpr(p, out, depth + 1)) return p->e->code; /* (a + 1) and (a > 1 OR b < 2) alike */
@@ -897,6 +1019,28 @@ static int primary(parser *p, uint16_t *out, unsigned depth)
     if (tok_is_kw(p, p->i, "exists") && p->t[p->i + 1].kind == TK_LP) { /* P2 S4 */
         p->i += 2;
         return subq(p, 1, out);
+    }
+    /* s100 (0b): s.f(...): pg_catalog.f calls f itself (pgjdbc's pg_catalog.pg_get_expr; every function and aggregate
+     * imagedb has lives there in PostgreSQL), through the unqualified paths below (fn_call's statement flags with it);
+     * another qualifier names no function (L1's 42883). Each kind tested before the next is read: none reads past the end */
+    if (p->t[p->i].kind == TK_IDENT && p->t[p->i + 1].kind == TK_DOT && p->t[p->i + 2].kind == TK_IDENT &&
+        p->t[p->i + 3].kind == TK_LP) {
+        char qs[IMDB_MAX_IDENT + 1], qf[IMDB_MAX_IDENT + 1];
+        const sql_tok *a = &p->t[p->i], *f = &p->t[p->i + 2];
+        if (!imdb_ident_fold(p->s + a->off, a->len, qs) || !imdb_ident_fold(p->s + f->off, f->len, qf))
+            return fail_at(p, "a valid identifier");
+        if (strcmp(qs, "pg_catalog"))
+            return imdb_fail_c(p->e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION, "function %s.%s does not exist", qs, qf);
+        /* PostgreSQL's grammar makes these syntax, not functions: qualified, they are another call or none */
+        static const char *const syn[] = {"coalesce", "nullif", "position", "trim", "cast", "case", "exists",
+                                          "current_timestamp", "localtimestamp", "current_date", "localtime",
+                                          "current_time"};
+        for (size_t k = 0; k < sizeof syn / sizeof *syn; k++)
+            if (!strcmp(qf, syn[k]))
+                return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "pg_catalog.%s: PostgreSQL's grammar reads %s as syntax, not a "
+                                 "function: write it unqualified", syn[k], syn[k]);
+        p->i += 2; /* the qualifier and its dot: the name and its ( are next */
+        p->pgx |= PGX_QCALL;
     }
     uint8_t agg = tok_is_kw(p, p->i, "count") ? AGG_COUNT : tok_is_kw(p, p->i, "sum") ? AGG_SUM
                 : tok_is_kw(p, p->i, "min")   ? AGG_MIN   : tok_is_kw(p, p->i, "max") ? AGG_MAX
@@ -956,6 +1100,9 @@ static int primary(parser *p, uint16_t *out, unsigned depth)
         }
     if (tok_is_kw(p, p->i, "current_time"))
         return imdb_fail(p->e, IMDB_ERR_INVALID, "CURRENT_TIME is a time with a zone, which imagedb has not: write LOCALTIME");
+    if (tok_is_kw(p, p->i, "current_schemas") && p->t[p->i + 1].kind == TK_LP) /* s100 (3) */
+        return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "current_schemas(...) returns an array, which imagedb has not: it stands "
+                         "in = ANY (current_schemas(b)) and (current_schemas(b))[k] alone, b TRUE or FALSE");
     if (p->t[p->i].kind == TK_IDENT && p->t[p->i + 1].kind == TK_LP) { /* an identifier is not the end: i + 1 exists */
         uint8_t wf = wf_named(p, p->i); /* P2 S6 */
         if (wf) return window_call(p, wf, out, depth);
@@ -986,30 +1133,39 @@ static int primary(parser *p, uint16_t *out, unsigned depth)
  * tighter than every operator (PostgreSQL's table ranks :: below . alone: above a sign too, so -1::INT is -(1::INT),
  * unary's rule), left to right (x::TEXT::INT64 casts twice). The front ends' dialect: no stored text holds one (format 1's
  * binders, the frozen binary's and the auditor's, lex no ':'), so a statement holding one is st->dcast, refused by CREATE
- * VIEW, the view re-bind of replay and VERIFY and every CHECK and generated text. PostgreSQL's object identifier types
- * refused by name here alone (x::regclass: imagedb has no OIDs); CAST(x AS regclass) keeps CAST's ENUM-name rule, so a
- * stored view's CAST to an ENUM of that name binds as it did */
+ * VIEW, the view re-bind of replay and VERIFY and every CHECK and generated text. s100 (1): ::regclass and ::regtype
+ * taken (the node's oidk: an INT64, the name's OID, resolved at its bind); PostgreSQL's other object identifier types
+ * refused by name here alone (each needs a catalog imagedb has not); CAST(x AS regclass) keeps CAST's ENUM-name rule, so
+ * a stored view's CAST to an ENUM of that name binds as it did */
 static int postfix(parser *p, uint16_t *out, unsigned depth)
 {
-    static const char *const oidt[] = {"oid", "regclass", "regcollation", "regconfig", "regdictionary", "regnamespace",
-                                       "regoper", "regoperator", "regproc", "regprocedure", "regrole", "regtype"};
+    static const char *const oidt[] = {"oid", "regcollation", "regconfig", "regdictionary", "regnamespace",
+                                       "regoper", "regoperator", "regproc", "regprocedure", "regrole"};
     if (primary(p, out, depth)) return p->e->code;
     while (tok(p, TK_DCOLON)) {
         for (size_t k = 0; k < sizeof oidt / sizeof *oidt; k++)
             if (tok_is_kw(p, p->i, oidt[k]))
-                return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "::%s: PostgreSQL's object identifier types are not in imagedb "
-                                                             "(it has no OIDs)", oidt[k]);
+                return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "::%s: of PostgreSQL's object identifier types imagedb takes "
+                                                             "regclass and regtype alone", oidt[k]);
+        uint8_t oidk = tok_is_kw(p, p->i, "regclass") ? 1 : tok_is_kw(p, p->i, "regtype") ? 2 : 0;
         imdb_column c;
         memset(&c, 0, sizeof c);
         char tn[IMDB_MAX_IDENT + 1] = "";
         uint16_t a = *out;
-        if (col_type(p, &c, tn) || ex_new(p, EX_CAST, a, 0, out)) return p->e->code; /* (ex_new bounds the chain's height) */
+        if (oidk) { /* s100 (1): a name's OID, an INT64 */
+            p->i++;
+            c.type = IMDB_T_INT64;
+            if (ex_new(p, EX_CAST, a, 0, out)) return p->e->code;
+        } else if (col_type(p, &c, tn) || ex_new(p, EX_CAST, a, 0, out)) {
+            return p->e->code; /* (ex_new bounds the chain's height) */
+        }
         sql_expr *x = &p->st->ex[*out];
         x->ctype = c.type;
         x->cscale = c.scale;
         x->cprec = c.precision;
         x->cvlen = c.vlen;
         x->dcolon = true;
+        x->oidk = oidk;
         if (c.type == IMDB_T_ENUM) memcpy(x->col, tn, sizeof tn); /* its type's name, resolved at binding (CAST's) */
     }
     return IMDB_OK;
@@ -1078,17 +1234,29 @@ static int aexpr(parser *p, uint16_t *out, unsigned depth)
     }
 }
 
-/* P2 S1: a || b || ...: below + and -, above the comparisons (as PostgreSQL ranks it), each a two-argument CONCAT */
+/* P2 S1: a || b || ...: below + and -, above the comparisons (as PostgreSQL ranks it), each a two-argument CONCAT.
+ * s100 (2): ~, ~*, !~ and !~* at this level too, PostgreSQL's "any other operator", left to right with || (a || b ~ c is
+ * (a || b) ~ c; -x ~ y and x::t ~ y bind the sign and the cast first), each an EX_CMP of its own code: PGX_REGEX */
 static int cexpr(parser *p, uint16_t *out, unsigned depth)
 {
     if (aexpr(p, out, depth)) return p->e->code;
-    while (tok(p, TK_CONCAT)) {
+    for (;;) {
+        uint8_t k = p->t[p->i].kind;
+        uint8_t rx = k == TK_RX ? CMP_RX : k == TK_RXI ? CMP_RXI : k == TK_NRX ? CMP_NRX : k == TK_NRXI ? CMP_NRXI : 0;
+        if (rx) {
+            p->i++;
+            uint16_t r;
+            if (aexpr(p, &r, depth) || ex_new(p, EX_CMP, *out, r, out)) return p->e->code;
+            p->st->ex[*out].cmp = rx;
+            p->pgx |= PGX_REGEX;
+            continue;
+        }
+        if (!tok(p, TK_CONCAT)) return IMDB_OK;
         uint16_t el[2] = {*out, 0}, args;
         if (aexpr(p, &el[1], depth) || list_build(p, el, 2, &args) || ex_new(p, EX_FN, args, 0, out)) return p->e->code;
         p->st->ex[*out].fn = FN_CONCAT;
         p->st->ex[*out].nargs = 2;
     }
-    return IMDB_OK;
 }
 
 /* bcmp: one comparison, or the operand alone (a BOOL, or no condition: the binder's to say) */
@@ -1119,6 +1287,18 @@ static int b_cmp(parser *p, uint16_t *out, unsigned depth)
     } else if (kw(p, "between")) { /* its AND is its own, not a conjunction's */
         op = CMP_BETWEEN;
         if (cexpr(p, &r, depth) || expect_kw(p, "and") || cexpr(p, &x3, depth)) return p->e->code;
+    } else if (p->t[p->i].kind == TK_EQ && (tok_is_kw(p, p->i + 1, "any") || tok_is_kw(p, p->i + 1, "some")) &&
+               p->t[p->i + 2].kind == TK_LP) { /* s100 (3): = ANY (current_schemas(b)), TypeInfoCache's: IN over its elements */
+        bool b = false;
+        uint32_t at = p->t[p->i + 1].off, n = schemas_at(p, p->i + 3, &b);
+        if (!n || p->t[p->i + 3 + n].kind != TK_RP)
+            return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "= ANY (...) at offset %u takes current_schemas(TRUE | FALSE) alone: "
+                             "imagedb has no arrays (a list: IN (...); a subquery: IN (SELECT ...))", at);
+        p->i += 4 + n;
+        uint16_t el[2];
+        if (schemas_elem(p, b, 1, &el[0]) || (b && schemas_elem(p, b, 2, &el[1])) || list_build(p, el, b ? 2 : 1, &r))
+            return p->e->code;
+        op = CMP_IN;
     } else {
         switch (p->t[p->i].kind) {
         case TK_EQ: op = CMP_EQ; break;
@@ -1130,6 +1310,10 @@ static int b_cmp(parser *p, uint16_t *out, unsigned depth)
         default: return IMDB_OK;
         }
         p->i++;
+        if ((tok_is_kw(p, p->i, "any") || tok_is_kw(p, p->i, "some") || tok_is_kw(p, p->i, "all")) &&
+            p->t[p->i + 1].kind == TK_LP) /* s100 (3): every other array comparison */
+            return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "ANY, SOME and ALL at offset %u: imagedb has no arrays (= ANY "
+                             "(current_schemas(b)) alone; a list: IN (...))", p->t[p->i].off);
         if (cexpr(p, &r, depth)) return p->e->code;
     }
     uint16_t k;
@@ -2692,9 +2876,7 @@ static int parse_core(parser *p, sql_stmt *st)
                                                          "from a derived table)");
             it->off = from;
             it->len = p->t[p->i - 1].off + p->t[p->i - 1].len + (p->t[p->i - 1].kind == TK_STR) - from;
-            if (kw(p, "as") ? ident(p, it->alias) /* P2 S1: an alias, with AS or without it */
-                              : p->t[p->i].kind == TK_IDENT && !is_reserved(p, p->i) && ident(p, it->alias))
-                return p->e->code;
+            if (item_alias(p, it->alias)) return p->e->code; /* P2 S1: an alias, with AS or without it; s100: quoted too */
             const sql_expr *x = &st->ex[k], *a = x->op == EX_AGG && x->l ? &st->ex[x->l] : NULL;
             if (x->op == EX_COL) { /* today's shapes: a column, an aggregate of a column, COUNT(*) */
                 memcpy(it->qual, x->qual, sizeof it->qual);
@@ -2874,6 +3056,16 @@ static int parse_tail(parser *p, sql_stmt *st)
                 if (pos < 1 || pos > IMDB_MAX_COLS) return imdb_fail(p->e, IMDB_ERR_INVALID, "ORDER BY %llu: no such item",
                                                                        (unsigned long long)pos);
                 st->ord_pos[o] = (uint16_t)pos;
+            } else if (t->kind == TK_QIDENT) { /* s100: a quoted name, an output column's alone (AS "x": its bytes exactly) */
+                char qn[IMDB_MAX_IDENT + 1];
+                uint32_t at = t->off;
+                if (qname(p, qn)) return p->e->code;
+                uint16_t i = 0;
+                while (i < st->nitems && strcmp(st->items[i].alias, qn)) i++;
+                if (i == st->nitems)
+                    return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "ORDER BY's quoted name at offset %u names no output column: "
+                                     "a quoted identifier names an output column (AS \"x\") alone, for now", at);
+                st->ord_pos[o] = (uint16_t)(i + 1);
             } else if (bexpr(p, &st->ord_ex[o], 0)) {
                 return p->e->code;
             }
@@ -3383,7 +3575,7 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
     sql_tok *t;
     uint32_t nt;
     if (imdb_sql_lex(s, n, &t, &nt, e)) return e->code;
-    parser p = {s, t, nt, 0, e, st, 0, 0, 0, false, false, false, false};
+    parser p = {s, t, nt, 0, e, st, 0, 0, 0, false, false, false, false, 0};
     bool bcm = false, dcm = false; /* s89 (M5): a block comment anywhere, the EOF token's (a trailing one) too; s97: a :: */
     for (uint32_t k = 0; k <= nt; k++) bcm |= t[k].bc != 0, dcm |= t[k].kind == TK_DCOLON;
     uint16_t maxp = 0; /* N2a: the greatest $n the text names (imdb_describe's count) */
@@ -3649,6 +3841,9 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
         }
     } else if (kw(&p, "set")) {
         st->kind = ST_SET;
+        /* s102 (D40 #15): SET LOCAL, until the block ends; SET SESSION, the default scope (not SESSION CHARACTERISTICS) */
+        if (kw(&p, "local")) st->set_local = true;
+        else if (tok_is_kw(&p, p.i, "session") && !tok_is_kw(&p, p.i + 1, "characteristics")) p.i++;
         if (tok_is_kw(&p, p.i, "session") && tok_is_kw(&p, p.i + 1, "characteristics")) { /* slice 3a: the session's defaults */
             p.i += 2;
             st->kind = ST_SET_SESSCHAR;
@@ -3703,6 +3898,7 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
     if (!rc) st->s89_call = p.s89call; /* s89 (C) */
     if (!rc) st->bcomment = bcm; /* s89 (M5) */
     if (!rc) st->dcast = dcm; /* s97 (D40 #20): a :: in a parsed text is a cast (nothing else reads the token) */
+    if (!rc) st->pgx = p.pgx; /* s100: every form a nested SELECT took too (the parser is one for the text) */
     if (!rc && explain && p.seqcall) /* F2a-2: EXPLAIN runs nothing, and would hand out no value */
         rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "EXPLAIN of a statement calling nextval or setval");
     if (!rc && explain) { /* P1 Q1: its own kind, so no test of the inner kind (a write's autocommit, FOR UPDATE's locks) */

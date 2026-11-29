@@ -170,14 +170,14 @@ fn every_type_round_trips() {
             shape,
             vec![
                 (Type::Int64, 0, 0),
-                (Type::Int64, 0, 0), // conv.c:52: a result's widths are not sent (precision 0)
-                (Type::Int64, 0, 0),
+                (Type::Int64, 16, 0), // s101: a base table's plain column's width (conv.c imdbw_columns_of)
+                (Type::Int64, 32, 0),
                 (Type::Float64, 0, 0),
                 (Type::Bool, 0, 0),
                 (Type::Text, 0, 0),
-                (Type::Text, 0, 0), // nor a VARCHAR's length
-                (Type::Decimal, 0, 6), // a DECIMAL's precision not known: 38 digits at its scale
-                (Type::Decimal, 0, 2),
+                (Type::Text, 5, 0), // its VARCHAR's length
+                (Type::Decimal, 38, 6), // its DECIMAL's precision
+                (Type::Decimal, 10, 2),
                 (Type::Timestamp, 0, 0),
                 (Type::TimestampTz, 0, 0),
                 (Type::Date, 0, 0),

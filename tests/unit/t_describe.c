@@ -1581,6 +1581,53 @@ static void t_describe_text_params(void)
     imdb_session_close(&g_s);
     imdb_close(db);
 }
+/* s101 (D40 #22): a describe's columns' origins, RowDescription's table OID and attribute number: a plain column of one
+ * base table its table's imdb_pg_oid and its position + 1 (pg_attribute's numbers), a star's every column; an expression,
+ * an aggregate, a view's, a derived table's and a join's none (0), as s101 builds them */
+static bool origins_are(const char *sql, uint16_t n, const uint32_t *rel, const uint16_t *att)
+{
+    imdb_err e = {0};
+    imdb_result d;
+    imdb_result_init(&d);
+    bool ok = !imdb_prepare(&g_s, "o", sql, strlen(sql), &e) && !imdb_describe(&g_s, "o", &d, NULL, NULL, &e) && d.ncols == n;
+    for (uint16_t i = 0; ok && i < n; i++) ok = d.corel[i] == rel[i] && d.catt[i] == att[i];
+    if (!ok) {
+        fprintf(stderr, "    origins of %s: %s (%u columns)", sql, e.msg, (unsigned)d.ncols);
+        for (uint16_t i = 0; i < d.ncols && i < 8; i++) fprintf(stderr, " %u.%u", d.corel[i], (unsigned)d.catt[i]);
+        fprintf(stderr, "\n");
+    }
+    imdb_result_free(&d);
+    imdb_deallocate(&g_s, "o", &e);
+    return ok;
+}
+
+static void t_describe_origins(void)
+{
+    imdb_db *db = d_setup(0);
+    CHECK(db);
+    if (!db) return;
+    const imdb_table *t = imdb_table_by_name(db, "t"), *u = imdb_table_by_name(db, "u");
+    CHECK(t && u);
+    if (t && u) {
+        uint32_t to = imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 0), uo = imdb_pg_oid(IMDB_PGOID_TABLE, u->s.id, 0);
+        const uint32_t r1[] = {to, to, 0}, r2[] = {uo, uo, uo}, z[] = {0, 0, 0};
+        const uint16_t a1[] = {4, 1, 0}, a2[] = {1, 2, 3}, za[] = {0, 0, 0};
+        CHECK(origins_are("SELECT s, id, g + 1 FROM t", 3, r1, a1));
+        CHECK(origins_are("SELECT * FROM u", 3, r2, a2));
+        CHECK(origins_are("SELECT COUNT(*), MAX(id) FROM t", 2, z, za));
+        CHECK(origins_are("SELECT id, s FROM v", 2, z, za));
+        CHECK(origins_are("SELECT t.id, u.x FROM t JOIN u ON u.tid = t.id", 2, z, za));
+        CHECK(origins_are("SELECT x FROM (SELECT x FROM u) AS q", 1, z, za));
+        const uint32_t rw[] = {to, 0};
+        const uint16_t aw[] = {1, 0};
+        CHECK(origins_are("SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM t", 2, rw, aw)); /* the window's column none */
+        CHECK(origins_are("SELECT id FROM t UNION SELECT id FROM u", 1, z, za));
+        CHECK(origins_are("WITH w AS (SELECT id FROM u) SELECT id FROM w", 1, z, za));
+    }
+    imdb_session_close(&g_s);
+    imdb_close(db);
+}
+
 const test_case describe_tests[] = {
     {"describe_corpus", t_describe_corpus},
     {"describe_lake", t_describe_lake},
@@ -1600,5 +1647,6 @@ const test_case describe_tests[] = {
     {"describe_constraints", t_describe_constraints},
     {"describe_unknown", t_describe_unknown},
     {"describe_text_params", t_describe_text_params},
+    {"describe_origins", t_describe_origins},
 };
 const size_t describe_ntests = sizeof describe_tests / sizeof *describe_tests;

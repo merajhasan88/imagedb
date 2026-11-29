@@ -1159,21 +1159,19 @@ void pgfe_put_rowdesc(imdbw_buf *b, const imdbw_msg *cols)
     msg_end(b, at);
 }
 
+/* s100 (4): a parameter's OID by the engine's one table, imdb_pg_type_oid (the OIDs pg_type and pg_attribute show), its
+ * width an INT64's (16, 32, or 0); the front end's two differences kept here, explicit: an ENUM goes to a client as text
+ * (25: its labels are sent and bound as text, slice 1), where the catalog names the type's own OID, and an undecided type
+ * (0), or one the table has no OID for, is text, as the client binds it */
 uint32_t pgfe_param_oid(uint8_t type, uint8_t width)
 {
-    imdbw_col c;
+    if (!type || type == IMDB_T_ENUM) return 25;
+    imdb_column c;
     memset(&c, 0, sizeof c);
-    static const uint8_t to_wire[] = {[IMDB_T_INT64] = IMDBW_T_INT64, [IMDB_T_FLOAT64] = IMDBW_T_FLOAT64, [IMDB_T_BOOL] = IMDBW_T_BOOL,
-                                      [IMDB_T_TEXT] = IMDBW_T_TEXT, [IMDB_T_DECIMAL] = IMDBW_T_DECIMAL,
-                                      [IMDB_T_TIMESTAMP] = IMDBW_T_TIMESTAMP, [IMDB_T_TIMESTAMPTZ] = IMDBW_T_TIMESTAMPTZ,
-                                      [IMDB_T_DATE] = IMDBW_T_DATE, [IMDB_T_TIME] = IMDBW_T_TIME, [IMDB_T_UUID] = IMDBW_T_UUID,
-                                      [IMDB_T_BYTEA] = IMDBW_T_BYTEA, [IMDB_T_INTERVAL] = IMDBW_T_INTERVAL,
-                                      [IMDB_T_ENUM] = IMDBW_T_TEXT};
-    c.type = type < sizeof to_wire ? to_wire[type] : 0;
-    if (c.type == IMDBW_T_INT64) c.precision = width;
-    int16_t size;
-    int32_t typmod;
-    return c.type ? pgfe_oid(&c, &size, &typmod) : 25; /* undecided: text, as the client binds it */
+    c.type = type;
+    if (type == IMDB_T_INT64) c.precision = width;
+    uint32_t oid = imdb_pg_type_oid(&c);
+    return oid ? oid : 25;
 }
 
 void pgfe_oid_type(uint32_t oid, uint8_t *type, uint8_t *width)
@@ -1488,7 +1486,11 @@ void pgfe_bin(const imdbw_value *v, const imdbw_col *c, imdbw_buf *b)
     }
 }
 
-void pgfe_put_rowdesc_fmt(imdbw_buf *b, const imdbw_msg *cols, uint16_t n, const uint8_t *codes)
+/* s101 (D40 #22): RowDescription with each column's origin, its table OID and attribute number (the engine's imdb_result
+ * corel and catt, a describe's: pg_attribute's numbers, pgjdbc's isNullable reads them), 0 where rel is NULL or a column
+ * has none */
+void pgfe_put_rowdesc_orig(imdbw_buf *b, const imdbw_msg *cols, uint16_t n, const uint8_t *codes, const uint32_t *rel,
+                           const uint16_t *att)
 {
     size_t at = msg_begin(b, 'T');
     p16(b, cols->ncols);
@@ -1498,8 +1500,13 @@ void pgfe_put_rowdesc_fmt(imdbw_buf *b, const imdbw_msg *cols, uint16_t n, const
         int32_t typmod;
         uint32_t oid = pgfe_oid(c, &size, &typmod);
         pstr(b, c->name);
-        p32(b, 0), p16(b, 0), p32(b, oid), p16(b, (uint16_t)size), p32(b, (uint32_t)typmod);
+        p32(b, rel ? rel[i] : 0), p16(b, rel && att ? att[i] : 0), p32(b, oid), p16(b, (uint16_t)size), p32(b, (uint32_t)typmod);
         p16(b, n == 0 ? 0 : n == 1 ? codes[0] : i < n ? codes[i] : 0);
     }
     msg_end(b, at);
+}
+
+void pgfe_put_rowdesc_fmt(imdbw_buf *b, const imdbw_msg *cols, uint16_t n, const uint8_t *codes)
+{
+    pgfe_put_rowdesc_orig(b, cols, n, codes, NULL, NULL);
 }

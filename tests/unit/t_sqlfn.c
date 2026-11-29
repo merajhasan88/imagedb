@@ -2,7 +2,11 @@
  * form at its edges (NULLs, types, UTF-8, the rounding rules), every refusal with its message, the forms in WHERE
  * under each access path with cross_check on and in a join, computed TEXT under a 1 MiB statement ceiling (the
  * arena released per row), and a LIKE stopped inside one long match by statement_timeout. */
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "../../src/db.h"
 #include "../../src/sql.h"
@@ -373,6 +377,67 @@ static void t_sqlfn_like_cancel(void)
     done(db);
 }
 
+/* s100 (2): the regular expression matcher's worst case its bounds allow, LIKE's precedent above: a TEXT of 65,535 bytes
+ * against a pattern of 511 bytes whose 512 states stay alive at every character and never reach the match (255 a* then
+ * a b), about 65,535 x 512 x 2 = 6.7e7 state visits. Timed and printed (the estimate in design.md to be replaced by this
+ * number), answered without a timeout, then stopped inside its one match by statement_timeout (each visit counted, every
+ * 2^16 asked) and by another thread's cancel */
+typedef struct {
+    imdb_session *s;
+    atomic_int go; /* (atomic: the suite runs under TSan too) */
+} rx_cancel_arg;
+
+static void *rx_canceller(void *p)
+{
+    rx_cancel_arg *a = p;
+    while (!atomic_load(&a->go)) sched_yield();
+    struct timespec ts = {0, 20 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+    imdb_session_cancel(a->s);
+    return NULL;
+}
+
+static void t_sqlfn_regex_cancel(void)
+{
+    imdb_db *db = open_fresh();
+    CHECK(db != NULL);
+    if (!db) return;
+    CHECK(run("CREATE TABLE l (id INT64 PRIMARY KEY, s TEXT)") == 0);
+    imdb_buf b;
+    imdb_buf_init(&b);
+    imdb_buf_put_str(&b, "INSERT INTO l VALUES (1, '");
+    for (uint32_t i = 0; i < IMDB_MAX_TEXT; i++) imdb_buf_put_u8(&b, 'a');
+    imdb_buf_put_str(&b, "')");
+    imdb_buf_put_u8(&b, 0);
+    CHECK(!imdb_buf_check(&b, &g_e) && !run((const char *)b.p));
+    b.len = 0;
+    imdb_buf_put_str(&b, "SELECT COUNT(*) FROM l WHERE s ~ '");
+    for (int i = 0; i < 255; i++) imdb_buf_put_str(&b, "a*");
+    imdb_buf_put_str(&b, "b'");
+    imdb_buf_put_u8(&b, 0);
+    CHECK(!imdb_buf_check(&b, &g_e));
+    uint64_t t0 = imdb_mono_ns();
+    CHECK(!strcmp(body(csv((const char *)b.p)), "0\n"));
+    double sec = (double)(imdb_mono_ns() - t0) / 1e9;
+    printf("    regex worst case: a 65,535-byte TEXT against 255 a* then b: %.3f s\n", sec);
+    CHECK(run("SET statement_timeout = 1") == 0);
+    int rc = run((const char *)b.p);
+    CHECK(rc == IMDB_ERR_CANCELLED && strstr(g_e.msg, "statement timeout"));
+    CHECK(run("SET statement_timeout = 0") == 0);
+    if (sec > 0.1) { /* another thread's cancel lands inside the match when one match outlasts its 20 ms */
+        rx_cancel_arg a = {.s = &g_s};
+        atomic_init(&a.go, 0);
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, rx_canceller, &a) == 0);
+        atomic_store(&a.go, 1);
+        rc = run((const char *)b.p);
+        pthread_join(th, NULL);
+        CHECK(rc == IMDB_ERR_CANCELLED);
+    }
+    imdb_buf_free(&b);
+    done(db);
+}
+
 /* computed TEXT that outlives its row: ORDER BY and DISTINCT keys, OFFSET's window, a group's extreme, a join's keys,
  * a transaction's writes, each over 60,000 rows (a reset arena would still hold a small table's old bytes); an empty
  * extreme; answers known from the data (s's number is id % 10000, g is id % 7) */
@@ -468,6 +533,7 @@ const test_case sqlfn_tests[] = {
     {"sqlfn_paths", t_sqlfn_paths},
     {"sqlfn_memory", t_sqlfn_memory},
     {"sqlfn_like_cancel", t_sqlfn_like_cancel},
+    {"sqlfn_regex_cancel", t_sqlfn_regex_cancel}, /* s100 */
     {"sqlfn_keys", t_sqlfn_keys},
 };
 const size_t sqlfn_ntests = sizeof sqlfn_tests / sizeof *sqlfn_tests;

@@ -886,6 +886,69 @@ static void t_pgfe_binary(void)
         imdbw_buf_free(&xb);
     }
 }
+/* s100 (4): one OID table: a parameter's OID (ParameterDescription's) is the engine's imdb_pg_type_oid for every engine type
+ * and INT64 width, as pg_type and pg_attribute show them, but the front end's two named exceptions, an ENUM and no type
+ * (text, 25); each read back by pgfe_oid_type as its type and width (a numeric's scale its use's) */
+static void t_pgfe_param_oids(void)
+{
+    int bad = 0;
+    for (unsigned t = 0; t <= IMDB_T_ENUM + 1u; t++)
+        for (unsigned w = 0; w < 3; w++) {
+            uint8_t width = w == 0 ? 0 : w == 1 ? 16 : 32;
+            if (t != IMDB_T_INT64 && width) continue;
+            uint32_t got = pgfe_param_oid((uint8_t)t, width);
+            imdb_column c;
+            memset(&c, 0, sizeof c);
+            c.type = (uint8_t)t;
+            if (t == IMDB_T_INT64) c.precision = width;
+            uint32_t eng = t ? imdb_pg_type_oid(&c) : 0;
+            if (!t || t == IMDB_T_ENUM || !eng) {
+                if (got != 25) bad++, fprintf(stderr, "    type %u: %u, want text (25)\n", t, got);
+                continue;
+            }
+            if (got != eng) bad++, fprintf(stderr, "    type %u width %u: front end %u, engine %u\n", t, width, got, eng);
+            uint8_t bt, bw;
+            pgfe_oid_type(got, &bt, &bw);
+            if (t != IMDB_T_DECIMAL && (bt != t || bw != width))
+                bad++, fprintf(stderr, "    OID %u read back as type %u width %u\n", got, bt, bw);
+        }
+    CHECK(bad == 0);
+    CHECK(pgfe_param_oid(IMDB_T_INT64, 32) == 23 && pgfe_param_oid(IMDB_T_TEXT, 0) == 25 && pgfe_param_oid(IMDB_T_DECIMAL, 0) == 1700);
+}
+
+/* s101 (D40 #22): RowDescription's table OID and attribute number from a describe's origins; without them 0, as before */
+static void t_pgfe_rowdesc_orig(void)
+{
+    imdbw_col cols[2];
+    memset(cols, 0, sizeof cols);
+    snprintf(cols[0].name, sizeof cols[0].name, "id"), cols[0].type = IMDBW_T_INT64;
+    snprintf(cols[1].name, sizeof cols[1].name, "s"), cols[1].type = IMDBW_T_TEXT;
+    imdbw_msg cm = {.type = IMDBW_COLUMNS, .cols = cols, .ncols = 2};
+    const uint32_t rel[] = {16384, 0};
+    const uint16_t att[] = {3, 0};
+    for (int with = 0; with < 2; with++) {
+        imdbw_buf b;
+        imdbw_buf_init(&b);
+        if (with) pgfe_put_rowdesc_orig(&b, &cm, 0, NULL, rel, att);
+        else pgfe_put_rowdesc_fmt(&b, &cm, 0, NULL);
+        CHECK(!b.err && b.len > 7 && b.p[0] == 'T');
+        /* 'T', u32 length, u16 count; each field: its name and a NUL, u32 table OID, u16 attribute number, u32 type OID, i16
+         * size, i32 typmod, u16 format */
+        size_t at = 7;
+        for (int i = 0; i < 2 && !b.err; i++) {
+            while (at < b.len && b.p[at]) at++;
+            at++;
+            CHECK(at + 18 <= b.len);
+            if (at + 18 > b.len) break;
+            uint32_t to = (uint32_t)b.p[at] << 24 | (uint32_t)b.p[at + 1] << 16 | (uint32_t)b.p[at + 2] << 8 | b.p[at + 3];
+            uint16_t an = (uint16_t)(b.p[at + 4] << 8 | b.p[at + 5]);
+            CHECK(to == (with ? rel[i] : 0) && an == (with ? att[i] : 0));
+            at += 18;
+        }
+        imdbw_buf_free(&b);
+    }
+}
+
 const test_case pgfe_tests[] = {
     {"pgfe_text", t_pgfe_text},
     {"pgfe_oids_tags", t_pgfe_oids_tags},
@@ -895,5 +958,7 @@ const test_case pgfe_tests[] = {
     {"pgfe_binary", t_pgfe_binary},
     {"pgfe_tz", t_pgfe_tz},
     {"pgfe_sqlstate", t_pgfe_sqlstate},
+    {"pgfe_param_oids", t_pgfe_param_oids}, /* s100 */
+    {"pgfe_rowdesc_orig", t_pgfe_rowdesc_orig}, /* s101 */
 };
 const size_t pgfe_ntests = sizeof pgfe_tests / sizeof *pgfe_tests;

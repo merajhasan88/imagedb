@@ -780,6 +780,13 @@ static void t_e4_pg_catalog(void)
            "d.adrelid WHERE c.relname IN ('p', 'n') ORDER BY 1",
            "relname,adnum,adbin\n\"n\",2,\"nextval('sq')\"\n\"p\",3,\"1.50\"\n"); /* (ORDER BY 1: n before p) */
     EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_description", "count\n0\n");
+    /* s100: pg_database, the one database (pgjdbc's getCatalogs) */
+    EXPECT("SELECT oid, datname, datdba, encoding, datcollate, datctype, datistemplate, datallowconn, datconnlimit, "
+           "dattablespace FROM pg_catalog.pg_database",
+           "oid,datname,datdba,encoding,datcollate,datctype,datistemplate,datallowconn,datconnlimit,dattablespace\n"
+           "13001,\"imagedb\",10,6,\"C\",\"C\",false,true,-1,1663\n");
+    EXPECT("SELECT d.datname FROM pg_catalog.pg_database AS d WHERE d.datallowconn ORDER BY d.datname", "datname\n\"imagedb\"\n");
+    REFUSED("INSERT INTO pg_catalog.pg_database (datname) VALUES ('x')", "is a catalog view: it is read only");
     EXPECT("SELECT pg_get_expr(NULL, 1) IS NULL AS n", "n\ntrue\n");
     REFUSED("CREATE VIEW vx AS SELECT pg_get_expr('a', 1) AS e", "nor pg_get_expr");
     e4_close(db);

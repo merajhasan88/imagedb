@@ -109,6 +109,9 @@ void pgfe_put_frame(imdbw_buf *b, uint8_t type, const void *body, size_t n); /* 
 void pgfe_put_rowdesc(imdbw_buf *b, const imdbw_msg *cols);             /* RowDescription of COLUMNS' columns */
 /* slice 2b: RowDescription with result format codes (n 0: text; 1: that code for every column; else one a column) */
 void pgfe_put_rowdesc_fmt(imdbw_buf *b, const imdbw_msg *cols, uint16_t n, const uint8_t *codes);
+/* s101: the same, each column's origin (table OID, attribute number; rel NULL: none) */
+void pgfe_put_rowdesc_orig(imdbw_buf *b, const imdbw_msg *cols, uint16_t n, const uint8_t *codes, const uint32_t *rel,
+                           const uint16_t *att);
 /* slice 2b: a Bind's binary value by its parameter's OID, PostgreSQL's send forms (its bytes b, borrowed by v); a DataRow's
  * binary value by its column (pgfe_oid's type). 0 or IMDB_ERR_* with e */
 int pgfe_bin_param(uint32_t oid, const uint8_t *b, uint32_t n, imdb_value *v, imdb_err *e);

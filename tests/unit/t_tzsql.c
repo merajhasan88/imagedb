@@ -562,7 +562,7 @@ static void t_tzsql_sessions(void)
     CHECK(run("SET timezone TO 'Europe/Berlin'") == 0);
     EXPECT("SELECT tz FROM t", "tz\n2026-07-01 14:00:00+02\n");
     CHECK(run("BEGIN") == 0 && run("SET TIME ZONE 'Asia/Kolkata'") == 0 && run("ROLLBACK") == 0);
-    EXPECT("SHOW TIME ZONE", "TimeZone\n\"Asia/Kolkata\"\n");
+    EXPECT("SHOW TIME ZONE", "TimeZone\n\"Europe/Berlin\"\n"); /* s102: a SET in a block its ROLLBACK undoes (PostgreSQL's) */
     CHECK(run("SET TIME ZONE DEFAULT") == 0);
     EXPECT("SELECT tz FROM t", "tz\n2026-07-01 12:00:00+00\n");
     done(db);

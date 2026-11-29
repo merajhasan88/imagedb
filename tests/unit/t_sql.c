@@ -89,7 +89,7 @@ static void t_parser_rejects(void)
     const char *bad[] = {
         "SELECT * FROM t; DROP TABLE t",                  /* one statement per call */
         "CREATE TABLE t (CONSTRAINT", "CREATE TABLE t (id INT64 PRIMARY KEY, CONSTRAINT", /* s89: a look ahead past the end */
-        "SELECT * FROM \"t\"",                            /* no quoted identifiers */
+        "SELECT * FROM \"t\"",                            /* s100: a quoted identifier names an output column alone */
         "SELECT * FROM t WHERE s = 'unterminated",
         "SELECT * FROM t WHERE id = 1.2.3",
         "CREATE TABLE t (x REAL PRIMARY KEY)",

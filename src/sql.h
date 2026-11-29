@@ -105,6 +105,8 @@ typedef struct imdb_session {
     char zone_name[IMDB_MAX_TZ_NAME + 1]; /* P2: its name as SET (SHOW TIME ZONE); "": UTC */
     struct imdb_tz *zone_own; /* s97 (D40 #20): a POSIX offset's fixed zone, the session's own (never the handle's table:
                                * offsets are unbounded where tzdata's names are not), freed at the next SET and the close */
+    struct imdb_gucs *gs;     /* s102 (D40 #15): the open block's settings levels (sql_exec.c: PostgreSQL's GUC stack), NULL
+                               * outside one and until its first SET */
     char app_name[64];        /* N2a slice 3b: SET application_name (PostgreSQL's rule: a byte outside printable ASCII a ?, 63 bytes) */
     uint8_t efd;              /* slice 3b: SET extra_float_digits 1..3 (0: the default, 1); imagedb's float text never rounded */
     uint8_t dsorder;          /* slice 3b: SET DateStyle's order for SHOW (0 MDY, 1 DMY, 2 YMD); the output ISO alone */
@@ -132,6 +134,14 @@ typedef struct imdb_result {
     uint8_t ctype[IMDB_MAX_COLS + 4], cscale[IMDB_MAX_COLS + 4]; /* P2 S4: a SELECT's column types as its statement bound
                                                                 * them (0: not known), a nested SELECT's schema */
     uint16_t ceid[IMDB_MAX_COLS + 4];      /* F3g: an ENUM column's type id beside its ctype (0: another type) */
+    uint32_t corel[IMDB_MAX_COLS + 4];     /* s101 (D40 #22): a column's origin, PostgreSQL's RowDescription table OID (imdb_pg_oid of a base
+                                            * table) and attribute number (its position + 1), for a plain column of one base table: 0
+                                            * for an expression, an aggregate, a row set's or a join's (set by the bind-only pass: a describe's) */
+    uint16_t catt[IMDB_MAX_COLS + 4];
+    uint16_t cprec[IMDB_MAX_COLS + 4];     /* s101 (D40 #4): a base table's plain column's declared facet, the wire's COLUMNS
+                                            * precision: an INT64's width (16 SMALLINT, 32 INTEGER; MIN and MAX of one too,
+                                            * PostgreSQL's), a TEXT's VARCHAR length, a DECIMAL's precision; 0 not known
+                                            * (BIGINT, unbounded, 38 digits): a describe's and a run's alike (col_types) */
     bool cwide[IMDB_MAX_COLS + 4];         /* N1b: the column a statement's top-level SUM (an aggregate's or a window's,
                                             * through set operations): its cells hold 38 digits in an i128 whatever ctype
                                             * says (ctype stays its column's: a nested SELECT's schema and a view's logged

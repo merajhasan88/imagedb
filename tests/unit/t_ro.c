@@ -753,9 +753,128 @@ static void t_ro_policy(void)
     ro_close(db, &a, &b);
 }
 
+/* s102 (D40 #15): SET inside a block undone by its ROLLBACK and kept by its COMMIT; SET LOCAL until the block ends; the two
+ * together by PostgreSQL 14's rules (guc.c: a SET LOCAL over a SET masks it, a SET over a SET LOCAL replaces it);
+ * savepoints (ROLLBACK TO undoes what came after, RELEASE merges down: a LOCAL over an outer SET migrates down); SET LOCAL
+ * outside a block a WARNING and no change; SET SESSION CHARACTERISTICS too; a POSIX offset zone a level holds kept alive and
+ * freed at the end (the heap's counter: a leak or a double free fails the test) */
+static void t_ro_set_txn(void)
+{
+    imdb_session a, b;
+    imdb_db *db = ro_setup(&a, &b);
+    CHECK(db);
+    if (!db) return;
+    SRUN(&a, "SET statement_row_limit = 1000");
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SET statement_row_limit = 2000");
+    SHOWS(&a, "SHOW statement_row_limit", "2000");
+    SRUN(&a, "ROLLBACK");
+    SHOWS(&a, "SHOW statement_row_limit", "1000"); /* undone */
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SET SESSION statement_row_limit = 2000");
+    SRUN(&a, "COMMIT");
+    SHOWS(&a, "SHOW statement_row_limit", "2000"); /* kept */
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SET LOCAL statement_row_limit = 3000");
+    SHOWS(&a, "SHOW statement_row_limit", "3000");
+    SRUN(&a, "COMMIT");
+    SHOWS(&a, "SHOW statement_row_limit", "2000"); /* a SET LOCAL ends with its block */
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SET statement_row_limit = 4000");
+    SRUN(&a, "SET LOCAL statement_row_limit = 5000");
+    SHOWS(&a, "SHOW statement_row_limit", "5000");
+    SRUN(&a, "COMMIT");
+    SHOWS(&a, "SHOW statement_row_limit", "4000"); /* the SET's value, masked by the SET LOCAL */
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SET LOCAL statement_row_limit = 6000");
+    SRUN(&a, "SET statement_row_limit = 7000");
+    SRUN(&a, "COMMIT");
+    SHOWS(&a, "SHOW statement_row_limit", "7000"); /* a SET over a SET LOCAL replaces it */
+    SRUN(&a, "SET statement_row_limit = 1000");
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SAVEPOINT p");
+    SRUN(&a, "SET statement_row_limit = 2000");
+    SRUN(&a, "ROLLBACK TO p");
+    SHOWS(&a, "SHOW statement_row_limit", "1000"); /* what came after the savepoint undone */
+    SRUN(&a, "SET statement_row_limit = 3000");
+    SRUN(&a, "RELEASE p");
+    SRUN(&a, "COMMIT");
+    SHOWS(&a, "SHOW statement_row_limit", "3000");
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SET statement_row_limit = 2000");
+    SRUN(&a, "SAVEPOINT p");
+    SRUN(&a, "SET LOCAL statement_row_limit = 9000");
+    SRUN(&a, "RELEASE p");
+    SHOWS(&a, "SHOW statement_row_limit", "9000");
+    SRUN(&a, "COMMIT");
+    SHOWS(&a, "SHOW statement_row_limit", "2000"); /* the LOCAL migrated down over the block's SET */
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SAVEPOINT p");
+    SRUN(&a, "SAVEPOINT q");
+    SRUN(&a, "SET LOCAL statement_row_limit = 9000");
+    SRUN(&a, "RELEASE p"); /* p and q: relabelled down to the block */
+    SRUN(&a, "COMMIT");
+    SHOWS(&a, "SHOW statement_row_limit", "2000");
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SAVEPOINT p");
+    SRUN(&a, "SET statement_row_limit = 8000");
+    SRUN(&a, "ROLLBACK");
+    SHOWS(&a, "SHOW statement_row_limit", "2000"); /* a whole ROLLBACK undoes every level */
+    { /* SET LOCAL outside a block: PostgreSQL 14's WARNING, no change */
+        imdb_result r;
+        imdb_err e = {0};
+        CHECK(imdb_exec_one(&a, "SET LOCAL statement_row_limit = 5000", 36, NULL, 0, &r, &e) == 0 && r.nnotes == 1);
+        imdb_result_free(&r);
+        SHOWS(&a, "SHOW statement_row_limit", "2000");
+    }
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
+    SHOWS(&a, "SHOW default_transaction_read_only", "on");
+    SRUN(&a, "ROLLBACK");
+    SHOWS(&a, "SHOW default_transaction_read_only", "off");
+    /* zones: a POSIX offset's own zone held by a level's prior, freed when nothing holds it */
+    SRUN(&a, "SET TIME ZONE 'Europe/London'");
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SET TIME ZONE 'GMT-05:00'");
+    SRUN(&a, "SET TIME ZONE 'GMT-03:00'"); /* the first offset's zone freed: nothing holds it */
+    SHOWS(&a, "SHOW TIME ZONE", "GMT-03:00");
+    SRUN(&a, "ROLLBACK");
+    SHOWS(&a, "SHOW TIME ZONE", "Europe/London");
+    SRUN(&a, "SET TIME ZONE 'GMT-05:00'");
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SET LOCAL TIME ZONE 'GMT-03:00'");
+    SRUN(&a, "SAVEPOINT p");
+    SRUN(&a, "SET TIME ZONE 'GMT-02:00'");
+    SRUN(&a, "RELEASE p");
+    SHOWS(&a, "SHOW TIME ZONE", "GMT-02:00");
+    SRUN(&a, "COMMIT"); /* the block's LOCAL then a SET merged in: SET, kept */
+    SHOWS(&a, "SHOW TIME ZONE", "GMT-02:00");
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SET TIME ZONE 'GMT-04:00'");
+    SRUN(&a, "SET LOCAL TIME ZONE 'GMT-06:00'");
+    SRUN(&a, "COMMIT");
+    SHOWS(&a, "SHOW TIME ZONE", "GMT-04:00"); /* masked: the SET's offset zone kept alive by the level */
+    { /* a SET LOCAL governs its own block's COMMIT (PostgreSQL's SET LOCAL synchronous_commit): the replica wait reads it */
+        SRUN(&a, "BEGIN");
+        SRUN(&a, "SET LOCAL sync_replicas = 1");
+        SRUN(&a, "SET LOCAL sync_timeout_ms = 1");
+        SRUN(&a, "INSERT INTO e VALUES (100)");
+        imdb_result r;
+        imdb_err e = {0};
+        int rc = imdb_exec_one(&a, "COMMIT", 6, NULL, 0, &r, &e);
+        CHECK(rc == 0 && strstr(r.status, "of 1 replicas"));
+        if (!rc) imdb_result_free(&r);
+        CHECK(a.sync_replicas == 0 && a.sync_wait_ms == 0); /* then back */
+    }
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "SET TIME ZONE 'GMT-07:00'"); /* left open: the session's close undoes and frees */
+    ro_close(db, &a, &b);
+}
+
 const test_case ro_tests[] = {
     {"ro_kinds", t_ro_kinds}, {"ro_writes", t_ro_writes},       {"ro_taken", t_ro_taken}, {"ro_order", t_ro_order},
     {"ro_modes", t_ro_modes}, {"ro_show", t_ro_show},           {"ro_backstop", t_ro_backstop},
     {"ro_policy", t_ro_policy}, {"ro_role", t_ro_role}, {"ro_parked", t_ro_parked}, {"ro_copies", t_ro_copies}, {"ro_describe", t_ro_describe}, {"ro_startup_twin", t_ro_startup_twin}, {"ro_prepared", t_ro_prepared},
+    {"ro_set_txn", t_ro_set_txn},
 };
 const size_t ro_ntests = sizeof ro_tests / sizeof *ro_tests;

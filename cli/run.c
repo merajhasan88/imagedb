@@ -380,7 +380,7 @@ int cli_repl(cli_runner *rn)
         }
         imdb_buf_put_str(&acc, line);
         /* run once the buffer ends with ';' outside a string literal and a block comment (s89, M5: nested) */
-        bool in_str = false, done = false;
+        bool in_str = false, in_qid = false, done = false; /* s100: and outside a quoted identifier */
         unsigned depth = 0;
         for (size_t i = 0; i < acc.len; i++) {
             char c = (char)acc.p[i];
@@ -390,14 +390,15 @@ int cli_repl(cli_runner *rn)
                 else if (c == '/' && two && acc.p[i + 1] == '*') depth++, i++;
                 continue;
             }
-            if (c == '\'') in_str = !in_str;
-            if (in_str) continue;
+            if (c == '\'' && !in_qid) in_str = !in_str;
+            if (c == '"' && !in_str) in_qid = !in_qid; /* s100: "" toggles twice, as '' does */
+            if (in_str || in_qid) continue;
             if (c == ';') done = true;
             else if (c == '/' && two && acc.p[i + 1] == '*') depth++, i++;
             else if (c == '-' && two && acc.p[i + 1] == '-')
                 while (i < acc.len && acc.p[i] != '\n') i++;
         }
-        if (done && !in_str && !depth) {
+        if (done && !in_str && !in_qid && !depth) {
             cli_run_text(rn, (const char *)acc.p, acc.len);
             acc.len = 0;
         }

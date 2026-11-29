@@ -558,6 +558,18 @@ PGK=$WORK/fgk; cp -r "$PFW.honest" "$PGK" # s97: a signed CREATE whose generated
 "$FORGE" index-lie "$PGK" create-gen-cast
 must_fail "holds no :: cast" "$BIN" verify "$PGK"
 must_fail "generated column g of table gz does not bind" "$AUD" verify "$PGK"
+for kind in qcall regex schemas; do # s100: a signed ADD CHECK whose text holds a front end's form (every row passes it)
+  PCF=$WORK/fcf-$kind; cp -r "$PFW.honest" "$PCF"
+  "$FORGE" index-lie "$PCF" "check-$kind"
+  case $kind in qcall) we="holds no pg_catalog.f(...) call" ;; regex) we="holds no regular expression operator" ;;
+    schemas) we="holds no current_schemas(...)" ;; esac
+  must_fail "$we" "$BIN" verify "$PCF"
+  must_fail "CHECK forged_p of table z does not bind" "$AUD" verify "$PCF"
+done
+PGQ=$WORK/fgq; cp -r "$PFW.honest" "$PGQ" # s100: a signed CREATE whose generated column's text calls pg_catalog.abs
+"$FORGE" index-lie "$PGQ" create-gen-qcall
+must_fail "holds no pg_catalog.f(...) call" "$BIN" verify "$PGQ"
+must_fail "generated column g of table gz does not bind" "$AUD" verify "$PGQ"
 PFX=$WORK/fx; "$BIN" init "$PFX" >/dev/null
 "$BIN" sql "$PFX" --nosync -c "CREATE TABLE z (id INT64 PRIMARY KEY, a INT64 CHECK (a > 0));" \
   -c "INSERT INTO z VALUES (1, 2);" -c "CHECKPOINT;" >/dev/null
@@ -780,11 +792,13 @@ done
 echo "   VA a table dropped under a view, VB a view named as a table, VC a view dropped under another: both refuse;
    VD a view whose dependencies omit what its text reads, VE one whose column it types otherwise: the engine's
    re-bind and the auditor's own binder (P2 S7b) refuse both (design.md §5, Views)"
-for kind in comment version chain cast; do # s89 (M5, C): a view's text holding a block comment, or calling version(); N (s91): three relations; s97: a :: cast
+for kind in comment version chain cast quoted qcall regex schemas; do # s89 (M5, C): a view's text holding a block comment, or calling version(); N (s91): three relations; s97: a :: cast; s100: the front ends' four forms
   PV=$WORK/view-$kind; make_vdb "$PV"
   "$FORGE" view-lie "$PV" "$kind"
   case $kind in comment) we="holds no /* */ comment" ;; version) we="calls no current_schema, current_database or version" ;;
-    chain) we="joins two relations at most" ;; cast) we="holds no :: cast" ;; esac
+    chain) we="joins two relations at most" ;; cast) we="holds no :: cast" ;; quoted) we="holds no quoted identifier" ;;
+    qcall) we="holds no pg_catalog.f(...) call" ;; regex) we="holds no regular expression operator" ;;
+    schemas) we="holds no current_schemas(...)" ;; esac
   must_fail "$we" "$BIN" verify "$PV"
   must_fail "view lie_$kind: its text does not bind" "$AUD" verify "$PV"
 done
@@ -792,7 +806,9 @@ echo "   VG (s89) a signed CREATE VIEW whose text holds a block comment, VH one 
    for a view (the CREATE refuses both at its door), refused by the engine's re-bind by name and by the auditor's binder;
    VI (N, s91) one joining three relations: the same, both refusing it; VL (s97) one casting with ::, PostgreSQL's
    (the front ends' dialect): the same; PCK and PGK a signed ADD CHECK and a signed CREATE's generated column whose
-   texts cast with ::: the replay and the auditor refuse each"
+   texts cast with ::: the replay and the auditor refuse each; VM-VP (s100) a view's quoted alias, pg_catalog.abs(...),
+   ~ and = ANY (current_schemas(true)), PCF a signed ADD CHECK holding each of the last three, PGQ a generated
+   column calling pg_catalog.abs: the same, each by name"
 # N slice 2a: VJ, a signed CREATE VIEW joining a table of 40 columns to itself (80 together): a view's join past 64
 # columns is refused at its CREATE (format 1's binders read 64), so the engine's re-bind refuses it by name and the
 # auditor's binder by its rule

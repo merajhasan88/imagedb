@@ -2033,7 +2033,23 @@ static void index_lie(const char *dir, const char *kind)
         op.chk = &fc;
         op.nchk = 1;
         op.iname = NULL;
-    } else if (strcmp(kind, "create-gen-cast") == 0) { /* s97 (D40 #20): CREATE TABLE gz (id INT64 PRIMARY KEY, a INT64, g
+    } else if (strcmp(kind, "check-qcall") == 0 || strcmp(kind, "check-regex") == 0 || strcmp(kind, "check-schemas") == 0) {
+        /* s100: ADD CHECK forged to table 0 whose text holds a front end's form (pg_catalog.f(...), a regular expression
+         * operator, = ANY (current_schemas(...))): every row passes it, only the form is outside format 1's */
+        static imdb_check fc = {.name = "forged_p"};
+        fc.text = !strcmp(kind, "check-qcall")   ? "pg_catalog.abs(a) > -99"
+                  : !strcmp(kind, "check-regex") ? "a > -99 AND 'q' ~ 'q'"
+                                                 : "a > -99 AND 'public' = ANY (current_schemas(true))";
+        fc.len = (uint32_t)strlen(fc.text);
+        op.code = IMDB_OP_ALTER_TABLE;
+        op.table = db->t[0]->s.id;
+        op.akind = IMDB_ALTER_ADD_CHECK;
+        op.chk = &fc;
+        op.nchk = 1;
+        op.iname = NULL;
+    } else if (strcmp(kind, "create-gen-cast") == 0 || strcmp(kind, "create-gen-qcall") == 0) {
+        /* s100: create-gen-qcall, the same table whose generation text holds pg_catalog.abs(a) * 2 instead;
+         * s97 (D40 #20): CREATE TABLE gz (id INT64 PRIMARY KEY, a INT64, g
         * INT64) with its retention and op 23 giving g GENERATED ALWAYS AS (a::INT64 * 2): a generation text holding a ::
         * cast, which the CREATE refuses at its door; the replay's bind and the auditor's must refuse it */
         static imdb_schema s;
@@ -2054,6 +2070,7 @@ static void index_lie(const char *dir, const char *kind)
         s.npk = 1;
         s.key[0] = 0;
         static imdb_coldef cd = {.col = 2, .kind = IMDB_DEFK_GENERATED, .text = "a::INT64 * 2", .tlen = 12};
+        if (!strcmp(kind, "create-gen-qcall")) cd.text = "pg_catalog.abs(a) * 2", cd.tlen = 21; /* s100 */
         imdb_op ops[3];
         memset(ops, 0, sizeof ops);
         ops[0] = (imdb_op){.code = IMDB_OP_CREATE_TABLE, .table = s.id, .schema = &s};
@@ -2429,7 +2446,8 @@ static void view_lie(const char *dir, const char *kind)
         d.text_len = (uint32_t)strlen(text);
         op.vdef = &d;
     } else if ((strcmp(kind, "comment") == 0 || strcmp(kind, "version") == 0 || strcmp(kind, "chain") == 0 ||
-                strcmp(kind, "cast") == 0) &&
+                strcmp(kind, "cast") == 0 || strcmp(kind, "quoted") == 0 || strcmp(kind, "qcall") == 0 ||
+                strcmp(kind, "regex") == 0 || strcmp(kind, "schemas") == 0) && /* s100: the front ends' four forms */
                t->s.cols[0].type == IMDB_T_INT64) { /* N (s91): chain, a view of three relations (format 1's binders read two);
                                                      * s97 (D40 #20): cast, a view whose text casts with :: */
         /* s89 (M5, C): a view text outside format 1's grammar, which the CREATE refuses at its door: a block comment in its
@@ -2451,6 +2469,16 @@ static void view_lie(const char *dir, const char *kind)
                      t->s.cols[0].name, t->s.cols[0].name);
         else if (!strcmp(kind, "cast"))
             snprintf(text, sizeof text, "SELECT %s::INT64 AS %s FROM %s", t->s.cols[0].name, t->s.cols[0].name, t->s.name);
+        else if (!strcmp(kind, "quoted")) /* s100: an alias quoted, its name the column's */
+            snprintf(text, sizeof text, "SELECT %s AS \"%s\" FROM %s", t->s.cols[0].name, t->s.cols[0].name, t->s.name);
+        else if (!strcmp(kind, "qcall"))
+            snprintf(text, sizeof text, "SELECT pg_catalog.abs(%s) AS %s FROM %s", t->s.cols[0].name, t->s.cols[0].name,
+                     t->s.name);
+        else if (!strcmp(kind, "regex"))
+            snprintf(text, sizeof text, "SELECT %s FROM %s WHERE 'a' ~ 'a'", t->s.cols[0].name, t->s.name);
+        else if (!strcmp(kind, "schemas"))
+            snprintf(text, sizeof text, "SELECT %s FROM %s WHERE 'public' = ANY (current_schemas(true))", t->s.cols[0].name,
+                     t->s.name);
         else snprintf(text, sizeof text, "SELECT /* c */ %s FROM %s", t->s.cols[0].name, t->s.name);
         d.text = text;
         d.text_len = (uint32_t)strlen(text);

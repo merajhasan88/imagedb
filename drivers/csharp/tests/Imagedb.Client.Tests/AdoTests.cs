@@ -849,7 +849,7 @@ public static class AdoTests
             cmd.CommandText = "SELECT id, amount FROM ado_gen ORDER BY id";
             using var r = cmd.ExecuteReader();
             var schema = ((IDbColumnSchemaGenerator)r).GetColumnSchema();
-            T.Eq(38, schema[1].NumericPrecision ?? 0, "a DECIMAL's precision: not sent (0), reported as 38 (§4)");
+            T.Eq(12, schema[1].NumericPrecision ?? 0, "a DECIMAL(12,2) column's precision as declared (s101)");
             T.Eq(2, schema[1].NumericScale ?? -1, "its scale");
             int n = 0;
             foreach (IDataRecord rec in r) n += rec.GetInt64(0) > 0 ? 1 : 0; // DbEnumerator

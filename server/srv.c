@@ -1310,6 +1310,9 @@ typedef struct pgstmt {
     uint32_t *doid;           /* slice 2b: Parse's declared OIDs (a binary value's form) */
     bool orphan;              /* slice 2b: Closed or replaced while portals hold it: nameless, kept until its last portal goes */
     bool txexit;              /* COMMIT, ROLLBACK or ROLLBACK TO: what an aborted block takes (PostgreSQL's) */
+    bool has_sig;             /* s101: its result's shape as a Describe sent it (pg_shape), and db->last_ddl then: an Execute
+                               * after DDL checks it (PostgreSQL's cached plan, 0A000) */
+    uint64_t sig, sig_ddl;
     uint16_t ndecl;
 } pgstmt;
 typedef struct pgport {
@@ -1475,7 +1478,29 @@ static void pg_raw(imdbw_buf *b, char type, const void *body, size_t n) /* one v
 
 /* statement k's answer as v3: ParameterDescription (when params) and RowDescription or NoData; a plain one has no $n and
  * no rows */
-static int pg_describe(conn *c, pgx *x, const pgstmt *t, const pgport *po, bool params, imdbw_buf *b, imdb_err *e)
+/* s101: a result's shape as RowDescription names it (its column count, each column's type OID and typmod; NoData none),
+ * hashed: what a client that described a statement holds and decodes its rows by. A collision misses a refusal only */
+static int pg_shape(const imdb_result *d, uint64_t *h, imdb_err *e)
+{
+    uint64_t v = 0x9e3779b97f4a7c15ull;
+    if (d->has_rows && d->ncols) {
+        imdbw_msg cols;
+        if (imdbw_columns_of(d, &cols, e)) return e->code;
+        v = (v ^ cols.ncols) * 0x100000001b3ull;
+        for (uint16_t i = 0; i < cols.ncols; i++) {
+            int16_t size;
+            int32_t typmod;
+            uint32_t oid = pgfe_oid(&cols.cols[i], &size, &typmod);
+            v = (v ^ oid) * 0x100000001b3ull, v ^= v >> 29;
+            v = (v ^ (uint32_t)typmod) * 0x100000001b3ull, v ^= v >> 29;
+        }
+        imdbw_msg_free(&cols);
+    }
+    *h = v;
+    return IMDB_OK;
+}
+
+static int pg_describe(conn *c, pgx *x, pgstmt *t, const pgport *po, bool params, imdbw_buf *b, imdb_err *e)
 {
     imdb_result d;
     imdb_result_init(&d);
@@ -1484,6 +1509,13 @@ static int pg_describe(conn *c, pgx *x, const pgstmt *t, const pgport *po, bool 
     imdb_param_desc pd[IMDB_MAX_PARAMS];
     uint16_t np = 0;
     if (t->klass == IMDB_STMT_PREPARABLE && imdb_describe(&c->ses, t->eng, &d, pd, &np, e)) return e->code;
+    if (t->klass == IMDB_STMT_PREPARABLE) { /* s101: the shape the client is about to hold, and the catalog's commit then */
+        if (pg_shape(&d, &t->sig, e)) {
+            imdb_result_free(&d);
+            return e->code;
+        }
+        t->has_sig = true, t->sig_ddl = c->ses.db->last_ddl;
+    }
     if (t->klass == IMDB_STMT_SHOW && imdb_show_describe(&c->ses, t->text, t->tlen, &d, e)) return e->code; /* slice 3a */
     imdbw_buf o;
     imdbw_buf_init(&o);
@@ -1503,7 +1535,8 @@ static int pg_describe(conn *c, pgx *x, const pgstmt *t, const pgport *po, bool 
     if (d.has_rows && d.ncols) {
         imdbw_msg cols;
         if (imdbw_columns_of(&d, &cols, e)) rc = e->code;
-        else pgfe_put_rowdesc_fmt(&o, &cols, po ? po->nrf : 0, po ? po->rfmt : NULL), imdbw_msg_free(&cols); /* a portal's: its formats */
+        else /* a portal's: its formats; s101: each column's origin, the describe's (D40 #22) */
+            pgfe_put_rowdesc_orig(&o, &cols, po ? po->nrf : 0, po ? po->rfmt : NULL, d.corel, d.catt), imdbw_msg_free(&cols);
     } else {
         pgfe_put_msg(&o, 'n', NULL, 0);
     }
@@ -1782,7 +1815,7 @@ static int pg_execute(imdbs *s, conn *c, pgx *x, const uint8_t *body, uint32_t n
         return pgx_code(x, "34000", imdb_fail(e, IMDB_ERR_NOTFOUND, "portal \"%s\" does not exist", name));
     }
     pgport *p = &x->po[q];
-    const pgstmt *t = &x->st[p->stmt];
+    pgstmt *t = &x->st[p->stmt];
     uint64_t want = maxrows > 0 ? (uint64_t)maxrows : UINT64_MAX; /* (a negative count is PostgreSQL's 0: every row) */
     if ((p->res || p->ended) && c->ses.txn.open && (c->ses.txn.err_abort || c->ses.txn.doomed)) /* a held portal in an aborted or
                                                                                         * doomed block (a timeout): its rows bypass the
@@ -1806,6 +1839,19 @@ static int pg_execute(imdbs *s, conn *c, pgx *x, const uint8_t *body, uint32_t n
     }
     if (t->klass == IMDB_STMT_PREPARABLE && !imdb_prepared_has(&c->ses, t->eng))
         return pgx_code(x, "26000", imdb_fail(e, IMDB_ERR_NOTFOUND, "portal \"%s\"'s prepared statement was deallocated", name));
+    if (t->klass == IMDB_STMT_PREPARABLE && t->has_sig && t->sig_ddl != c->ses.db->last_ddl) {
+        /* s101: DDL since its Describe (a column added under a *, a SET TYPE): the shape at this read point, before the run;
+         * another is PostgreSQL's refusal (pgjdbc prepares again on it). A describe that fails leaves the run its verdict */
+        imdb_result d;
+        imdb_result_init(&d);
+        imdb_err de = {0};
+        uint64_t h = 0;
+        bool known = !imdb_describe(&c->ses, t->eng, &d, NULL, NULL, &de) && !pg_shape(&d, &h, &de);
+        imdb_result_free(&d);
+        if (known && h != t->sig)
+            return pgx_code(x, "0A000", imdb_fail(e, IMDB_ERR_UNSUPPORTED, "cached plan must not change result type"));
+        if (known) t->sig_ddl = c->ses.db->last_ddl;
+    }
     char wb[sizeof s->db->warning];
     memcpy(wb, s->db->warning, sizeof wb);
     c->out_err = 0, c->out_waited = 0, c->out_mode = 0, c->out_at = 0;

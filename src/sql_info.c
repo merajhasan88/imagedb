@@ -69,6 +69,10 @@ static const icol c_pgtype[] = {{"oid", I},          {"typname", T},    {"typnam
 static const icol c_pgenum[] = {{"oid", I}, {"enumtypid", I}, {"enumsortorder", I}, {"enumlabel", T}};
 static const icol c_pgattrdef[] = {{"oid", I}, {"adrelid", I}, {"adnum", I}, {"adbin", T}}; /* adbin the text (pg_get_expr) */
 static const icol c_pgdesc[] = {{"objoid", I}, {"classoid", I}, {"objsubid", I}, {"description", T}};
+/* s100: the one database (pgjdbc's getCatalogs reads datname WHERE datallowconn) */
+static const icol c_pgdb[] = {{"oid", I},          {"datname", T},       {"datdba", I},       {"encoding", I},
+                              {"datcollate", T},   {"datctype", T},      {"datistemplate", B}, {"datallowconn", B},
+                              {"datconnlimit", I}, {"dattablespace", I}};
 #undef B
 #undef T
 #undef I
@@ -95,6 +99,7 @@ static const struct {
     [IMDB_INFO_PG_ENUM] = {"pg_catalog.pg_enum", c_pgenum, sizeof c_pgenum / sizeof *c_pgenum},
     [IMDB_INFO_PG_ATTRDEF] = {"pg_catalog.pg_attrdef", c_pgattrdef, sizeof c_pgattrdef / sizeof *c_pgattrdef},
     [IMDB_INFO_PG_DESCRIPTION] = {"pg_catalog.pg_description", c_pgdesc, sizeof c_pgdesc / sizeof *c_pgdesc},
+    [IMDB_INFO_PG_DATABASE] = {"pg_catalog.pg_database", c_pgdb, sizeof c_pgdb / sizeof *c_pgdb}, /* s100 */
 };
 
 /* the tests': catalog views built with their rows (a statement builds each once at a read point: t_e4) */
@@ -658,6 +663,75 @@ uint32_t imdb_pg_type_oid(const imdb_column *c)
     }
 }
 
+/* s100 (1): a type's name as PostgreSQL spells it ('int4'::regtype; with sql_names its aliases and SQL spellings too,
+ * already lower case with one blank between words; without, pg_type's typname alone: a quoted name's rule) as the column
+ * whose OID imdb_pg_type_oid gives, so the two cannot disagree; false for a name of no type imagedb has */
+bool imdb_pg_type_named(const char *name, bool sql_names, imdb_column *c)
+{
+    static const struct {
+        const char *name;
+        uint8_t type, precision;
+        uint16_t vlen;
+        bool alias; /* an SQL spelling or an alias, not pg_type's typname */
+    } k[] = {{"bool", IMDB_T_BOOL, 0, 0, false},           {"boolean", IMDB_T_BOOL, 0, 0, true},
+             {"bytea", IMDB_T_BYTEA, 0, 0, false},         {"int8", IMDB_T_INT64, 0, 0, false},
+             {"bigint", IMDB_T_INT64, 0, 0, true},         {"int2", IMDB_T_INT64, 16, 0, false},
+             {"smallint", IMDB_T_INT64, 16, 0, true},      {"int4", IMDB_T_INT64, 32, 0, false},
+             {"int", IMDB_T_INT64, 32, 0, true},           {"integer", IMDB_T_INT64, 32, 0, true},
+             {"text", IMDB_T_TEXT, 0, 0, false},           {"float8", IMDB_T_FLOAT64, 0, 0, false},
+             {"double precision", IMDB_T_FLOAT64, 0, 0, true}, {"varchar", IMDB_T_TEXT, 0, 1, false},
+             {"character varying", IMDB_T_TEXT, 0, 1, true}, {"date", IMDB_T_DATE, 0, 0, false},
+             {"time", IMDB_T_TIME, 0, 0, false},           {"time without time zone", IMDB_T_TIME, 0, 0, true},
+             {"timestamp", IMDB_T_TIMESTAMP, 0, 0, false}, {"timestamp without time zone", IMDB_T_TIMESTAMP, 0, 0, true},
+             {"timestamptz", IMDB_T_TIMESTAMPTZ, 0, 0, false}, {"timestamp with time zone", IMDB_T_TIMESTAMPTZ, 0, 0, true},
+             {"interval", IMDB_T_INTERVAL, 0, 0, false},   {"numeric", IMDB_T_DECIMAL, 0, 0, false},
+             {"decimal", IMDB_T_DECIMAL, 0, 0, true},      {"uuid", IMDB_T_UUID, 0, 0, false}};
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++)
+        if (!strcmp(name, k[i].name) && (sql_names || !k[i].alias)) {
+            memset(c, 0, sizeof *c);
+            c->type = k[i].type;
+            c->precision = k[i].precision;
+            c->vlen = k[i].vlen;
+            return true;
+        }
+    return false;
+}
+
+/* s100 (1): PostgreSQL 14's bootstrap OIDs of the catalog relations a client compares against ('pg_class'::regclass:
+ * pgjdbc's getTables), each its own whether or not imagedb builds that relation (pg_index: not yet); 0 for any other */
+uint32_t imdb_pg_catalog_rel(const char *name)
+{
+    static const struct {
+        const char *name;
+        uint32_t oid;
+    } k[] = {{"pg_type", 1247},        {"pg_attribute", 1249}, {"pg_class", 1259}, {"pg_database", 1262},
+             {"pg_attrdef", 2604},     {"pg_description", 2609}, {"pg_index", 2610}, {"pg_namespace", 2615},
+             {"pg_enum", 3501}};
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++)
+        if (!strcmp(name, k[i].name)) return k[i].oid;
+    return 0;
+}
+
+/* s100 (1): a relation of schema public by its name, its OID as pg_class's own rows at snap give it (built here as a read
+ * of pg_class builds them: nothing derives an OID a second way); *oid 0 when there is none */
+int imdb_pg_relation_oid(imdb_db *db, uint64_t snap, const char *name, uint32_t *oid, imdb_err *e)
+{
+    imdb_result r;
+    imdb_result_init(&r);
+    *oid = 0;
+    size_t nl = strlen(name);
+    int rc = imdb_info_build(db, IMDB_INFO_PG_CLASS, snap, NULL, true, &r, e);
+    for (uint64_t i = 0; !rc && i < r.nrows; i++) { /* oid, relname, relnamespace: c_pgclass's first three */
+        const imdb_cell *c = &r.cells[i * r.ncols];
+        if (c[2].v.i == PG_NS_PUBLIC && c[1].v.len == nl && !memcmp(c[1].v.s, name, nl)) {
+            *oid = (uint32_t)c[0].v.i;
+            break;
+        }
+    }
+    imdb_result_free(&r);
+    return rc;
+}
+
 /* PostgreSQL's attlen (a fixed width, -1 a varlena) and atttypmod (VARCHAR(n): n + 4; NUMERIC(p, s): (p << 16 | s) + 4) */
 static int64_t pg_len(const imdb_column *c)
 {
@@ -685,6 +759,20 @@ static void ib_bool(ib *b, bool t)
     v.type = IMDB_T_BOOL;
     v.i = t;
     imdb_sres_put(b->r, &b->row[b->c++], &v);
+}
+
+/* s100: pg_database, the one database: its OID one initdb would give PostgreSQL 14's postgres (below 16384, the user
+ * objects' start; information_schema's namespace beside it), owned by the bootstrap superuser, encoding 6 (UTF8),
+ * collation C (imagedb orders TEXT by its bytes, as C does), no connection limit (-1), pg_default's tablespace (1663);
+ * no template databases (no CREATE DATABASE to copy from) */
+enum { PG_DB_OID = 13001, PG_ENC_UTF8 = 6, PG_TS_DEFAULT = 1663 };
+
+static int v_pg_database(ib *b)
+{
+    if (ib_row(b)) return b->e->code;
+    ib_int(b, PG_DB_OID), ib_str(b, "imagedb"), ib_int(b, PG_SUPERUSER), ib_int(b, PG_ENC_UTF8), ib_str(b, "C"),
+        ib_str(b, "C"), ib_bool(b, false), ib_bool(b, true), ib_int(b, -1), ib_int(b, PG_TS_DEFAULT);
+    return IMDB_OK;
 }
 
 static int v_pg_namespace(ib *b)
@@ -902,6 +990,7 @@ int imdb_info_build(imdb_db *db, int which, uint64_t snap, const struct imdb_rol
     case IMDB_INFO_PG_ENUM: rc = v_pg_enum(db, snap, &b); break;
     case IMDB_INFO_PG_ATTRDEF: rc = v_pg_attrdef(db, snap, &b); break;
     case IMDB_INFO_PG_DESCRIPTION: rc = IMDB_OK; break; /* imagedb keeps no COMMENT ON: no row */
+    case IMDB_INFO_PG_DATABASE: rc = v_pg_database(&b); break; /* s100 */
     default: rc = v_pg_indexes(db, snap, &b); break;
     }
     imdb_free(b.names);

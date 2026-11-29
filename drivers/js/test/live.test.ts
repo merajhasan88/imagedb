@@ -178,12 +178,12 @@ test('every value type round-tripped through a table at its edges, NULLs typed, 
     assert.deepStrictEqual(r.rows, rows);
     const cols = r.columns!;
     const meta = (n: string) => cols.find((x) => x.name === n)!;
-    /* what the server reports for a result (conv.c imdbw_columns_of): a DECIMAL's scale alone (precision 0: not known),
-     * no INT64 width and no VARCHAR length (precision 0), though §4 allows them (defects.md) */
-    assert.deepStrictEqual([meta('i32').type, meta('i32').precision, meta('i16').precision, meta('i64').precision], ['INT64', 0, 0, 0]);
-    assert.deepStrictEqual([meta('d102').type, meta('d102').precision, meta('d102').scale], ['DECIMAL', 0, 2]);
-    assert.deepStrictEqual([meta('d3810').scale, meta('d38').scale], [10, 0]);
-    assert.deepStrictEqual([meta('vc').type, meta('vc').precision], ['TEXT', 0]);
+    /* what the server reports for a result (conv.c imdbw_columns_of; s101): a base table's plain column's declared width,
+     * VARCHAR length and DECIMAL precision (before s101 precision 0 for each, a DECIMAL's scale alone) */
+    assert.deepStrictEqual([meta('i32').type, meta('i32').precision, meta('i16').precision, meta('i64').precision], ['INT64', 32, 16, 0]);
+    assert.deepStrictEqual([meta('d102').type, meta('d102').precision, meta('d102').scale], ['DECIMAL', 10, 2]);
+    assert.deepStrictEqual([meta('d3810').scale, meta('d38').scale, meta('d3810').precision, meta('d38').precision], [10, 0, 38, 38]);
+    assert.deepStrictEqual([meta('vc').type, meta('vc').precision], ['TEXT', 3]);
     assert.deepStrictEqual([meta('e').type, meta('e').labels], ['ENUM', ['sad', 'ok', 'happy', '']]);
     assert.deepStrictEqual(cols.map((x) => x.type), ['INT64', 'INT64', 'INT64', 'INT64', 'FLOAT64', 'BOOL', 'TEXT', 'TEXT', 'DECIMAL', 'DECIMAL',
         'DECIMAL', 'TIMESTAMP', 'TIMESTAMPTZ', 'DATE', 'TIME', 'UUID', 'BYTEA', 'INTERVAL', 'ENUM']);

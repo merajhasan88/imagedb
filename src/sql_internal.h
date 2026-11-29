@@ -9,7 +9,18 @@ enum {
     TK_LP, TK_RP, TK_COMMA, TK_SEMI, TK_STAR, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE, TK_MINUS, TK_PLUS, TK_DOT,
     TK_SLASH, TK_PERCENT, TK_CONCAT, /* || (P2 S1) */
     TK_DCOLON, /* :: (s97, D40 #20: PostgreSQL's postfix cast; never in a stored text) */
+    TK_QIDENT, /* "name" (s100: PostgreSQL's quoted identifier, an output column's alias alone; off and len span its quotes) */
+    TK_RX, TK_RXI, TK_NRX, TK_NRXI, /* s100 (2): ~, ~*, !~, !~* (never in a stored text) */
+    TK_LB, TK_RB, /* s100 (3): [ and ], current_schemas' subscript alone (any other refused by name) */
 };
+
+/* s100: the front ends' forms a statement takes (st->pgx), none in a stored text: format 1's binders, the frozen
+ * binary's and the auditor's, read none, so s97's doors refuse each by name (CREATE VIEW, the view re-bind, every CHECK
+ * and generated text). Set by the parser where each is taken, never by a token scan */
+enum { PGX_QUOTED = 1, /* "name": an output column's alias, an ORDER BY key naming one */
+       PGX_QCALL = 2,  /* pg_catalog.f(...) */
+       PGX_REGEX = 4,  /* ~, ~*, !~, !~* */
+       PGX_SCHEMAS = 8 }; /* = ANY (current_schemas(b)), (current_schemas(b))[k] */
 
 typedef struct sql_tok {
     uint8_t kind;
@@ -49,12 +60,13 @@ typedef struct sql_expr {
     uint8_t agg;             /* EX_AGG: AGG_COUNT_STAR (no operand), AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_AVG */
     uint8_t h;               /* height: at most IMDB_MAX_EXPR_DEPTH */
     uint16_t l, r;           /* operands (EX_NEG, EX_NOT, EX_AGG: l only) */
-    uint8_t cmp;             /* EX_CMP: CMP_EQ .. CMP_NOTLIKE */
+    uint8_t cmp;             /* EX_CMP: CMP_EQ .. CMP_NRXI (s100) */
     uint16_t x3;             /* EX_CMP BETWEEN: its upper bound; LIKE: its ESCAPE, else 0; EX_CASE: its ELSE */
     uint8_t fn, nargs;       /* EX_FN (P2 S1): FN_*, and its arguments' count */
     uint8_t ctype, cscale, cprec; /* EX_CAST (P2 S1): the target type, scale and precision (a DECIMAL's) */
     uint16_t cvlen;          /* EX_CAST to VARCHAR(n) (F3c): n, else 0 */
     bool dcolon;             /* EX_CAST (s97): written x::type, PostgreSQL's (its item named by PostgreSQL's rule) */
+    uint8_t oidk;            /* EX_CAST (s100): x::regclass 1, x::regtype 2: a name's OID, an INT64 constant of its bind */
     bool dist;               /* EX_AGG (P2 S2): agg(DISTINCT x); its FILTER (WHERE c) is x3 */
     uint8_t sub, subk;       /* EX_SUBQ (P2 S4): the statement's sub[sub]; subk 0 a value, 1 EXISTS, 2 IN's values */
                              /* EX_WIN (P2 S6): fn a WF_*, agg its aggregate (WF_AGG), l r x3 its arguments, sub its
@@ -66,7 +78,7 @@ typedef struct sql_expr {
 
 /* CMP_IN, CMP_NOTIN: l [NOT] IN (r: a list), three-valued; CMP_LIKE, CMP_NOTLIKE (P2 S1) */
 enum { CMP_EQ = 1, CMP_NE, CMP_LT, CMP_LE, CMP_GT, CMP_GE, CMP_BETWEEN, CMP_ISNULL, CMP_NOTNULL, CMP_IN, CMP_NOTIN,
-       CMP_LIKE, CMP_NOTLIKE };
+       CMP_LIKE, CMP_NOTLIKE, CMP_RX, CMP_RXI, CMP_NRX, CMP_NRXI }; /* s100 (2): ~, ~*, !~, !~* (residuals, as LIKE) */
 
 /* P2 S1: the functions, each with one definition (design.md §5, Functions) */
 enum { FN_ABS = 1, FN_SIGN, FN_ROUND, FN_CEIL, FN_FLOOR, FN_MOD, FN_LENGTH, FN_SUBSTR, FN_TRIM, FN_LTRIM, FN_RTRIM,
@@ -77,7 +89,8 @@ enum { FN_ABS = 1, FN_SIGN, FN_ROUND, FN_CEIL, FN_FLOOR, FN_MOD, FN_LENGTH, FN_S
        FN_GEN_RANDOM_UUID, /* F3d: a version-4 UUID drawn at each call (a statement calling it runs one plan) */
        FN_OCTET_LENGTH, /* F3d: a TEXT's or a BYTEA's bytes */
        FN_CURRENT_SCHEMA, FN_CURRENT_DATABASE, FN_VERSION, /* s89 (C): PostgreSQL's, a constant each (never in stored text) */
-       FN_PG_GET_EXPR }; /* N (s96): pg_get_expr(adbin, adrelid [, pretty]): pg_attrdef's text as is (never in stored text) */
+       FN_PG_GET_EXPR, /* N (s96): pg_get_expr(adbin, adrelid [, pretty]): pg_attrdef's text as is (never in stored text) */
+       FN_CURRENT_SCHEMAS }; /* s100 (3): (current_schemas(b))[k], element k of PostgreSQL's list (sub: k, 0x80 for TRUE): the parser's */
 
 /* col op a (BETWEEN: a AND b), today's form, whose literals bind to the column (an index may serve it); or with lx a
  * residual: a boolean tree (1c), tested on every row that passed the bound conjuncts, kept when TRUE */
@@ -311,6 +324,7 @@ typedef struct sql_stmt {
     bool s89_call;                              /* s89 (C): it calls current_schema, current_database or version: never in a view */
     bool bcomment;                              /* s89 (M5): a block comment anywhere in its text (a stored text holds none) */
     bool dcast;                                 /* s97 (D40 #20): a :: cast anywhere in its text (a stored text holds none) */
+    uint8_t pgx;                                /* s100: the front ends' forms it takes (PGX_*: a stored text holds none) */
     uint8_t overriding;                         /* F2a-2: INSERT ... OVERRIDING SYSTEM VALUE (1), USER VALUE (2) */
     bool default_values;                        /* F2a-2: INSERT ... DEFAULT VALUES */
     uint8_t nchecks;                            /* F2b-1: CREATE TABLE's CHECKs in order (ALTER TABLE ... ADD CHECK: one): each its
@@ -351,6 +365,7 @@ typedef struct sql_stmt {
     char set_value[IMDB_MAX_IDENT + 1];
     bool set_zone;                              /* P2: SET TIME ZONE / timezone: set_value the zone's name as written, "" for
                                                  * DEFAULT or LOCAL (UTC) */
+    bool set_local;                             /* s102: SET LOCAL (a block's end takes it back) */
     uint64_t n;                                 /* SHOW LOG n */
     uint8_t iso;                                /* BEGIN / SET TRANSACTION ... ISOLATION LEVEL */
     uint8_t txro;                               /* slice 3a: READ ONLY 1, READ WRITE 2, none 0 (BEGIN, START TRANSACTION, SET TRANSACTION, SET SESSION CHARACTERISTICS) */
@@ -584,6 +599,10 @@ int imdb_x_trunc_local(uint8_t unit, const struct imdb_tz *z, imdb_xenv *env, in
 int imdb_x_tstz_text(const char *s, size_t n, imdb_xenv *env, int64_t *out, imdb_err *e);
 int imdb_x_like(const uint8_t *s, uint32_t n, const uint8_t *p, uint32_t m, uint32_t esc, imdb_xenv *env, bool *match,
                 imdb_err *e);
+/* s100 (2): does pattern p (PostgreSQL's ARE and POSIX ERE's shared subset; icase ~*'s ASCII folding) match anywhere in s;
+ * match NULL: p checked alone (the binder's, for a literal pattern) */
+int imdb_x_regex(const uint8_t *s, uint32_t n, const uint8_t *p, uint32_t m, bool icase, imdb_xenv *env, bool *match,
+                 imdb_err *e);
 
 
 /* E4 (sql_info.c): the catalog views, information_schema's and pg_catalog.pg_indexes (design.md §5, Catalog views).
@@ -595,12 +614,18 @@ enum {
     IMDB_INFO_CHECK_CONSTRAINTS, IMDB_INFO_REFERENTIAL_CONSTRAINTS, IMDB_INFO_SEQUENCES, IMDB_INFO_PG_INDEXES,
     IMDB_INFO_PG_NAMESPACE, IMDB_INFO_PG_CLASS, IMDB_INFO_PG_ATTRIBUTE, IMDB_INFO_PG_TYPE, IMDB_INFO_PG_ENUM, /* N (s96) */
     IMDB_INFO_PG_ATTRDEF, IMDB_INFO_PG_DESCRIPTION,
+    IMDB_INFO_PG_DATABASE, /* s100: pgjdbc's getCatalogs */
 };
 struct imdb_role;
 int imdb_info_find(const char *qualified);
 int imdb_info_build(imdb_db *db, int which, uint64_t snap, const struct imdb_role *role, bool rows, imdb_result *r,
                     imdb_err *e);
 unsigned long imdb_test_info_builds(void); /* the tests': builds with rows so far */
+/* s100 (1): ::regclass and ::regtype's catalog (sql_info.c): a PostgreSQL type name's column (imdb_pg_type_oid gives its
+ * OID), a pg_catalog relation's bootstrap OID (0: none), a public relation's OID from pg_class's rows at snap (0: none) */
+bool imdb_pg_type_named(const char *name, bool sql_names, struct imdb_column *c);
+uint32_t imdb_pg_catalog_rel(const char *name);
+int imdb_pg_relation_oid(imdb_db *db, uint64_t snap, const char *name, uint32_t *oid, imdb_err *e);
 /* sql_exec.c's result builders, for sql_info.c: a row (zeroed), a value into its cell (TEXT copied into the result),
  * the TEXT pointers made at the end */
 imdb_cell *imdb_sres_row(imdb_result *r, imdb_err *e);
