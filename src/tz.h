@@ -64,5 +64,8 @@ int imdb_tz_load(const char *root, const char *name, size_t len, imdb_tz **out, 
 /* UTC itself, with no file: what UTC, Etc/UTC, GMT and Etc/GMT name (in any case), on a host with no zoneinfo too */
 extern const imdb_tz imdb_tz_utc_zone;
 bool imdb_tz_builtin_utc(const char *s, size_t n);
+/* s97 (D40 #20): a POSIX TZ string of one fixed offset ("GMT-05:00": five hours east), PostgreSQL's TimeZone fallback; *out
+ * the caller's (imdb_tz_free, then imdb_free); INVALID when s is not one, UNSUPPORTED for one with daylight time */
+int imdb_tz_posix_fixed(const char *s, size_t n, imdb_tz **out, imdb_err *e);
 
 #endif

@@ -6636,6 +6636,27 @@ static void t_server_pg_startup(void)
     PGQ(&c, "SET TIME ZONE DEFAULT", "C[SET] Z[I]");
     CHECK(!strcmp(pg_ps(&c, "TimeZone"), "UTC"));
     close(c.fd);
+    /* s97 (D40 #20): a POSIX offset at the startup (pgjdbc's for a JVM in a custom GMT+05:30 zone, written GMT-05:30): taken
+     * as PostgreSQL 14 takes it, five and a half hours east, SHOW and ParameterStatus the string as given */
+    static const char *const posix[] = {"TimeZone", "GMT-05:30"};
+    g_pg_set = posix, g_pg_nset = 1;
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    g_pg_set = NULL, g_pg_nset = 0;
+    PGQ(&c, "SHOW TimeZone", "T[TimeZone:25] D[GMT-05:30] C[SHOW] Z[I]");
+    {
+        bool found = false; /* the ParameterStatus the startup's apply sent */
+        for (int i = 0; i < c.nps; i++) found |= !strcmp(c.psn[i], "TimeZone") && !strcmp(c.psv[i], "GMT-05:30");
+        SOFT(found);
+    }
+    PGQ(&c, "SELECT CAST(CAST('2026-01-01 00:00:00+00' AS TIMESTAMPTZ) AS TIMESTAMP) AS w",
+        "T[w:1114] D[2026-01-01 05:30:00] C[SELECT 1] Z[I]");
+    PGQ(&c, "SET TimeZone = 'GMT+08:00'", "C[SET] Z[I]");
+    CHECK(!strcmp(pg_ps(&c, "TimeZone"), "GMT+08:00"));
+    PGQ(&c, "SELECT CAST(CAST('2026-01-01 00:00:00+00' AS TIMESTAMPTZ) AS TIMESTAMP) AS w",
+        "T[w:1114] D[2025-12-31 16:00:00] C[SELECT 1] Z[I]");
+    PGQ(&c, "SET TimeZone = 'CET-1CEST,M3.5.0,M10.5.0/3'", "E[0A000] Z[I]"); /* daylight time: refused by name */
+    PGQ(&c, "SHOW TimeZone", "T[TimeZone:25] D[GMT+08:00] C[SHOW] Z[I]");
+    close(c.fd);
     /* refusals: each a FATAL at the first request, that request never run (its table never made) */
     static const char *const bad[][2] = {{"timezone", "Nowhere/Bogus"}, {"nosuch_param", "1"}, {"DateStyle", "SQL"},
                                          {"extra_float_digits", "0"}, {"is_superuser", "on"}};
@@ -7478,6 +7499,37 @@ static void t_server_pg_errors(void)
     PGQ(&c, "TRUNCATE du RESTART IDENTITY", "E[0A000] Z[I]");
     PGQ(&c, "TRUNCATE du", "C[TRUNCATE TABLE] Z[I]");
     PGQ(&c, "SELECT COUNT(*) FROM du", "T[count:20] D[0] C[SELECT 1] Z[I]");
+    /* s97 (D40 #20): PostgreSQL's :: in a client's own statement, its columns named by PostgreSQL's rule; the object
+     * identifier types refused by name (0A000); a view's :: refused (0A000, format 1's binders read none) */
+    PGQ(&c, "SELECT 1::int4 AS a, 'x'::text, id::text FROM p WHERE id = 1::int8", "T[a:20 text:25 id:25] D[1|x|1] C[SELECT 1] Z[I]");
+    PGQ(&c, "SELECT 'pg_class'::regclass", "E[0A000] Z[I]");
+    PGQ(&c, "CREATE VIEW pvc AS SELECT id::text FROM p", "E[0A000] Z[I]");
+    PGQ(&c, "SELECT 1 : 2", "E[42601] Z[I]");
+    /* s97: pgbench's statements: END (COMMIT's tag; an aborted block's ROLLBACK), VACUUM and ANALYZE (taken, of no effect;
+     * VACUUM refused in a block: imagedb's 25000 for PostgreSQL's 25001) */
+    PGQ(&c, "VACUUM", "C[VACUUM] Z[I]");
+    PGQ(&c, "VACUUM ANALYZE du", "C[VACUUM] Z[I]");
+    PGQ(&c, "ANALYZE du", "C[ANALYZE] Z[I]");
+    PGQ(&c, "VACUUM nosuch", "E[42P01] Z[I]");
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, "VACUUM du", "E[25000] Z[E]");
+    PGQ(&c, "END", "C[ROLLBACK] Z[I]");
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, "ANALYZE du", "C[ANALYZE] Z[T]");
+    PGQ(&c, "END", "C[COMMIT] Z[I]");
+    /* s97 (D40 #27): PostgreSQL's notices, each a NoticeResponse before the CommandComplete (00000 a NOTICE, 01000 a WARNING) */
+    PGQ(&c, "DROP TABLE IF EXISTS nosuch_n", "N[00000] C[DROP TABLE] Z[I]");
+    PGQ(&c, "DROP TABLE IF EXISTS nosuch_n, nosuch_m", "N[00000] N[00000] C[DROP TABLE] Z[I]");
+    PGQ(&c, "DROP INDEX IF EXISTS nosuch_ix", "N[00000] C[DROP INDEX] Z[I]");
+    PGQ(&c, "VACUUM pv", "N[01000] C[VACUUM] Z[I]");
+    PGQ(&c, "CREATE VIEW pvd AS SELECT id FROM pv", "C[CREATE VIEW] Z[I]");
+    PGQ(&c, "DROP VIEW pv CASCADE", "N[00000] C[DROP VIEW] Z[I]");
+    PGQ(&c, "DROP VIEW IF EXISTS pva", "C[DROP VIEW] Z[I]"); /* a name dropped: no notice */
+    /* s97: TRUNCATE ... CASCADE, PostgreSQL's closure and its NOTICE a table added */
+    PGQ(&c, "CREATE TABLE tcp (id BIGINT PRIMARY KEY)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "CREATE TABLE tcc (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES tcp)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "TRUNCATE tcp", "E[0A000] Z[I]");
+    PGQ(&c, "TRUNCATE tcp CASCADE", "N[00000] C[TRUNCATE TABLE] Z[I]");
     static const uint32_t o0[1] = {0}; /* the extended protocol's ERROR carries it too */
     px_parse(c.fd, "", "INSERT INTO p (id) VALUES ($1)", 1, o0);
     const char *v1[1] = {"1"};

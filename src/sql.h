@@ -103,6 +103,8 @@ typedef struct imdb_session {
     const struct imdb_tz *zone; /* P2: SET TIME ZONE: the session's zone (a TIMESTAMPTZ shown in it, a literal without an
                                  * offset read in it; never the process's TZ); NULL: UTC */
     char zone_name[IMDB_MAX_TZ_NAME + 1]; /* P2: its name as SET (SHOW TIME ZONE); "": UTC */
+    struct imdb_tz *zone_own; /* s97 (D40 #20): a POSIX offset's fixed zone, the session's own (never the handle's table:
+                               * offsets are unbounded where tzdata's names are not), freed at the next SET and the close */
     char app_name[64];        /* N2a slice 3b: SET application_name (PostgreSQL's rule: a byte outside printable ASCII a ?, 63 bytes) */
     uint8_t efd;              /* slice 3b: SET extra_float_digits 1..3 (0: the default, 1); imagedb's float text never rounded */
     uint8_t dsorder;          /* slice 3b: SET DateStyle's order for SHOW (0 MDY, 1 DMY, 2 YMD); the output ISO alone */
@@ -140,6 +142,10 @@ typedef struct imdb_result {
     imdb_cell *cells;        /* nrows * ncols */
     uint64_t nrows, caprows;
     imdb_buf text;           /* backing store for TEXT cells */
+    imdb_buf notes;          /* s97 (D40 #27): the statement's notices, PostgreSQL's NoticeResponse (sent by the v3 front end alone:
+                              * IMDBWIR1 carries none, the CLI shows none): each a byte (0 NOTICE, 1 WARNING), its message, a NUL,
+                              * its detail, a NUL; at most IMDB_MAX_NOTICES (res_notice), freed with the result */
+    uint16_t nnotes;
     char status[512];        /* e.g. "INSERT 3", "VERIFY ok: ..." */
     char verb[24];           /* N2a: the statement's command tag in SQL's words ("SELECT", "INSERT", "CREATE TABLE", ...; "" for an empty; kept on a failure
                               * statement): the PostgreSQL front end's CommandComplete, never read from status's words */
@@ -228,6 +234,15 @@ int imdb_describe(imdb_session *s, const char *name, imdb_result *res, imdb_para
                   uint16_t *nparams, imdb_err *e);
 /* N (s91): the tests' count of a chain's steps run with rows (a bind-only pass and a describe run none) */
 uint64_t imdb_sql_chain_steps_run(void);
+/* N (s96): PostgreSQL 14's OIDs for imagedb's objects (pg_catalog's views; a front end's RowDescription may name the
+ * same): user objects past FirstNormalObjectId (16384), each kind in its own range, so none collides and none depends on
+ * a map's order: a table a block of 32 (itself, sub 0; its key's index, sub 1; its indexes, sub 2 + k), then views,
+ * sequences, ENUM types and their labels (sub the label's ordinal). imdb_pg_type_oid: a column's type's OID (PostgreSQL's
+ * own for the built-in types, an ENUM's by its id) */
+enum { IMDB_PGOID_TABLE = 1, IMDB_PGOID_VIEW, IMDB_PGOID_SEQUENCE, IMDB_PGOID_ENUM, IMDB_PGOID_ENUM_LABEL, IMDB_PGOID_ATTRDEF };
+uint32_t imdb_pg_oid(int kind, uint32_t id, uint32_t sub);
+struct imdb_column;
+uint32_t imdb_pg_type_oid(const struct imdb_column *c);
 /* N slice 2a, tests: every join projected (the keep rule run on joins within 64 columns too; reset before each test), and
  * the joins run projected */
 void imdb_sql_set_join_project(bool on);

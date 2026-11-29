@@ -2024,6 +2024,44 @@ static void index_lie(const char *dir, const char *kind)
         op.chk = &fc;
         op.nchk = 1;
         op.iname = NULL;
+    } else if (strcmp(kind, "check-cast") == 0) { /* s97 (D40 #20): ADD CHECK forged to table 0 whose text holds a :: cast
+                                                 * (every row passes it: only the text's form is wrong, outside format 1's) */
+        static imdb_check fc = {.name = "forged_k", .len = 14, .text = "a::INT64 > -99"};
+        op.code = IMDB_OP_ALTER_TABLE;
+        op.table = db->t[0]->s.id;
+        op.akind = IMDB_ALTER_ADD_CHECK;
+        op.chk = &fc;
+        op.nchk = 1;
+        op.iname = NULL;
+    } else if (strcmp(kind, "create-gen-cast") == 0) { /* s97 (D40 #20): CREATE TABLE gz (id INT64 PRIMARY KEY, a INT64, g
+        * INT64) with its retention and op 23 giving g GENERATED ALWAYS AS (a::INT64 * 2): a generation text holding a ::
+        * cast, which the CREATE refuses at its door; the replay's bind and the auditor's must refuse it */
+        static imdb_schema s;
+        memset(&s, 0, sizeof s);
+        snprintf(s.name, sizeof s.name, "gz");
+        s.id = db->nt;
+        s.ncols = 3;
+        s.subject = -1;
+        snprintf(s.cols[0].name, sizeof s.cols[0].name, "id");
+        s.cols[0].type = IMDB_T_INT64;
+        s.cols[0].flags = IMDB_COL_PK;
+        snprintf(s.cols[1].name, sizeof s.cols[1].name, "a");
+        s.cols[1].type = IMDB_T_INT64;
+        s.cols[1].flags = IMDB_COL_NULLABLE;
+        snprintf(s.cols[2].name, sizeof s.cols[2].name, "g");
+        s.cols[2].type = IMDB_T_INT64;
+        s.cols[2].flags = IMDB_COL_NULLABLE;
+        s.npk = 1;
+        s.key[0] = 0;
+        static imdb_coldef cd = {.col = 2, .kind = IMDB_DEFK_GENERATED, .text = "a::INT64 * 2", .tlen = 12};
+        imdb_op ops[3];
+        memset(ops, 0, sizeof ops);
+        ops[0] = (imdb_op){.code = IMDB_OP_CREATE_TABLE, .table = s.id, .schema = &s};
+        ops[1] = (imdb_op){.code = IMDB_OP_SET_RETENTION, .table = s.id, .retention_us = IMDB_RETAIN_DEFAULT_US};
+        ops[2] = (imdb_op){.code = IMDB_OP_COLUMN_DEFAULTS, .table = s.id, .defs = &cd, .ndefs = 1};
+        append_commit(dir, db, ops, 3, &sg, NULL);
+        imdb_close(db);
+        return;
     } else if (strcmp(kind, "check-row") == 0) { /* F2b-1: an INSERT into the last table of a live row's values under a new INT64
                                                 * key, its column a -1 (the test's CHECK (a > 0) refuses it), its digest right */
         imdb_table *t = db->t[db->nt - 1];
@@ -2304,7 +2342,8 @@ static void index_lie(const char *dir, const char *kind)
               "pk-dup (a live row in the last table) | alter-view (ADD COLUMN k to table 0) | alter-not-null | "
               "alter-drop-indexed | date-range (a DATE column and an INT64 key in the last table) | varchar-long (a VARCHAR(n <= 200)) | alter-varchar-default | create-default-clock | alter-clock-type (a TEXT column in table 0) | seq-back | seq-drop-owned | "
               "check-add (ADD CHECK forged: a > 100, to table 0) | "
-              "check-comment (ADD CHECK forged of a text holding a block comment, to table 0) | check-row (a -1 in the last table's column a) | "
+              "check-comment (ADD CHECK forged of a text holding a block comment, to table 0) | check-cast (one holding a :: cast) | "
+              "create-gen-cast (a CREATE whose generated column's text holds a :: cast) | check-row (a -1 in the last table's column a) | "
               "gen-row | gen-update (column w one past its expression in the last table) | "
               "fk-orphan (a child of no parent in the last table) | fk-delete (table 0's first live row) | "
               "fk-erase-other | fk-erase-named (that DELETE beside an ERASE of an ended version, or of the row itself) | erase-role-live |\n"
@@ -2389,8 +2428,10 @@ static void view_lie(const char *dir, const char *kind)
         d.text = text;
         d.text_len = (uint32_t)strlen(text);
         op.vdef = &d;
-    } else if ((strcmp(kind, "comment") == 0 || strcmp(kind, "version") == 0 || strcmp(kind, "chain") == 0) &&
-               t->s.cols[0].type == IMDB_T_INT64) { /* N (s91): chain, a view of three relations (format 1's binders read two) */
+    } else if ((strcmp(kind, "comment") == 0 || strcmp(kind, "version") == 0 || strcmp(kind, "chain") == 0 ||
+                strcmp(kind, "cast") == 0) &&
+               t->s.cols[0].type == IMDB_T_INT64) { /* N (s91): chain, a view of three relations (format 1's binders read two);
+                                                     * s97 (D40 #20): cast, a view whose text casts with :: */
         /* s89 (M5, C): a view text outside format 1's grammar, which the CREATE refuses at its door: a block comment in its
          * body, or a call of version(); the re-bind of replay and VERIFY must refuse it too */
         op.code = IMDB_OP_CREATE_VIEW;
@@ -2408,6 +2449,8 @@ static void view_lie(const char *dir, const char *kind)
             snprintf(text, sizeof text, "SELECT a.%s FROM %s AS a JOIN %s AS b ON a.%s = b.%s JOIN %s AS c ON c.%s = a.%s",
                      t->s.cols[0].name, t->s.name, t->s.name, t->s.cols[0].name, t->s.cols[0].name, t->s.name,
                      t->s.cols[0].name, t->s.cols[0].name);
+        else if (!strcmp(kind, "cast"))
+            snprintf(text, sizeof text, "SELECT %s::INT64 AS %s FROM %s", t->s.cols[0].name, t->s.cols[0].name, t->s.name);
         else snprintf(text, sizeof text, "SELECT /* c */ %s FROM %s", t->s.cols[0].name, t->s.name);
         d.text = text;
         d.text_len = (uint32_t)strlen(text);
@@ -2457,7 +2500,7 @@ static void view_lie(const char *dir, const char *kind)
         op.code = IMDB_OP_DROP_VIEW;
         op.view = 0;
     } else {
-        fputs("imdb-forge: view-lie DIR drop-table | name | deps | type (table 0's first column INT64) | drop-named (two views) | catalog | public | bare | chain | wide, wide-exists (a table past 32 columns) | comment | version\n", stderr);
+        fputs("imdb-forge: view-lie DIR drop-table | name | deps | type (table 0's first column INT64) | drop-named (two views) | catalog | public | bare | chain | wide, wide-exists (a table past 32 columns) | comment | version | cast\n", stderr);
         exit(1);
     }
     append_commit(dir, db, &op, 1, &sg, NULL);

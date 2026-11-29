@@ -871,6 +871,31 @@ static bool put_msg(imdbw_buf *b, const imdbw_msg *m, const imdbw_msg *cols, uin
     return false;
 }
 
+/* s97 (D40 #27): a v3 session's notices of one statement (imdb_result.notes: a severity byte, its message, a NUL, its detail,
+ * a NUL, nnotes of them), each a NoticeResponse in a PGO_RAW frame before its DONE, as PostgreSQL sends them before its
+ * CommandComplete; never an IMDBWIR1 client's (no frame of its contract carries one: the six drivers' §4 unchanged) */
+static void put_notices(imdbw_buf *b, const imdb_result *r)
+{
+    size_t at = 0;
+    for (uint16_t k = 0; k < r->nnotes && at < r->notes.len; k++) {
+        bool warning = r->notes.p[at++] == 1;
+        const char *msg = (const char *)r->notes.p + at;
+        size_t ml = strnlen(msg, r->notes.len - at);
+        if (at + ml >= r->notes.len) return; /* (the engine's layout: never) */
+        at += ml + 1;
+        const char *det = (const char *)r->notes.p + at;
+        size_t dl = strnlen(det, r->notes.len - at);
+        if (at + dl >= r->notes.len) return;
+        at += dl + 1;
+        imdbw_buf t;
+        imdbw_buf_init(&t);
+        pgfe_put_notice(&t, warning, msg, det);
+        if (t.err) b->err = true;
+        else pgfe_put_frame(b, PGO_RAW, t.p, t.len);
+        imdbw_buf_free(&t);
+    }
+}
+
 /* a WARNING: the handle's warning a statement raised (a publication left pending, a replica's lag), as the CLI shows it */
 static void put_warning(imdbw_buf *b, const char *msg, uint32_t index)
 {
@@ -924,6 +949,7 @@ static bool put_result(imdbs *s, conn *c, imdbw_buf *b, const imdb_result *r, ui
         }
     }
     imdbw_msg d;
+    if (c->pgv && r->nnotes) put_notices(b, r); /* s97 (D40 #27): before its CommandComplete, as PostgreSQL's */
     if (warn) put_warning(b, warn, index);
     imdbw_done_of(r, &d);
     char tag[64]; /* N2a slice 1: a v3 connection's DONE carries PostgreSQL's CommandComplete tag (its verb: never its words) */

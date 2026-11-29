@@ -550,6 +550,14 @@ PCM=$WORK/fcm; cp -r "$PFW.honest" "$PCM" # s89 (M5): a signed ADD CHECK whose t
 "$FORGE" index-lie "$PCM" check-comment
 must_fail "holds no /* */ comment" "$BIN" verify "$PCM"
 must_fail "CHECK" "$AUD" verify "$PCM"
+PCK=$WORK/fck; cp -r "$PFW.honest" "$PCK" # s97 (D40 #20): a signed ADD CHECK whose text holds a :: cast (every row passes it)
+"$FORGE" index-lie "$PCK" check-cast
+must_fail "holds no :: cast" "$BIN" verify "$PCK"
+must_fail "CHECK forged_k of table z does not bind" "$AUD" verify "$PCK"
+PGK=$WORK/fgk; cp -r "$PFW.honest" "$PGK" # s97: a signed CREATE whose generated column's text holds a :: cast
+"$FORGE" index-lie "$PGK" create-gen-cast
+must_fail "holds no :: cast" "$BIN" verify "$PGK"
+must_fail "generated column g of table gz does not bind" "$AUD" verify "$PGK"
 PFX=$WORK/fx; "$BIN" init "$PFX" >/dev/null
 "$BIN" sql "$PFX" --nosync -c "CREATE TABLE z (id INT64 PRIMARY KEY, a INT64 CHECK (a > 0));" \
   -c "INSERT INTO z VALUES (1, 2);" -c "CHECKPOINT;" >/dev/null
@@ -772,17 +780,19 @@ done
 echo "   VA a table dropped under a view, VB a view named as a table, VC a view dropped under another: both refuse;
    VD a view whose dependencies omit what its text reads, VE one whose column it types otherwise: the engine's
    re-bind and the auditor's own binder (P2 S7b) refuse both (design.md §5, Views)"
-for kind in comment version chain; do # s89 (M5, C): a view's text holding a block comment, or calling version(); N (s91): three relations
+for kind in comment version chain cast; do # s89 (M5, C): a view's text holding a block comment, or calling version(); N (s91): three relations; s97: a :: cast
   PV=$WORK/view-$kind; make_vdb "$PV"
   "$FORGE" view-lie "$PV" "$kind"
   case $kind in comment) we="holds no /* */ comment" ;; version) we="calls no current_schema, current_database or version" ;;
-    chain) we="joins two relations at most" ;; esac
+    chain) we="joins two relations at most" ;; cast) we="holds no :: cast" ;; esac
   must_fail "$we" "$BIN" verify "$PV"
   must_fail "view lie_$kind: its text does not bind" "$AUD" verify "$PV"
 done
 echo "   VG (s89) a signed CREATE VIEW whose text holds a block comment, VH one calling version(): outside format 1's grammar
    for a view (the CREATE refuses both at its door), refused by the engine's re-bind by name and by the auditor's binder;
-   VI (N, s91) one joining three relations: the same, both refusing it"
+   VI (N, s91) one joining three relations: the same, both refusing it; VL (s97) one casting with ::, PostgreSQL's
+   (the front ends' dialect): the same; PCK and PGK a signed ADD CHECK and a signed CREATE's generated column whose
+   texts cast with ::: the replay and the auditor refuse each"
 # N slice 2a: VJ, a signed CREATE VIEW joining a table of 40 columns to itself (80 together): a view's join past 64
 # columns is refused at its CREATE (format 1's binders read 64), so the engine's re-bind refuses it by name and the
 # auditor's binder by its rule

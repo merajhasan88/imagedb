@@ -3783,7 +3783,8 @@ static void exec_imdb_p(eng *e, const char *sql, bool rows, const int *ty, int n
         g_explained++;
         const char *eq = strstr(ir.path, " = ");
         size_t pn = eq ? (size_t)(eq - ir.path) : strlen(ir.path);
-        if (!xok && strstr(xp, "EXPLAIN of a join of three or more relations")) { /* N (s91): slice 1 has none: counted */
+        if (!xok && strstr(xp, "EXPLAIN of a join of three or more relations")) { /* N (s91): slice 1 has none: counted (none since
+                                                                                    * s96: EXPLAIN of a chain runs its steps) */
             g_explained--;
             g_explain_chain++;
         } else         if (!xok || strlen(xp) != pn || memcmp(xp, ir.path, pn) != 0) {
@@ -6277,7 +6278,7 @@ static int cat_battery(unsigned seed)
         }
         if (view && cat_exec(seed, d, "CREATE VIEW cat_v AS SELECT c0 FROM cat_t0")) return -1;
     }
-    enum { NQ = 10 };
+    enum { NQ = 13 }; /* (N, s96: 10-12 pg_catalog's core, against PostgreSQL by name: its OIDs are its own) */
     for (int qn = 0; qn < NQ; qn++) {
         static res out[ND];
         int tys[9], nty = 0;
@@ -6343,10 +6344,27 @@ static int cat_battery(unsigned seed)
                               "ORDER BY 1, 2", cat_schema(d, "schemaname"));
                 tys[0] = tys[1] = tys[2] = TY(CT_TXT, 0), nty = 3;
                 break;
-            default:
+            case 9:
                 sb_printf(&s, "SELECT table_name, check_option FROM information_schema.views WHERE table_name LIKE 'cat%%'%s",
                           cat_schema(d, "table_schema"));
                 tys[0] = tys[1] = TY(CT_TXT, 0), nty = 2;
+                break;
+            case 10: /* N (s96): the relations, in public (PostgreSQL's TOAST tables are pg_toast's) */
+                sb_str(&s, "SELECT c.relname, c.relkind, c.relnatts FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n "
+                           "ON n.oid = c.relnamespace WHERE c.relname LIKE 'cat%' AND n.nspname = 'public' ORDER BY 1");
+                tys[0] = tys[1] = TY(CT_TXT, 0), tys[2] = TY(CT_INT, 0), nty = 3;
+                break;
+            case 11: /* the tables' columns (PostgreSQL lists an index's and the system columns too: filtered) */
+                sb_str(&s, "SELECT c.relname, a.attname, a.attnum, a.attlen, a.atttypmod, CASE WHEN a.attnotnull THEN 1 ELSE 0 END "
+                           "FROM pg_catalog.pg_attribute AS a JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid WHERE c.relname "
+                           "LIKE 'cat_t%' AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped ORDER BY 1, 3");
+                tys[0] = tys[1] = TY(CT_TXT, 0), tys[2] = tys[3] = tys[4] = tys[5] = TY(CT_INT, 0), nty = 6;
+                break;
+            default: /* each column's type by name, three catalogs joined by OID */
+                sb_str(&s, "SELECT c.relname, a.attname, t.typname FROM pg_catalog.pg_attribute AS a JOIN pg_catalog.pg_type AS t "
+                           "ON t.oid = a.atttypid JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid WHERE c.relname LIKE "
+                           "'cat_t%' AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped ORDER BY 1, 2");
+                tys[0] = tys[1] = tys[2] = TY(CT_TXT, 0), nty = 3;
                 break;
             }
             snprintf(sql[d], sizeof sql[d], "%s", s.p ? s.p : "");
@@ -7170,8 +7188,8 @@ int main(int argc, char **argv)
     if (g_gen) printf("oracle: %lu comparisons of F2c's generated column u.w (each engine's by its own expression), after every change\n", g_gen_compared);
     if (g_fk) printf("oracle: F2b-2's u.tid REFERENCES t (id): seeds with ON DELETE NO ACTION %lu, CASCADE %lu, SET NULL %lu\n",
                      g_fk_seeds[0], g_fk_seeds[1], g_fk_seeds[2]);
-    if (g_chain) printf("oracle: %lu comparisons of N's joins of three to six relations (%d a seed); EXPLAIN skipped for %lu "
-                        "(slice 1 refuses it)\n", g_chain_compared, NCHAINQ, g_explain_chain);
+    if (g_chain) printf("oracle: %lu comparisons of N's joins of three to six relations (%d a seed); EXPLAIN refused for %lu "
+                        "(none since s96: EXPLAIN of a chain runs its steps)\n", g_chain_compared, NCHAINQ, g_explain_chain);
     if (g_chain) {
         printf("oracle: the chain battery: %lu of imagedb's run prepared; rows (empty answers) by query:", g_chain_prepared);
         for (int q = 0; q < NCHAINQ; q++) printf(" %d:%lu(%lu)", q, g_chain_rows[q], g_chain_empty[q]);

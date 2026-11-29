@@ -746,7 +746,8 @@ static const char *fn_name(uint8_t fn)
                                     "LOCALTIMESTAMP", "CURRENT_DATE", "LOCALTIME", /* F2a */
                                     "NEXTVAL", "CURRVAL", "SETVAL", "LASTVAL", /* F2a-2 */
                                     "GEN_RANDOM_UUID", "OCTET_LENGTH", /* F3d */
-                                    "CURRENT_SCHEMA", "CURRENT_DATABASE", "VERSION"}; /* s89 (C) */
+                                    "CURRENT_SCHEMA", "CURRENT_DATABASE", "VERSION", /* s89 (C) */
+                                    "PG_GET_EXPR"}; /* N (s96) */
     return fn < sizeof n / sizeof *n ? n[fn] : "?";
 }
 
@@ -795,6 +796,13 @@ int imdb_x_fn_type(uint8_t fn, uint8_t nargs, const uint8_t *ta, const uint8_t *
     case FN_CURRENT_DATABASE:
     case FN_VERSION:
         if (fn_args(fn, nargs, 0, 0, e)) return e->code;
+        *rt = IMDB_T_TEXT;
+        return IMDB_OK;
+    case FN_PG_GET_EXPR: /* N (s96): pg_attrdef's adbin (its text here) and the relation's OID; PostgreSQL's pretty flag taken */
+        if (fn_args(fn, nargs, 2, 3, e)) return e->code;
+        if ((ta[0] && ta[0] != IMDB_T_TEXT) || (ta[1] && ta[1] != IMDB_T_INT64) || (nargs == 3 && ta[2] && ta[2] != IMDB_T_BOOL))
+            /* (an untyped NULL, 0, taken anywhere: strict, its answer NULL) */
+            return imdb_fail(e, IMDB_ERR_INVALID, "PG_GET_EXPR takes a TEXT, an INT64 (an OID) and a BOOL");
         *rt = IMDB_T_TEXT;
         return IMDB_OK;
     case FN_OCTET_LENGTH: /* F3d: bytes, of a TEXT or a BYTEA */
@@ -992,6 +1000,10 @@ static int fn_eval(uint8_t fn, const imdb_xval *a, uint8_t nargs, uint8_t rt, ui
     case FN_LASTVAL:
         if (!env || !env->seqfn) return imdb_fail(e, IMDB_ERR_STATE, "%s outside a statement's run", fn_name(fn));
         return env->seqfn(env->ctx, fn, a, nargs, out, e);
+    case FN_PG_GET_EXPR: /* N (s96): pg_attrdef's adbin is the expression's text already (PostgreSQL's a node tree it deparses) */
+        *out = a[0];
+        out->type = rt;
+        return IMDB_OK;
     /* s89 (C): public (the one schema: E4's catalog views), imagedb (the one database), the front end's server_version */
     case FN_CURRENT_SCHEMA:
     case FN_CURRENT_DATABASE:

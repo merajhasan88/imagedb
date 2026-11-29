@@ -472,6 +472,33 @@ int imdb_tz_load(const char *root, const char *name, size_t len, imdb_tz **out, 
 
 const imdb_tz imdb_tz_utc_zone = {.name = "UTC", .lat_sorted = true};
 
+/* s97 (D40 #20): a POSIX TZ string without daylight time ("GMT-05:00", "EST5", "<+0530>-05:30"), PostgreSQL's last try for
+ * a TimeZone no tzdata file names (pg_tzset's tzparse): one fixed offset, east of UTC as the rest of this file counts it
+ * (POSIX counts west, so GMT-05:00 is five hours east: pgjdbc writes a JVM's GMT+05:00 so), at most 24:59:59 either way
+ * (the footer's parser's bound, inside what a TIMESTAMPTZ's text and the v3 offsets frame carry), its name the string as
+ * given. One with daylight time is refused by name (PostgreSQL reads such a string's missing rules from posixrules: a
+ * zone's name says them). No zone file is read and nothing of the handle's table is taken: the caller owns *out (a
+ * session's own; imdb_tz_free, then imdb_free) */
+int imdb_tz_posix_fixed(const char *s, size_t n, imdb_tz **out, imdb_err *e)
+{
+    *out = NULL;
+    imdb_tzrule r;
+    imdb_err e2 = {0};
+    if (!n || n > IMDB_MAX_TZ_NAME || imdb_tz_rule_parse(s, n, &r, &e2))
+        return imdb_fail(e, IMDB_ERR_INVALID, "not a POSIX time zone");
+    if (r.has_dst)
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a POSIX time zone with daylight time: name the zone (America/New_York) "
+                                                  "instead");
+    imdb_tz *z = imdb_alloc(sizeof *z, e);
+    if (!z) return e->code;
+    imdb_tz_utc(z); /* no transition, no rule: off0 alone, every function of this file's */
+    memcpy(z->name, s, n);
+    z->name[n] = 0;
+    z->off0 = r.std_off;
+    *out = z;
+    return IMDB_OK;
+}
+
 bool imdb_tz_builtin_utc(const char *s, size_t n)
 {
     static const char *const names[] = {"UTC", "Etc/UTC", "GMT", "Etc/GMT"};

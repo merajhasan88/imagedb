@@ -402,6 +402,19 @@ void pgfe_put_error(imdbw_buf *b, bool fatal, const char *sqlstate, const char *
     put_fields(b, 'E', fatal ? "FATAL" : "ERROR", sqlstate, msg);
 }
 
+void pgfe_put_notice(imdbw_buf *b, bool warning, const char *msg, const char *detail)
+{
+    const char *sev = warning ? "WARNING" : "NOTICE";
+    size_t at = msg_begin(b, 'N');
+    p8(b, 'S'), pstr(b, sev);
+    p8(b, 'V'), pstr(b, sev);
+    p8(b, 'C'), pstr(b, warning ? "01000" : "00000");
+    p8(b, 'M'), pstr(b, msg);
+    if (detail && *detail) p8(b, 'D'), pstr(b, detail);
+    p8(b, 0);
+    msg_end(b, at);
+}
+
 /* the appendix of pg-frontend-plan.md: a code's class (a sub-code where PostgreSQL splits one is a later step: the
  * engine's own, never its words) */
 

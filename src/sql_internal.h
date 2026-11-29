@@ -8,6 +8,7 @@ enum {
     TK_EOF = 0, TK_IDENT, TK_INT, TK_DEC, TK_STR, TK_PARAM, TK_FLOAT,
     TK_LP, TK_RP, TK_COMMA, TK_SEMI, TK_STAR, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE, TK_MINUS, TK_PLUS, TK_DOT,
     TK_SLASH, TK_PERCENT, TK_CONCAT, /* || (P2 S1) */
+    TK_DCOLON, /* :: (s97, D40 #20: PostgreSQL's postfix cast; never in a stored text) */
 };
 
 typedef struct sql_tok {
@@ -53,6 +54,7 @@ typedef struct sql_expr {
     uint8_t fn, nargs;       /* EX_FN (P2 S1): FN_*, and its arguments' count */
     uint8_t ctype, cscale, cprec; /* EX_CAST (P2 S1): the target type, scale and precision (a DECIMAL's) */
     uint16_t cvlen;          /* EX_CAST to VARCHAR(n) (F3c): n, else 0 */
+    bool dcolon;             /* EX_CAST (s97): written x::type, PostgreSQL's (its item named by PostgreSQL's rule) */
     bool dist;               /* EX_AGG (P2 S2): agg(DISTINCT x); its FILTER (WHERE c) is x3 */
     uint8_t sub, subk;       /* EX_SUBQ (P2 S4): the statement's sub[sub]; subk 0 a value, 1 EXISTS, 2 IN's values */
                              /* EX_WIN (P2 S6): fn a WF_*, agg its aggregate (WF_AGG), l r x3 its arguments, sub its
@@ -74,7 +76,8 @@ enum { FN_ABS = 1, FN_SIGN, FN_ROUND, FN_CEIL, FN_FLOOR, FN_MOD, FN_LENGTH, FN_S
        FN_NEXTVAL, FN_CURRVAL, FN_SETVAL, FN_LASTVAL, /* F2a-2: sequences (a statement calling nextval or setval writes) */
        FN_GEN_RANDOM_UUID, /* F3d: a version-4 UUID drawn at each call (a statement calling it runs one plan) */
        FN_OCTET_LENGTH, /* F3d: a TEXT's or a BYTEA's bytes */
-       FN_CURRENT_SCHEMA, FN_CURRENT_DATABASE, FN_VERSION }; /* s89 (C): PostgreSQL's, a constant each (never in stored text) */
+       FN_CURRENT_SCHEMA, FN_CURRENT_DATABASE, FN_VERSION, /* s89 (C): PostgreSQL's, a constant each (never in stored text) */
+       FN_PG_GET_EXPR }; /* N (s96): pg_get_expr(adbin, adrelid [, pretty]): pg_attrdef's text as is (never in stored text) */
 
 /* col op a (BETWEEN: a AND b), today's form, whose literals bind to the column (an index may serve it); or with lx a
  * residual: a boolean tree (1c), tested on every row that passed the bound conjuncts, kept when TRUE */
@@ -117,6 +120,7 @@ enum {
     ST_CREATE_ROLE, ST_ALTER_ROLE, ST_DROP_ROLE, ST_GRANT, ST_REVOKE, ST_SHOW_ROLES, ST_SHOW_GRANTS, /* L: roles and grants */
     ST_SHOW_VAR, ST_SET_SESSCHAR, /* N2a slice 3a: SHOW name (SHOW TRANSACTION ISOLATION LEVEL), SET SESSION CHARACTERISTICS AS TRANSACTION */
     ST_TRUNCATE, /* s94: TRUNCATE [TABLE] a, b, ...: a DELETE of every row its view sees, op 3 a row (format 1's ops alone) */
+    ST_VACUUM, ST_ANALYZE, /* s97: PostgreSQL's VACUUM and ANALYZE: names checked, nothing done or logged (imagedb's upkeep is its own) */
     ST__END, /* N1e: past the last kind (t_priv walks every kind below it: each classified by imdb_priv_kind_need) */
 };
 
@@ -306,6 +310,7 @@ typedef struct sql_stmt {
     bool rand_call;                             /* F3d: it calls gen_random_uuid: one plan runs (two would draw twice) */
     bool s89_call;                              /* s89 (C): it calls current_schema, current_database or version: never in a view */
     bool bcomment;                              /* s89 (M5): a block comment anywhere in its text (a stored text holds none) */
+    bool dcast;                                 /* s97 (D40 #20): a :: cast anywhere in its text (a stored text holds none) */
     uint8_t overriding;                         /* F2a-2: INSERT ... OVERRIDING SYSTEM VALUE (1), USER VALUE (2) */
     bool default_values;                        /* F2a-2: INSERT ... DEFAULT VALUES */
     uint8_t nchecks;                            /* F2b-1: CREATE TABLE's CHECKs in order (ALTER TABLE ... ADD CHECK: one): each its
@@ -327,7 +332,7 @@ typedef struct sql_stmt {
     char (*dnames)[IMDB_MAX_IDENT + 1];         /* s89 (M4): DROP TABLE or VIEW's names, a list's (NULL: st->table alone);
                                                    s94: TRUNCATE's too (a catalog view's qualified, its run's refusal) */
     uint8_t ndrop;                              /* their count */
-    bool drop_cascade;                          /* CASCADE: taken where nothing outside the list depends */
+    bool drop_cascade;                          /* CASCADE: taken where nothing outside the list depends; s97: TRUNCATE's closure */
     sql_uniq *uniq;                             /* s89 (P1): CREATE TABLE's UNIQUE constraints (allocated) */
     uint8_t nuniq;
     /* L: a role statement's attributes named (rattr_set) and their values, its options counted, PASSWORD (rpw 0 none,
@@ -588,6 +593,8 @@ int imdb_x_like(const uint8_t *s, uint32_t n, const uint8_t *p, uint32_t m, uint
 enum {
     IMDB_INFO_TABLES = 1, IMDB_INFO_COLUMNS, IMDB_INFO_VIEWS, IMDB_INFO_TABLE_CONSTRAINTS, IMDB_INFO_KEY_COLUMN_USAGE,
     IMDB_INFO_CHECK_CONSTRAINTS, IMDB_INFO_REFERENTIAL_CONSTRAINTS, IMDB_INFO_SEQUENCES, IMDB_INFO_PG_INDEXES,
+    IMDB_INFO_PG_NAMESPACE, IMDB_INFO_PG_CLASS, IMDB_INFO_PG_ATTRIBUTE, IMDB_INFO_PG_TYPE, IMDB_INFO_PG_ENUM, /* N (s96) */
+    IMDB_INFO_PG_ATTRDEF, IMDB_INFO_PG_DESCRIPTION,
 };
 struct imdb_role;
 int imdb_info_find(const char *qualified);

@@ -1,11 +1,12 @@
-/* s94: TRUNCATE [TABLE] [ONLY] name [*] [, ...] [CONTINUE IDENTITY] [RESTRICT] (design.md §5, TRUNCATE): a delete of every
- * row the statement's view sees in each listed table, logged as format 1's row deletes (op 3 each) in the statement's
- * transaction: one commit outside a block, rolled back with one. PostgreSQL 14's forms and refusals (a missing name 42P01,
- * another relation's 42809, a table an unlisted table's FOREIGN KEY references 0A000 by the constraint, rows or none),
- * RESTART IDENTITY and CASCADE refused by name, no ON DELETE action run (the tables referencing each other all listed, the
- * statement's end's FK check holding), a name twice truncated once. A superuser's at Gate A (format 1's grants hold no
- * TRUNCATE bit), refused in a READ ONLY transaction before any name, refused on a replica and a read-only open; AS OF before
- * it reads the rows; a replica, a snapshot open, a full replay, VERIFY and the auditor take it as DELETEs. */
+/* s94: TRUNCATE [TABLE] [ONLY] name [*] [, ...] [CONTINUE IDENTITY] [CASCADE | RESTRICT] (design.md §5, TRUNCATE): a
+ * delete of every row the statement's view sees in each listed table, logged as format 1's row deletes (op 3 each) in the
+ * statement's transaction: one commit outside a block, rolled back with one. PostgreSQL 14's forms and refusals (a missing
+ * name 42P01, another relation's 42809, a table an unlisted table's FOREIGN KEY references 0A000 by the constraint, rows or
+ * none), RESTART IDENTITY refused by name, CASCADE (s97) closing the set as PostgreSQL's (a NOTICE a table), no ON DELETE
+ * action run (the tables referencing each other all listed, the statement's end's FK check holding), a name twice
+ * truncated once. A superuser's at Gate A (format 1's grants hold no TRUNCATE bit), refused in a READ ONLY transaction
+ * before any name, refused on a replica and a read-only open; AS OF before it reads the rows; a replica, a snapshot open, a
+ * full replay, VERIFY and the auditor take it as DELETEs. */
 #include <stdlib.h>
 
 #include "../../src/db_internal.h"
@@ -22,6 +23,8 @@ typedef struct ans {
     char status[512];
     char verb[24];
     bool has_count;
+    uint16_t nnotes; /* s97: its notices (CASCADE's), the first three's messages */
+    char note[3][256];
 } ans;
 
 static ans q(imdb_session *s, const char *sql)
@@ -37,6 +40,12 @@ static ans q(imdb_session *s, const char *sql)
     if (!a.rc) {
         snprintf(a.status, sizeof a.status, "%s", r.status);
         a.has_count = r.has_count;
+        a.nnotes = r.nnotes;
+        for (size_t at = 0, k = 0; k < r.nnotes && k < 3 && at < r.notes.len; k++) { /* a severity byte, the message, its detail */
+            snprintf(a.note[k], sizeof a.note[k], "%s", (const char *)r.notes.p + at + 1);
+            at += 1 + strlen((const char *)r.notes.p + at + 1) + 1;
+            at += strlen((const char *)r.notes.p + at) + 1;
+        }
         imdb_result_free(&r);
     }
     return a;
@@ -135,7 +144,7 @@ static void t_trunc_forms(void)
         "TRUNCATE t", "TRUNCATE TABLE t", "truncate table T;", "TRUNCATE ONLY t", "TRUNCATE TABLE ONLY (t)",
         "TRUNCATE t *", "TRUNCATE public.t", "TRUNCATE ONLY public.t", "TRUNCATE t CONTINUE IDENTITY", "TRUNCATE t RESTRICT",
         "TRUNCATE TABLE t CONTINUE IDENTITY RESTRICT", "TRUNCATE t, t", "TRUNCATE t, public.t *, ONLY (t)",
-        "TRUNCATE /* a comment */ t -- and another\n",
+        "TRUNCATE /* a comment */ t -- and another\n", "TRUNCATE t CASCADE", "TRUNCATE TABLE t CONTINUE IDENTITY CASCADE", /* s97 */
     };
     for (size_t i = 0; i < sizeof forms / sizeof *forms; i++) {
         TAKEN(&s, "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, NULL)");
@@ -216,18 +225,17 @@ static void t_trunc_refusals(void)
     /* every name known before the first row goes */
     REFUSED(&s, "TRUNCATE t, nosuch", IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_TABLE, "no table nosuch");
     REFUSED(&s, "TRUNCATE t, v", IMDB_ERR_INVALID, IMDB_COND_WRONG_OBJECT_TYPE, "\"v\" is not a table");
-    /* RESTART IDENTITY and CASCADE by name (a sequence's setval beside the deletes, and other tables' rows: the format
-     * step's), whatever the tables hold */
+    /* RESTART IDENTITY by name (a sequence's setval beside the deletes: the format step's), whatever the tables hold, with
+     * CASCADE too (s97: CASCADE alone is taken) */
     REFUSED(&s, "TRUNCATE w RESTART IDENTITY", IMDB_ERR_UNSUPPORTED, IMDB_COND_NONE, "RESTART IDENTITY");
     REFUSED(&s, "TRUNCATE t RESTART IDENTITY", IMDB_ERR_UNSUPPORTED, IMDB_COND_NONE, "RESTART IDENTITY");
     REFUSED(&s, "TRUNCATE t RESTART IDENTITY CASCADE", IMDB_ERR_UNSUPPORTED, IMDB_COND_NONE, "RESTART IDENTITY");
-    REFUSED(&s, "TRUNCATE t CASCADE", IMDB_ERR_UNSUPPORTED, IMDB_COND_NONE, "CASCADE");
-    REFUSED(&s, "TRUNCATE t CONTINUE IDENTITY CASCADE", IMDB_ERR_UNSUPPORTED, IMDB_COND_NONE, "CASCADE");
     /* the grammar's edges */
     static const char *const bad[] = {"TRUNCATE", "TRUNCATE TABLE", "TRUNCATE t,", "TRUNCATE ONLY t *", "TRUNCATE ONLY (t",
                                       "TRUNCATE (t)", "TRUNCATE t RESTRICT CONTINUE IDENTITY", "TRUNCATE t CONTINUE",
                                       "TRUNCATE t RESTART", "TRUNCATE t WHERE id = 1", "TRUNCATE t AS OF 1", "TRUNCATE t * *",
-                                      "TRUNCATE TABLE TABLE t", "TRUNCATE public.", "TRUNCATE t RETURNING id"};
+                                      "TRUNCATE TABLE TABLE t", "TRUNCATE public.", "TRUNCATE t RETURNING id",
+                                      "TRUNCATE t CASCADE RESTRICT", "TRUNCATE t RESTRICT CASCADE", "TRUNCATE t CASCADE CASCADE"};
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) REFUSED(&s, bad[i], IMDB_ERR_SYNTAX, IMDB_COND_NONE, "");
     REFUSED(&s, "EXPLAIN TRUNCATE t", IMDB_ERR_INVALID, IMDB_COND_NONE, "EXPLAIN explains");
     REFUSED(&s, "PREPARE p AS TRUNCATE t", IMDB_ERR_INVALID, IMDB_COND_NONE, "PREPARE takes");
@@ -327,6 +335,43 @@ static void t_trunc_fk(void)
     CHECK(one(&s, "SELECT COUNT(*) FROM c") == 0);
     TAKEN(&s, "ROLLBACK");
     CHECK(one(&s, "SELECT COUNT(*) FROM p") == 1 && one(&s, "SELECT COUNT(*) FROM c") == 2);
+    /* s97: CASCADE, PostgreSQL's closure: every table referencing the set truncated too, round by round (the tables
+     * referencing p, then those referencing them), a NOTICE each in that order; still no ON DELETE action (g's SET NULL
+     * under its CHECK would refuse one; no version made); the status the listed names' */
+    TAKEN(&s, "INSERT INTO g VALUES (100, 10)");
+    TAKEN(&s, "INSERT INTO e VALUES (50, 1)");
+    uint64_t q1 = db->seq, gv1 = imdb_table_by_name(db, "g")->nver;
+    a = q(&s, "TRUNCATE p CASCADE");
+    SOFT(a.rc == 0 && !strcmp(a.status, "TRUNCATE TABLE p") && db->seq == q1 + 1 && a.nnotes == 3 &&
+         !strcmp(a.note[0], "truncate cascades to table \"c\"") && !strcmp(a.note[1], "truncate cascades to table \"e\"") &&
+         !strcmp(a.note[2], "truncate cascades to table \"g\""));
+    CHECK(one(&s, "SELECT COUNT(*) FROM p") == 0 && one(&s, "SELECT COUNT(*) FROM c") == 0 &&
+          one(&s, "SELECT COUNT(*) FROM g") == 0 && one(&s, "SELECT COUNT(*) FROM e") == 0 &&
+          one(&s, "SELECT COUNT(*) FROM x") == 2 && imdb_table_by_name(db, "g")->nver == gv1);
+    CHECK(one_at(&s, "SELECT COUNT(*) FROM c AS OF ", q1, "") == 2);
+    a = q(&s, "TRUNCATE g CASCADE"); /* nothing references g: g alone, no notice */
+    SOFT(a.rc == 0 && a.nnotes == 0);
+    a = q(&s, "TRUNCATE c, p CASCADE"); /* listed ones never noticed; g and e added */
+    SOFT(a.rc == 0 && a.nnotes == 2 && !strcmp(a.note[0], "truncate cascades to table \"g\"") &&
+         !strcmp(a.note[1], "truncate cascades to table \"e\""));
+    TAKEN(&s, "INSERT INTO sr VALUES (1, NULL), (2, 1)");
+    a = q(&s, "TRUNCATE sr CASCADE"); /* a self-reference adds nothing */
+    SOFT(a.rc == 0 && a.nnotes == 0 && one(&s, "SELECT COUNT(*) FROM sr") == 0);
+    TAKEN(&s, "INSERT INTO ca VALUES (1, NULL)");
+    TAKEN(&s, "INSERT INTO cb VALUES (1, 1)");
+    TAKEN(&s, "UPDATE ca SET bid = 1 WHERE id = 1");
+    a = q(&s, "TRUNCATE ca CASCADE"); /* a cycle: cb added, then nothing new */
+    SOFT(a.rc == 0 && a.nnotes == 1 && !strcmp(a.note[0], "truncate cascades to table \"cb\"") &&
+         one(&s, "SELECT COUNT(*) FROM ca") == 0 && one(&s, "SELECT COUNT(*) FROM cb") == 0);
+    REFUSED(&s, "TRUNCATE p RESTART IDENTITY CASCADE", IMDB_ERR_UNSUPPORTED, IMDB_COND_NONE, "RESTART IDENTITY");
+    /* inside a block, rolled back with it */
+    TAKEN(&s, "INSERT INTO p VALUES (1)");
+    TAKEN(&s, "INSERT INTO c VALUES (10, 1)");
+    TAKEN(&s, "BEGIN");
+    TAKEN(&s, "TRUNCATE p CASCADE");
+    CHECK(one(&s, "SELECT COUNT(*) FROM c") == 0);
+    TAKEN(&s, "ROLLBACK");
+    CHECK(one(&s, "SELECT COUNT(*) FROM p") == 1 && one(&s, "SELECT COUNT(*) FROM c") == 1);
     OK(verify_db(db));
     imdb_session_close(&b);
     imdb_session_close(&s);
@@ -447,6 +492,14 @@ static void t_trunc_limits(void)
     TAKEN(&s, "SET statement_row_limit = 0");
     TAKEN(&s, "TRUNCATE b");
     CHECK(one(&s, "SELECT COUNT(*) FROM b") == 0);
+    /* s97: CASCADE's tables count in the same room, each refused before its first delete */
+    TAKEN(&s, "CREATE TABLE pa (id INT64 PRIMARY KEY)");
+    TAKEN(&s, "CREATE TABLE ch (id INT64 PRIMARY KEY, pid INT64 REFERENCES pa)");
+    TAKEN(&s, "INSERT INTO pa VALUES (1), (2)");
+    TAKEN(&s, "INSERT INTO ch VALUES (1, 1), (2, 1), (3, 2)");
+    REFUSED(&s, "TRUNCATE pa CASCADE", IMDB_ERR_LIMIT, IMDB_COND_NONE,
+            "TRUNCATE ch: its 3 rows pass the transaction's room (4 operations, 2 used)");
+    CHECK(one(&s, "SELECT COUNT(*) FROM pa") == 2 && one(&s, "SELECT COUNT(*) FROM ch") == 3);
     imdb_session_close(&s);
     imdb_close(db);
 }

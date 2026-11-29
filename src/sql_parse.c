@@ -168,6 +168,14 @@ int imdb_sql_lex(const char *s, size_t n, sql_tok **out, uint32_t *ntok, imdb_er
             case '/': tk->kind = TK_SLASH; break;
             case '%': tk->kind = TK_PERCENT; break;
             case '.': tk->kind = TK_DOT; break; /* a.col (a number's point is lexed with the number) */
+            case ':': /* s97 (D40 #20): :: alone, PostgreSQL's cast (a lone : as before: refused) */
+                if (i + 1 < n && s[i + 1] == ':') {
+                    tk->kind = TK_DCOLON;
+                    tk->len = 2;
+                    break;
+                }
+                imdb_free(t);
+                return imdb_fail(e, IMDB_ERR_SYNTAX, "unexpected character at offset %zu", i);
             case '<':
                 if (i + 1 < n && s[i + 1] == '=') tk->kind = TK_LE, tk->len = 2;
                 else if (i + 1 < n && s[i + 1] == '>') tk->kind = TK_NE, tk->len = 2;
@@ -643,7 +651,8 @@ static uint8_t fn_named(const parser *p, uint32_t at)
              {"now", FN_NOW},                                    /* F2a */
              {"nextval", FN_NEXTVAL}, {"currval", FN_CURRVAL}, {"setval", FN_SETVAL}, {"lastval", FN_LASTVAL}, /* F2a-2 */
              {"gen_random_uuid", FN_GEN_RANDOM_UUID}, {"octet_length", FN_OCTET_LENGTH}, /* F3d */
-             {"current_schema", FN_CURRENT_SCHEMA}, {"current_database", FN_CURRENT_DATABASE}, {"version", FN_VERSION}}; /* s89 (C) */
+             {"current_schema", FN_CURRENT_SCHEMA}, {"current_database", FN_CURRENT_DATABASE}, {"version", FN_VERSION}, /* s89 (C) */
+             {"pg_get_expr", FN_PG_GET_EXPR}}; /* N (s96) */
     for (size_t i = 0; i < sizeof k / sizeof *k; i++)
         if (tok_is_kw(p, at, k[i].name)) return k[i].fn;
     return 0;
@@ -655,7 +664,8 @@ static int fn_call(parser *p, uint8_t fn, uint16_t *out, unsigned depth)
     p->i += 2; /* the name and its ( */
     if (fn == FN_NEXTVAL || fn == FN_SETVAL) p->seqcall = true; /* F2a-2: the statement writes */
     if (fn == FN_GEN_RANDOM_UUID) p->randcall = true; /* F3d */
-    if (fn == FN_CURRENT_SCHEMA || fn == FN_CURRENT_DATABASE || fn == FN_VERSION) p->s89call = true; /* s89 (C) */
+    if (fn == FN_CURRENT_SCHEMA || fn == FN_CURRENT_DATABASE || fn == FN_VERSION || fn == FN_PG_GET_EXPR) /* s89 (C); s96 */
+        p->s89call = true;
     uint16_t args;
     uint32_t n;
     if (fn == FN_POSITION) {
@@ -972,13 +982,48 @@ static int primary(parser *p, uint16_t *out, unsigned depth)
     return IMDB_OK;
 }
 
+/* s97 (D40 #20): PostgreSQL's postfix cast, x::type, CAST(x AS type)'s node with CAST's type names and binding rules,
+ * tighter than every operator (PostgreSQL's table ranks :: below . alone: above a sign too, so -1::INT is -(1::INT),
+ * unary's rule), left to right (x::TEXT::INT64 casts twice). The front ends' dialect: no stored text holds one (format 1's
+ * binders, the frozen binary's and the auditor's, lex no ':'), so a statement holding one is st->dcast, refused by CREATE
+ * VIEW, the view re-bind of replay and VERIFY and every CHECK and generated text. PostgreSQL's object identifier types
+ * refused by name here alone (x::regclass: imagedb has no OIDs); CAST(x AS regclass) keeps CAST's ENUM-name rule, so a
+ * stored view's CAST to an ENUM of that name binds as it did */
+static int postfix(parser *p, uint16_t *out, unsigned depth)
+{
+    static const char *const oidt[] = {"oid", "regclass", "regcollation", "regconfig", "regdictionary", "regnamespace",
+                                       "regoper", "regoperator", "regproc", "regprocedure", "regrole", "regtype"};
+    if (primary(p, out, depth)) return p->e->code;
+    while (tok(p, TK_DCOLON)) {
+        for (size_t k = 0; k < sizeof oidt / sizeof *oidt; k++)
+            if (tok_is_kw(p, p->i, oidt[k]))
+                return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "::%s: PostgreSQL's object identifier types are not in imagedb "
+                                                             "(it has no OIDs)", oidt[k]);
+        imdb_column c;
+        memset(&c, 0, sizeof c);
+        char tn[IMDB_MAX_IDENT + 1] = "";
+        uint16_t a = *out;
+        if (col_type(p, &c, tn) || ex_new(p, EX_CAST, a, 0, out)) return p->e->code; /* (ex_new bounds the chain's height) */
+        sql_expr *x = &p->st->ex[*out];
+        x->ctype = c.type;
+        x->cscale = c.scale;
+        x->cprec = c.precision;
+        x->cvlen = c.vlen;
+        x->dcolon = true;
+        if (c.type == IMDB_T_ENUM) memcpy(x->col, tn, sizeof tn); /* its type's name, resolved at binding (CAST's) */
+    }
+    return IMDB_OK;
+}
+
 static int unary(parser *p, uint16_t *out, unsigned depth)
 {
     if (depth > IMDB_MAX_EXPR_DEPTH) return too_deep(p);
     uint8_t k = p->t[p->i].kind;
     if (k == TK_MINUS || k == TK_PLUS) {
         uint8_t nk = p->t[p->i + 1].kind; /* the sign is not the end: p->i + 1 is a token */
-        if (nk == TK_INT || nk == TK_DEC || nk == TK_FLOAT) return primary(p, out, depth); /* the literal's sign */
+        /* the literal's sign, unless a :: follows the number (s97: the cast binds first, PostgreSQL's -(1::INT); the number
+         * is not the end either, so p->i + 2 is a token) */
+        if ((nk == TK_INT || nk == TK_DEC || nk == TK_FLOAT) && p->t[p->i + 2].kind != TK_DCOLON) return postfix(p, out, depth);
         p->i++;
         uint16_t a;
         if (unary(p, &a, depth + 1)) return p->e->code;
@@ -988,7 +1033,7 @@ static int unary(parser *p, uint16_t *out, unsigned depth)
         }
         return ex_new(p, EX_NEG, a, 0, out);
     }
-    return primary(p, out, depth);
+    return postfix(p, out, depth);
 }
 
 /* P2: x AT TIME ZONE z where PostgreSQL ranks it: below a sign, above * and /, left to right (x AT TIME ZONE a AT TIME
@@ -1420,11 +1465,12 @@ static int parse_drop_names(parser *p, sql_stmt *st)
 /* s94: one of TRUNCATE's relations, PostgreSQL's relation_expr: name, name *, ONLY name, ONLY (name) (imagedb's tables have
  * no descendants, so each is the table itself, as PostgreSQL's is for a table without children); public.name is name; a
  * catalog schema's name kept qualified (no table holds a '.'), so the run refuses it by PostgreSQL's rule in its order (a
- * read-only transaction's refusal and Gate A first: the parse decides no name) */
-static int trunc_name(parser *p, char out[IMDB_MAX_IDENT + 1])
+ * read-only transaction's refusal and Gate A first: the parse decides no name). s97: relexpr false, VACUUM's and ANALYZE's
+ * qualified_name (no ONLY, no *) */
+static int trunc_name(parser *p, char out[IMDB_MAX_IDENT + 1], bool relexpr)
 {
     bool only = false, paren = false;
-    if (tok_is_kw(p, p->i, "only") && (p->t[p->i + 1].kind == TK_IDENT || p->t[p->i + 1].kind == TK_LP)) {
+    if (relexpr && tok_is_kw(p, p->i, "only") && (p->t[p->i + 1].kind == TK_IDENT || p->t[p->i + 1].kind == TK_LP)) {
         p->i++; /* (ONLY is not reserved here: a table named only, alone, is that table) */
         only = true;
         paren = tok(p, TK_LP);
@@ -1446,20 +1492,20 @@ static int trunc_name(parser *p, char out[IMDB_MAX_IDENT + 1])
         }
     }
     if (paren && expect(p, TK_RP, ")")) return p->e->code;
-    if (!only) tok(p, TK_STAR); /* name *: the table and its descendants (none) */
+    if (relexpr && !only) tok(p, TK_STAR); /* name *: the table and its descendants (none) */
     return IMDB_OK;
 }
 
-/* s94: TRUNCATE [TABLE] rel [, rel ...] [CONTINUE IDENTITY] [RESTRICT] (PostgreSQL 14's grammar; design.md §5, TRUNCATE):
+/* s94: TRUNCATE [TABLE] rel [, rel ...] [CONTINUE IDENTITY] [CASCADE | RESTRICT] (PostgreSQL 14's grammar; design.md §5, TRUNCATE):
  * the first name in st->table, a list's every one in st->dnames as DROP's (IMDB_MAX_DROP_NAMES at most). RESTART IDENTITY
- * and CASCADE refused by name: format 1's log takes a sequence's setval (op 27) beside no row op, so the restart would be
- * a second commit and the statement not atomic (the first format step's); CASCADE would truncate tables the statement does
- * not name (PostgreSQL's alone of the five engines: more deletes, no format change, held back: deferred.md D40 #30) */
+ * refused by name: format 1's log takes a sequence's setval (op 27) beside no row op, so the restart would be
+ * a second commit and the statement not atomic (the first format step's). s97: CASCADE taken (st->drop_cascade), every table
+ * referencing the set truncated too (PostgreSQL's alone of the five engines: more deletes, no format change) */
 static int parse_truncate(parser *p, sql_stmt *st)
 {
     st->kind = ST_TRUNCATE;
     kw(p, "table");
-    if (trunc_name(p, st->table)) return p->e->code;
+    if (trunc_name(p, st->table, true)) return p->e->code;
     st->ndrop = 1;
     if (p->t[p->i].kind == TK_COMMA) {
         st->dnames = imdb_alloc_array(IMDB_MAX_DROP_NAMES, sizeof *st->dnames, p->e);
@@ -1468,7 +1514,7 @@ static int parse_truncate(parser *p, sql_stmt *st)
         while (tok(p, TK_COMMA)) {
             if (st->ndrop >= IMDB_MAX_DROP_NAMES)
                 return imdb_fail(p->e, IMDB_ERR_LIMIT, "a TRUNCATE of more than %u tables", IMDB_MAX_DROP_NAMES);
-            if (trunc_name(p, st->dnames[st->ndrop])) return p->e->code;
+            if (trunc_name(p, st->dnames[st->ndrop], true)) return p->e->code;
             st->ndrop++;
         }
     }
@@ -1477,11 +1523,122 @@ static int parse_truncate(parser *p, sql_stmt *st)
                                                      "beside the rows' deletes is a later format step: setval each sequence "
                                                      "after the TRUNCATE commits; CONTINUE IDENTITY, the default, is taken)");
     if (tok_is_kw(p, p->i, "continue") && tok_is_kw(p, p->i + 1, "identity")) p->i += 2;
-    if (kw(p, "cascade"))
-        return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "TRUNCATE ... CASCADE: not in imagedb (name every table that references "
-                                                     "these in the one TRUNCATE)");
-    kw(p, "restrict");
+    if (kw(p, "cascade")) st->drop_cascade = true; /* s97: PostgreSQL's closure, exec_truncate's (more deletes, no format change) */
+    else kw(p, "restrict");
     return IMDB_OK;
+}
+
+/* s97: VACUUM's and ANALYZE's ( option [value], ... ), PostgreSQL 14's names and values (ExecVacuum's checks): a boolean
+ * option takes nothing, TRUE, FALSE, ON, OFF, 1 or 0; INDEX_CLEANUP AUTO, ON or OFF; PARALLEL 0 to 1024; ANALYZE's
+ * VERBOSE and SKIP_LOCKED alone. Each taken and then of no effect (exec_vacuum) */
+static int vacuum_options(parser *p, bool vacuum)
+{
+    static const char *const vb[] = {"verbose", "skip_locked", "analyze", "analyse", "freeze", "full",
+                                     "disable_page_skipping", "process_toast", "truncate"};
+    do {
+        char nm[IMDB_MAX_IDENT + 1];
+        const sql_tok *t = &p->t[p->i];
+        if (t->kind != TK_IDENT || !imdb_ident_fold(p->s + t->off, t->len, nm)) return fail_at(p, "an option's name");
+        p->i++; /* (a reserved word too: ANALYZE is one in PostgreSQL's grammar, TRUNCATE an option) */
+        bool known = false, isbool = false;
+        for (size_t k = 0; k < sizeof vb / sizeof *vb && !known; k++)
+            if (!strcmp(nm, vb[k]) && (vacuum || k < 2)) known = isbool = true;
+        if (vacuum && (!strcmp(nm, "index_cleanup") || !strcmp(nm, "parallel"))) known = true;
+        if (!known)
+            return imdb_fail(p->e, IMDB_ERR_SYNTAX, "unrecognized \"%s\" option \"%s\"", vacuum ? "VACUUM" : "ANALYZE", nm);
+        if (isbool) {
+            if (kw(p, "true") || kw(p, "false") || kw(p, "on") || kw(p, "off")) continue;
+            if (p->t[p->i].kind == TK_INT && p->t[p->i].len == 1 && (p->s[p->t[p->i].off] == '0' || p->s[p->t[p->i].off] == '1'))
+                p->i++;
+            else if (p->t[p->i].kind != TK_COMMA && p->t[p->i].kind != TK_RP)
+                return imdb_fail(p->e, IMDB_ERR_INVALID, "%s requires a Boolean value", nm);
+        } else if (!strcmp(nm, "index_cleanup")) {
+            if (!kw(p, "auto") && !kw(p, "on") && !kw(p, "off") && !kw(p, "true") && !kw(p, "false"))
+                return imdb_fail(p->e, IMDB_ERR_INVALID, "index_cleanup requires a Boolean value or \"auto\"");
+        } else {
+            uint64_t n;
+            if (p->t[p->i].kind != TK_INT) return imdb_fail(p->e, IMDB_ERR_INVALID, "parallel option requires a value between 0 and 1024");
+            if (uint_lit(p, &n)) return p->e->code;
+            if (n > 1024) return imdb_fail(p->e, IMDB_ERR_INVALID, "parallel workers for vacuum must be between 0 and 1024");
+        }
+    } while (tok(p, TK_COMMA));
+    return expect(p, TK_RP, ")");
+}
+
+/* s97: VACUUM [ (options) | [FULL] [FREEZE] [VERBOSE] [ANALYZE] ] [name, ...] and ANALYZE | ANALYSE [ (options) |
+ * VERBOSE ] [name, ...] (VACUUM or ANALYZE eaten; PostgreSQL 14's grammar, its legacy words in their order): the names
+ * in st->table and st->dnames as TRUNCATE's (none: the whole database), each a qualified_name (trunc_name's, no ONLY or
+ * *); a column list refused by name (imagedb keeps no column statistics to gather) */
+static int parse_vacuum(parser *p, sql_stmt *st, bool vacuum)
+{
+    st->kind = vacuum ? ST_VACUUM : ST_ANALYZE;
+    if (tok(p, TK_LP)) {
+        if (vacuum_options(p, vacuum)) return p->e->code;
+    } else if (vacuum) {
+        kw(p, "full");
+        kw(p, "freeze");
+        kw(p, "verbose");
+        if (!kw(p, "analyze")) kw(p, "analyse");
+    } else {
+        kw(p, "verbose");
+    }
+    st->ndrop = 0;
+    if (p->t[p->i].kind == TK_EOF || p->t[p->i].kind == TK_SEMI) return IMDB_OK;
+    do {
+        char *out = st->ndrop ? NULL : st->table;
+        if (st->ndrop == 1) {
+            st->dnames = imdb_alloc_array(IMDB_MAX_DROP_NAMES, sizeof *st->dnames, p->e);
+            if (!st->dnames) return p->e->code;
+            memcpy(st->dnames[0], st->table, sizeof st->dnames[0]);
+        }
+        if (st->ndrop >= IMDB_MAX_DROP_NAMES)
+            return imdb_fail(p->e, IMDB_ERR_LIMIT, "a %s of more than %u tables", vacuum ? "VACUUM" : "ANALYZE", IMDB_MAX_DROP_NAMES);
+        if (!out) out = st->dnames[st->ndrop];
+        if (trunc_name(p, out, false)) return p->e->code;
+        st->ndrop++;
+        if (p->t[p->i].kind == TK_LP)
+            return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "%s of named columns: imagedb keeps no column statistics (name the "
+                                                         "table alone)", vacuum ? "VACUUM" : "ANALYZE");
+    } while (tok(p, TK_COMMA));
+    return IMDB_OK;
+}
+
+/* s97: CREATE TABLE's WITH (storage_parameter = value [, ...]), PostgreSQL's (pgbench's tables give fillfactor=100):
+ * fillfactor alone taken, an integer 10 to 100 (PostgreSQL's bounds; a quoted one too) and then dropped: imagedb's rows
+ * live in a memtable and immutable columnar segments, with no page to leave room in, so nothing it does changes, and
+ * nothing keeps it (a CREATE's schema is logged as fields, never as text; the dump writes none). Any other parameter
+ * refused by name */
+static int storage_params(parser *p)
+{
+    if (expect(p, TK_LP, "(")) return p->e->code;
+    bool seen = false;
+    do {
+        char nm[IMDB_MAX_IDENT + 1];
+        if (ident(p, nm)) return p->e->code;
+        if (strcmp(nm, "fillfactor"))
+            return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "storage parameter %s: not in imagedb (fillfactor alone is taken, and "
+                                                         "changes nothing)", nm);
+        if (seen) return imdb_fail(p->e, IMDB_ERR_INVALID, "parameter \"fillfactor\" specified more than once");
+        seen = true;
+        if (expect(p, TK_EQ, "=")) return p->e->code;
+        uint64_t v = 0;
+        const sql_tok *t = &p->t[p->i];
+        if (t->kind == TK_STR) { /* '70': PostgreSQL's reloption text */
+            if (!t->len || t->len > 3) return imdb_fail(p->e, IMDB_ERR_INVALID, "invalid value for integer option \"fillfactor\"");
+            for (uint32_t k = 0; k < t->len; k++) {
+                char c = p->s[t->off + k];
+                if (c < '0' || c > '9') return imdb_fail(p->e, IMDB_ERR_INVALID, "invalid value for integer option \"fillfactor\"");
+                v = v * 10 + (uint64_t)(c - '0');
+            }
+            p->i++;
+        } else if (uint_lit(p, &v)) {
+            return p->e->code;
+        }
+        if (v < 10 || v > 100)
+            return imdb_fail(p->e, IMDB_ERR_INVALID, "value %llu out of bounds for option \"fillfactor\" (valid values are "
+                                                     "between 10 and 100)", (unsigned long long)v);
+    } while (tok(p, TK_COMMA));
+    return expect(p, TK_RP, ")");
 }
 
 /* F2b-1: CHECK (condition)
@@ -1929,11 +2086,19 @@ static int parse_create(parser *p, sql_stmt *st)
     } else {
         return imdb_fail(p->e, IMDB_ERR_INVALID, "table needs a PRIMARY KEY column (or PRIMARY KEY (a, b, ...))");
     }
-    if (kw(p, "retention")) {
-        st->has_retention = true;
-        return parse_retention(p, &st->retention_us);
+    bool with = false; /* s97: WITH (storage parameters) and RETENTION in either order, each once */
+    for (;;) {
+        if (!st->has_retention && kw(p, "retention")) {
+            st->has_retention = true;
+            if (parse_retention(p, &st->retention_us)) return p->e->code;
+        } else if (!with && tok_is_kw(p, p->i, "with")) {
+            p->i++;
+            with = true;
+            if (storage_params(p)) return p->e->code;
+        } else {
+            return IMDB_OK;
+        }
     }
-    return IMDB_OK;
 }
 
 static int parse_query(parser *p, sql_stmt *st); /* P2 S5 */
@@ -3219,8 +3384,8 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
     uint32_t nt;
     if (imdb_sql_lex(s, n, &t, &nt, e)) return e->code;
     parser p = {s, t, nt, 0, e, st, 0, 0, 0, false, false, false, false};
-    bool bcm = false; /* s89 (M5): a block comment anywhere, the EOF token's (a trailing one) too */
-    for (uint32_t k = 0; k <= nt; k++) bcm |= t[k].bc != 0;
+    bool bcm = false, dcm = false; /* s89 (M5): a block comment anywhere, the EOF token's (a trailing one) too; s97: a :: */
+    for (uint32_t k = 0; k <= nt; k++) bcm |= t[k].bc != 0, dcm |= t[k].kind == TK_DCOLON;
     uint16_t maxp = 0; /* N2a: the greatest $n the text names (imdb_describe's count) */
     for (uint32_t k = 0; k < nt; k++)
         if (t[k].kind == TK_PARAM) {
@@ -3314,6 +3479,12 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
         else if (!(rc = expect_kw(&p, "table")) && !(rc = ident(&p, st->table))) rc = parse_alter(&p, st);
     }
     else if (kw(&p, "truncate")) rc = parse_truncate(&p, st); /* s94 */
+    else if (kw(&p, "vacuum")) rc = parse_vacuum(&p, st, true); /* s97: PostgreSQL's maintenance, of no effect here */
+    else if (kw(&p, "analyze") || kw(&p, "analyse")) rc = parse_vacuum(&p, st, false);
+    else if (kw(&p, "end")) { /* s97: PostgreSQL's END [TRANSACTION | WORK], COMMIT's synonym (its tag COMMIT) */
+        st->kind = ST_COMMIT;
+        if (!kw(&p, "transaction")) kw(&p, "work");
+    }
     else if (kw(&p, "grant")) rc = parse_grant(&p, st, false); /* L */
     else if (kw(&p, "revoke")) rc = parse_grant(&p, st, true);
     else if (kw(&p, "insert")) rc = parse_insert(&p, st);
@@ -3531,6 +3702,7 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
     if (!rc) st->rand_call = p.randcall; /* F3d */
     if (!rc) st->s89_call = p.s89call; /* s89 (C) */
     if (!rc) st->bcomment = bcm; /* s89 (M5) */
+    if (!rc) st->dcast = dcm; /* s97 (D40 #20): a :: in a parsed text is a cast (nothing else reads the token) */
     if (!rc && explain && p.seqcall) /* F2a-2: EXPLAIN runs nothing, and would hand out no value */
         rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "EXPLAIN of a statement calling nextval or setval");
     if (!rc && explain) { /* P1 Q1: its own kind, so no test of the inner kind (a write's autocommit, FOR UPDATE's locks) */

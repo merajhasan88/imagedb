@@ -326,9 +326,116 @@ static void t_explain_errors(void)
     done(db);
 }
 
+/* N (s96): EXPLAIN of a join of three or more relations. The steps before the last run (their rows are what each later
+ * step is planned over, as a nested SELECT's), so rows are tested; each step's plan is named as the run takes it, and the
+ * last step's "plan" is the path the statement reports. explain()'s checks but the rows tested */
+static int explain_chain(imdb_session *s, const char *sql, const char *item, char *out, size_t cap, char *all, size_t acap)
+{
+    char q[1200];
+    snprintf(q, sizeof q, "EXPLAIN %s", sql);
+    uint8_t t0[32], t1[32];
+    if (imdb_view_token(s->db, t0, &g_e)) return g_e.code;
+    imdb_result r;
+    imdb_err_clear(&g_e);
+    out[0] = 0;
+    if (all) all[0] = 0;
+    int rc = imdb_exec_one(s, q, strlen(q), NULL, 0, &r, &g_e);
+    if (rc) return rc;
+    bool shape = r.ncols == 2 && r.nrows >= 4 && !strcmp(r.names[0], "item") && !strcmp(r.names[1], "detail");
+    size_t an = 0;
+    for (uint64_t i = 0; shape && i < r.nrows; i++) {
+        const imdb_value *it = &r.cells[2 * i].v, *d = &r.cells[2 * i + 1].v;
+        shape = it->type == IMDB_T_TEXT && d->type == IMDB_T_TEXT && it->len && d->len;
+        for (uint64_t j = 0; shape && j < i; j++)
+            shape = it->len != r.cells[2 * j].v.len || memcmp(it->s, r.cells[2 * j].v.s, it->len) != 0;
+        if (cell_is(it, item) && d->len < cap) {
+            memcpy(out, d->s, d->len);
+            out[d->len] = 0;
+        }
+        if (all && an + it->len + d->len + 3 < acap) { /* every row, "item: detail\n" */
+            memcpy(all + an, it->s, it->len), an += it->len;
+            all[an++] = ':', all[an++] = ' ';
+            memcpy(all + an, d->s, d->len), an += d->len;
+            all[an++] = '\n';
+            all[an] = 0;
+        }
+    }
+    shape = shape && cell_is(&r.cells[2 * (r.nrows - 1)].v, "output") && cell_is(&r.cells[0].v, "chain");
+    imdb_result_free(&r);
+    NOTE(shape);
+    NOTE(!imdb_view_token(s->db, t1, &g_e) && !memcmp(t0, t1, sizeof t0));
+    return 0;
+}
+
+static void t_explain_chain(void)
+{
+    uint64_t before_cp = 0;
+    imdb_db *db = loaded(&before_cp);
+    CHECK(db && !g_e.code);
+    if (!db || g_e.code) return;
+    CHECK(run(&g_s, "CREATE TABLE w (id INT64 PRIMARY KEY, uid INT64, z INT64)") == 0);
+    CHECK(run(&g_s, "INSERT INTO w VALUES (1, 1, 10), (2, 1, 11), (3, 5, 12), (4, 9, 13), (5, 60, 14), (6, NULL, 15)") == 0);
+    CHECK(run(&g_s, "CREATE INDEX w_uid ON w (uid)") == 0);
+    static const struct {
+        const char *sql;
+        unsigned steps_before; /* the steps EXPLAIN runs: n - 2 */
+    } q[] = {
+        {"SELECT t.id, u.v, w.z FROM t JOIN u ON t.id = u.tid JOIN w ON w.uid = u.id", 1},
+        {"SELECT t.id, u.v, w.z FROM t JOIN u ON t.id = u.tid LEFT JOIN w ON w.uid = u.id WHERE t.g = 1", 1},
+        {"SELECT COUNT(*) FROM u JOIN w ON w.uid = u.id JOIN t ON t.id = u.tid", 1},
+        {"SELECT u.id, w.z FROM u JOIN w ON w.uid = u.id JOIN t ON t.id = u.tid ORDER BY u.id", 1},
+        {"SELECT t.id, w.z, x.v FROM t JOIN u ON t.id = u.tid JOIN w ON w.uid = u.id JOIN u AS x ON x.id = w.uid", 2},
+        {"SELECT t.id FROM t, u, w WHERE t.id = u.tid AND w.uid = u.id AND t.a < 400", 1},
+    };
+    static const char *const sets[] = {"SET join_plan = auto", "SET join_plan = hash", "SET join_plan = index",
+                                       "SET access_path = scan", "SET access_path = auto"};
+    static char all[16384];
+    for (size_t k = 0; k < sizeof sets / sizeof *sets; k++) {
+        CHECK(run(&g_s, sets[k]) == 0);
+        for (size_t i = 0; i < sizeof q / sizeof *q; i++) {
+            char want[800], got[100];
+            uint64_t s0 = imdb_sql_chain_steps_run();
+            int rx = explain_chain(&g_s, q[i].sql, "plan", want, sizeof want, all, sizeof all);
+            uint64_t s1 = imdb_sql_chain_steps_run();
+            int rr = ran_path(&g_s, q[i].sql, got, sizeof got);
+            bool ok = !rx && !rr && !strcmp(want, got) && s1 - s0 == q[i].steps_before &&
+                      strstr(all, "chain: ") && strstr(all, "step 1: ") && strstr(all, " row") &&
+                      !strchr(all, '\x01') && !strchr(all, '\x1f'); /* every name by its relations, never the row set's */
+            if (!ok) {
+                char m[1600];
+                snprintf(m, sizeof m, "%s (%s): EXPLAIN's plan '%s' (rc %d), the run's '%s' (rc %d: %s), %llu steps run\n%.900s",
+                         q[i].sql, sets[k], want, rx, got, rr, g_e.msg, (unsigned long long)(s1 - s0), all);
+                test_fail(__FILE__, __LINE__, m);
+            }
+        }
+    }
+    CHECK(run(&g_s, "SET join_plan = auto") == 0);
+    /* the rows: the chain's own; step 1 names its relations, its plan and its rows; the last step's join by origins */
+    char d[800];
+    CHECK(explain_chain(&g_s, q[0].sql, "chain", d, sizeof d, all, sizeof all) == 0 && strstr(d, "3 relations, left-deep"));
+    CHECK(explain_chain(&g_s, q[0].sql, "step 1", d, sizeof d, NULL, 0) == 0 && strstr(d, "u: t JOIN u, on t.id = u.tid") &&
+          strstr(d, "; plan join("));
+    CHECK(explain_chain(&g_s, q[0].sql, "join", d, sizeof d, NULL, 0) == 0 && strstr(d, "(t, u) JOIN w, on u.id = w.uid"));
+    CHECK(explain_chain(&g_s, q[0].sql, "side 1", d, sizeof d, NULL, 0) == 0 && strstr(d, "(t, u): the steps before"));
+    /* the steps past the room share one row: a FROM of 16 relations (14 steps before the last) */
+    imdb_buf b;
+    imdb_buf_init(&b);
+    imdb_buf_put_str(&b, "SELECT r0.id FROM u AS r0");
+    for (int i = 1; i < 16; i++) imdb_buf_printf(&b, " JOIN u AS r%d ON r%d.id = r%d.id", i, i, i - 1);
+    CHECK(!imdb_buf_check(&b, &g_e));
+    char big[4096];
+    snprintf(big, sizeof big, "%.*s", (int)b.len, (const char *)b.p);
+    imdb_buf_free(&b);
+    char want[800], got[100];
+    CHECK(explain_chain(&g_s, big, "plan", want, sizeof want, all, sizeof all) == 0 && strstr(all, "steps: step "));
+    CHECK(ran_path(&g_s, big, got, sizeof got) == 0 && !strcmp(want, got));
+    done(db);
+}
+
 const test_case explain_tests[] = {
     {"explain_single", t_explain_single},
     {"explain_join", t_explain_join},
+    {"explain_chain", t_explain_chain},
     {"explain_dml", t_explain_dml},
     {"explain_errors", t_explain_errors},
 };

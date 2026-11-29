@@ -162,7 +162,7 @@ failure part way (a full disk) says which drops committed (at least: when a comm
 stops and that drop may be in the log too; a reopen shows it). PostgreSQL's is one transaction; imagedb's will be one
 with a later format step.
 
-`TRUNCATE [TABLE] [ONLY] t [*] [, ...] [CONTINUE IDENTITY] [RESTRICT]` deletes every row of each listed table (64 at
+`TRUNCATE [TABLE] [ONLY] t [*] [, ...] [CONTINUE IDENTITY] [CASCADE | RESTRICT]` deletes every row of each listed table (64 at
 most) that the statement sees, as one DELETE of all of them: the rows' deletes in the statement's transaction (one
 commit outside a block, rolled back with one), AS OF before it still reading them, a replica and the auditor taking
 them as deletes. Its cost is a delete a row, so tables past the transaction's room (1,048,576 rows at the default) are
@@ -171,11 +171,23 @@ session committed after the statement's snapshot is not seen and stays, where Po
 Names answer as PostgreSQL 14's (`no table t`, 42P01; `"v" is not a table` for a view, a sequence, an index or a catalog
 view, 42809); ONLY and `*` name the table itself (imagedb has no inheritance); a name twice is truncated once. A table
 that an unlisted table's FOREIGN KEY references is refused, whether or not any row references it (`cannot truncate a
-table referenced in a foreign key constraint: Table "c" references "p"`, 0A000): list the referencing tables too, and
-no ON DELETE action runs (each listed table's rows are deleted as they are). Not in imagedb yet: CASCADE, and RESTART
-IDENTITY (format 1's log takes a sequence's reset beside no row write; CONTINUE IDENTITY is the default, and `setval`
-after the TRUNCATE commits resets a sequence). A superuser's statement for a server session (format 1's privileges have
-no TRUNCATE), refused in a READ ONLY transaction, on a replica and on a read-only open.
+table referenced in a foreign key constraint: Table "c" references "p"`, 0A000): list the referencing tables too, or
+write `CASCADE`, which truncates every table referencing the set too, round by round as PostgreSQL's does (a PostgreSQL
+client receives `truncate cascades to table "c"` for each). No ON DELETE action runs (each table's rows are deleted as
+they are). Not in imagedb yet: RESTART IDENTITY (format 1's log takes a sequence's reset beside no row write; CONTINUE
+IDENTITY is the default, and `setval` after the TRUNCATE commits resets a sequence). A superuser's statement for a server
+session (format 1's privileges have no TRUNCATE), refused in a READ ONLY transaction, on a replica and on a read-only open.
+
+PostgreSQL's small statements that its tools send are taken: `END [TRANSACTION | WORK]` is COMMIT (its tag COMMIT; an
+aborted block's is its ROLLBACK). `VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE] [t, ...]`, `VACUUM (option, ...) [t, ...]`
+and `ANALYZE [VERBOSE] [t, ...]` (PostgreSQL 14's option names and values) check their names (`no table t`, 42P01; a
+view, a sequence or an index is skipped, as PostgreSQL skips it) and do nothing: imagedb's own upkeep (eviction,
+expiry, RETIRE, CHECKPOINT and COMPACT) runs by its policy, and its planner keeps no statistics to gather. VACUUM runs
+outside a transaction block only (`VACUUM cannot run inside a transaction block`), ANALYZE anywhere; both are anyone's
+and run in a READ ONLY transaction. A column list (`ANALYZE t (a)`) is refused. CREATE TABLE takes `WITH (fillfactor =
+n)`, n from 10 to 100, and keeps nothing of it (rows live in a memtable and immutable columnar segments: there is no
+page to leave room in); any other storage parameter is refused by name. pgbench's setup needs more than these (`char(n)`,
+tables without a primary key, `ALTER TABLE ... ADD PRIMARY KEY`): its `-i` does not run yet.
 
 **Install.** `make install` puts `imagedb` and `imagedb-audit` in `PREFIX/bin`,
 `libimagedb.a` in `PREFIX/lib` and this README and the licence in
@@ -362,6 +374,14 @@ FROM (COPY TO sends imagedb's CSV, not PostgreSQL's text format), npgsql's type 
 session prepares at most 512 statements, and a role's session at most its prepared bytes (`--role-prepared-bytes`,
 by default 64 MiB over `--role-conns`: about 45 statements at 32 connections), so a client caching server-prepared
 statements (pgjdbc's `preparedStatementCacheQueries`, 256 by default) needs that cap raised or its cache lowered.
+
+PostgreSQL's notices reach a PostgreSQL client (the v3 front end) as its NoticeResponse before the statement's
+CommandComplete: `DROP TABLE IF EXISTS x` of a missing name sends `table "x" does not exist, skipping` (00000; views,
+indexes, sequences, types and roles alike), a DROP ... CASCADE `drop cascades to view v` (several: `drop cascades to N
+other objects` with a DETAIL line each), a TRUNCATE ... CASCADE `truncate cascades to table "c"` per table, a VACUUM or
+ANALYZE of a view, a sequence or an index `skipping "v" --- cannot vacuum non-tables or special system tables` (a WARNING,
+01000). At most 64 a statement. IMDBWIR1's clients and `imagedb sql` receive none (the protocol carries no notice frame,
+and the shell prints the status alone); a statement that fails sends its error alone.
 
 ## Durability and recovery
 
@@ -862,7 +882,7 @@ statement):
 | `slow_statement_ms` | 0 to 86,400,000 ms | 0 (none) | statements at least that long go to the event log |
 | `sync_replicas` | 0 to 64 | 0 | a commit waits for that many replicas' acknowledgements (a primary's) |
 | `sync_timeout_ms` | 1 to 3,600,000 ms | 10,000 | how long a commit waits for them |
-| `timezone` | a zone's name as a string, DEFAULT or LOCAL (`SET TIME ZONE 'Europe/London'`) | UTC, never the process's TZ | the zone TIMESTAMPTZ values show in and literals without an offset are read in (Time zones) |
+| `timezone` | a zone's name as a string, DEFAULT or LOCAL (`SET TIME ZONE 'Europe/London'`), or a POSIX offset (`'GMT-05:00'`: five hours east) | UTC, never the process's TZ | the zone TIMESTAMPTZ values show in and literals without an offset are read in (Time zones) |
 | `application_name` | a string (PostgreSQL's rule: each byte outside printable ASCII a `?`, cut at 63 bytes; not DEFAULT) | '' (the front end: the client's startup) | the client's name, for SHOW and a PostgreSQL client's ParameterStatus |
 | `extra_float_digits` | 1 to 3 | 1 | PostgreSQL's float text setting: a FLOAT64's text always reads back (the front end writes PostgreSQL 14's at 1 to 3, the shortest; the engine's own, the fewest of 15 to 17 digits); 0 and below, which round it, refused |
 | `datestyle` | ISO with an order: MDY, DMY or YMD (US, NonEuropean, European) | ISO, MDY | the order SHOW and a PostgreSQL client see; dates are written ISO alone (SQL, Postgres and German refused) |
@@ -884,7 +904,7 @@ while `default_transaction_read_only` is on, refuses every write (error `read-on
 whatever it would touch: INSERT, UPDATE, DELETE and COPY FROM (once a table holds the name, a zero-row one too),
 TRUNCATE (whatever it names), SELECT ... FOR UPDATE, nextval and setval, every DDL, role and grant statement, ERASE and
 COMPACT ... PURGE BEFORE;
-it runs reads, EXPLAIN, PREPARE (its EXECUTE of a write refused), CHECKPOINT, COMPACT and VERIFY. DEFERRABLE is
+it runs reads, EXPLAIN, PREPARE (its EXECUTE of a write refused), CHECKPOINT, COMPACT, VERIFY, VACUUM and ANALYZE. DEFERRABLE is
 refused where it would bind (a SERIALIZABLE READ ONLY transaction: imagedb has no wait for a safe snapshot) and
 as a session default.
 
@@ -1002,6 +1022,12 @@ the two types uses the session's zone. The two types are never compared or
 assigned across without one of these. Zones are the IANA names of the files
 under `--zoneinfo` (`/usr/share/zoneinfo`), read by imagedb's own reader, each
 name exact (UTC, Etc/UTC, GMT and Etc/GMT in any case, with no file needed).
+The session's zone (SET TIME ZONE, a PostgreSQL client's startup TimeZone) may also be a POSIX TZ string of one fixed
+offset, PostgreSQL's last try when no zone file names the value: `'GMT-05:00'` is five hours east of UTC (POSIX counts
+west, as PostgreSQL reads it; pgjdbc sends one for a JVM in a custom GMT offset), `'EST5'` five hours west, at most
+24:59:59 either way; SHOW and the v3 ParameterStatus give it as written. One with daylight time
+(`'CET-1CEST,M3.5.0,M10.5.0/3'`) is refused by name: name the zone. `AT TIME ZONE` and a literal's zone take zone
+files' names alone (a view's constant zone must answer alike on every binary that reads the database).
 Output: `2026-03-29 02:30:00+01`, `+05:45`, `-02:30`; COPY TO writes the session's
 zone, a dump UTC. A GROUP BY of `date_trunc(...)` over a column, in any zone,
 takes the grouped fast path (a cached span of instants a row). Not yet:
@@ -1220,6 +1246,13 @@ SELECT CAST('42' AS INT64), 'a' || CAST(7 AS TEXT), LENGTH('héllo');   -- no FR
 - `CAST(x AS type)` is exact or refused: a DECIMAL to fewer places rounds half
   away from zero, but a fraction cast to INT64 is an error (ROUND, FLOOR or CEIL
   it first), and a TEXT converts only when it is a valid literal of the type.
+- PostgreSQL's `x::type` is `CAST(x AS type)`, with the same type names and rules, binding tighter than every operator
+  as PostgreSQL's does (`-1::INT` is `-(1::INT)`, `a + b::TEXT` casts b alone; `x::TEXT::INT64` casts twice). An
+  item written so is named as PostgreSQL names it (`SELECT id::TEXT` is column `id`, `SELECT 1::INT` is `int4`); a
+  CAST item, and a RETURNING item, keep their text as their name. `x::regclass`, `::oid` and PostgreSQL's other object identifier types are
+  refused by name (imagedb has no OIDs). It is the front ends' form: a view, a CHECK and a generated column write
+  `CAST(x AS type)` (or nothing: a CHECK takes no cast), each refusing `::` by name, since their texts are stored and read
+  again by format 1's binders. A DEFAULT takes a literal, not `'x'::text`.
 - A select item may be named, `expr AS name` (or `expr name`), and ORDER BY may
   use the name. `SELECT` without `FROM` computes one row.
 - `current_schema()` (`public`), `current_database()` (`imagedb`) and `version()` (`PostgreSQL 14.0 (imagedb)`,
@@ -1227,7 +1260,7 @@ SELECT CAST('42' AS INT64), 'a' || CAST(7 AS TEXT), LENGTH('héllo');   -- no FR
   generated column.
 - Comments: `-- to the line's end` and `/* ... */`, nested as PostgreSQL's (64 levels), anywhere between tokens;
   a `;` inside one ends nothing. A view's, a CHECK's and a generated column's text holds none (each is stored as
-  written and read again by format 1's binders).
+  written and read again by format 1's binders), nor a `::` cast.
 - New reserved words: `CASE WHEN THEN ELSE END CAST IN LIKE ESCAPE`.
 - IN and LIKE are tested on each row read: no index serves them yet.
   design.md §5 ("Functions, CASE, CAST, IN, LIKE").
@@ -1301,7 +1334,13 @@ SHOW INDEXES;
   `join(index N)`) and why, the prices of the hash join and of each
   orientation of the index join, each side's path. No row is read (but a
   statement's derived tables, WITHs and a write's subqueries, which run
-  first: see Subqueries), nothing is
+  first: see Subqueries; and a join of three or more relations' steps before
+  the last, which run first too: their rows are what each later step is
+  planned over, so each step's plan is named as the run takes it, one
+  `step N` row each, and the last step's rows are a join's above; so such an
+  EXPLAIN is bounded as its run is, by the statement's timeout, its memory
+  limit and a role's row cap, and under cross_check it runs both plans of each
+  step), nothing is
   written or locked. The plan is this copy's: two replicas may explain a
   statement differently (their memory floors differ) and answer it the same.
   An UPDATE or DELETE reports the path that found its rows
@@ -1343,7 +1382,9 @@ SELECT c.id FROM customers AS c LEFT JOIN orders AS o ON c.id = o.cust WHERE o.i
   rest decide which pairs match, so under LEFT a row they reject is kept
   NULL-extended. `USING (c, ...)` names key columns by name (unqualified, one is
   the first table's, the second's under RIGHT, refused under FULL; `SELECT *` with
-  USING is refused for now). A NULL
+  USING lists each merged column once, then each table's other columns, as
+  PostgreSQL's does, but under FULL, whose merged column is COALESCE's, and in a
+  view, whose text format 1's binders read). A NULL
   key matches nothing. Qualify a column by its table or its alias (`AS`) when
   both tables have it. FOR UPDATE with a join is refused. Two tables may hold more than 64 columns together: such a
   join carries only the columns the statement reads, 64 at most (SELECT * reads every one; a view of such a join is
@@ -1359,7 +1400,7 @@ SELECT c.id FROM customers AS c LEFT JOIN orders AS o ON c.id = o.cust WHERE o.i
   qualified. USING works at every step, as PostgreSQL's: its left column is the one column an earlier USING merged, or
   the one relation of its comma item holding the name (none, or two, is refused); a bare USING column is the merged one
   (the left relation's after INNER and LEFT, the right's after RIGHT). Not yet: a FULL JOIN's merged column (COALESCE's)
-  named bare or used again, `SELECT *` with USING, LATERAL, EXPLAIN of such a join, a view of three
+  named bare, used again or under `SELECT *`, LATERAL, a view of three
   or more relations or of a join past 64 columns (format 1's binders read two relations of 64), UPDATE ... FROM and
   DELETE ... USING of tables past 64 columns together.
 - Both tables are read at one snapshot (AS OF too). Each uses its own index or
@@ -1522,8 +1563,12 @@ SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'orders'
 ```
 
 - information_schema's tables, columns, views, table_constraints, key_column_usage, check_constraints,
-  referential_constraints and sequences, and pg_catalog.pg_indexes, each with the columns tools read, named and meant as
-  PostgreSQL 14's; in FROM and JOIN (a SELECT's, a nested one's, WITH's), by its last part (`tables.table_name`) or AS;
+  referential_constraints and sequences, and pg_catalog's pg_indexes, pg_namespace, pg_class, pg_attribute, pg_type,
+  pg_enum, pg_attrdef (adbin a DEFAULT's or a generated column's text as column_default spells it, which
+  `pg_get_expr(adbin, adrelid)` returns as is) and pg_description (empty: imagedb keeps no COMMENT ON), each with the columns tools read, named and meant as PostgreSQL 14's (pg_catalog's rows everyone's, as
+  PostgreSQL's catalog is public: a role sees every relation's and column's name there, as in PostgreSQL, while
+  information_schema shows it only what it holds a privilege on; each object's OID fixed by its kind and id, user objects from 16384; an oid an int8;
+  enumsortorder the label's ordinal; dropped and system columns not listed); in FROM and JOIN (a SELECT's, a nested one's, WITH's), by its last part (`tables.table_name`) or AS;
   AS OF reads the catalog at that commit (a table that existed then, in its last shape, as every read: its columns and
   indexes as they are now, never as they were at that commit; a dropped view's name alone, its text gone with its
   drop). Every table and view is in schema `public` (table_catalog `imagedb`): `public.t` names t

@@ -434,6 +434,19 @@ static void t_e4_serializable(void)
 static void t_e4_privs(void)
 {
     SETUP();
+    /* N (s96): pg_catalog's rows are everyone's (PostgreSQL's catalog is public; provisional until probed live:
+     * docs/tests-deferred.md): a role holding nothing reads every relation and column there */
+    {
+        RUN("CREATE ROLE r_cat");
+        imdb_session r;
+        imdb_session_init(&r, db);
+        r.enforce = true;
+        r.role = imdb_role_by_name(db, "r_cat")->id;
+        EXPECT_IN(&r, "SELECT COUNT(*) FROM pg_catalog.pg_class", "count\n13\n");
+        EXPECT_IN(&r, "SELECT a.attname FROM pg_catalog.pg_attribute AS a JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid "
+                      "WHERE c.relname = 'p' ORDER BY a.attnum", "attname\n\"id\"\n\"n\"\n\"d\"\n");
+        imdb_session_close(&r);
+    }
     static const char *const grants[] = {
         "CREATE ROLE r_sel", "CREATE ROLE r_ins", "CREATE ROLE r_upd", "CREATE ROLE r_del", "CREATE ROLE r_none",
         "CREATE ROLE g_sel", "CREATE ROLE r_grp", "GRANT SELECT ON p, c, v TO r_sel", "GRANT INSERT ON p, c TO r_ins",
@@ -707,9 +720,75 @@ static void t_e4_keynames(void)
            "count\n0\n");
     e4_close(db);
 }
+/* N (s96): pg_catalog's core over e4_setup's catalog, every value by hand from its DDL: the namespaces; pg_class's
+ * relations in the catalog's order (each table, its key's index as pg_indexes names it, its indexes; the view; the
+ * sequences, an IDENTITY's too), the dropped ones there AS OF before the drop; pg_attribute's numbers, type OIDs, widths
+ * and typmods, joined by OID; pg_type's ENUM and the columns' types by a three-way join; pg_enum's labels in order; the
+ * OIDs imdb_pg_oid's */
+static void t_e4_pg_catalog(void)
+{
+    SETUP();
+    EXPECT("SELECT oid, nspname FROM pg_catalog.pg_namespace",
+           "oid,nspname\n11,\"pg_catalog\"\n2200,\"public\"\n13000,\"information_schema\"\n");
+    EXPECT("SELECT relname, relkind, relnatts FROM pg_catalog.pg_class",
+           "relname,relkind,relnatts\n"
+           "\"p\",\"r\",3\n\"p_pkey\",\"i\",1\n\"p_n\",\"i\",1\n\"p_d\",\"i\",1\n"
+           "\"c\",\"r\",17\n\"c_pkey\",\"i\",1\n\"k\",\"r\",3\n\"k_pkey\",\"i\",2\n\"n\",\"r\",2\n\"n_pkey\",\"i\",1\n"
+           "\"v\",\"v\",2\n\"c_i_seq\",\"S\",3\n\"sq\",\"S\",3\n");
+    char q[300], want[200];
+    snprintf(q, sizeof q, "SELECT relname FROM pg_catalog.pg_class AS OF %llu WHERE relname LIKE 'g%%' ORDER BY relname",
+             (unsigned long long)g_before);
+    EXPECT(q, "relname\n\"gone\"\n\"gone_pkey\"\n\"gone_x\"\n\"gv\"\n");
+    EXPECT("SELECT a.attname, a.attnum, a.atttypid, a.attlen, a.atttypmod, a.attnotnull, a.atthasdef FROM pg_catalog.pg_class "
+           "AS c JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid WHERE c.relname = 'p' ORDER BY a.attnum",
+           "attname,attnum,atttypid,attlen,atttypmod,attnotnull,atthasdef\n"
+           "\"id\",1,20,8,-1,true,false\n\"n\",2,1043,-1,12,false,false\n\"d\",3,1700,-1,655366,true,true\n");
+    EXPECT("SELECT a.attname, a.attnum, a.atttypid, a.attlen FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_attribute AS a "
+           "ON a.attrelid = c.oid WHERE c.relname = 'k' ORDER BY a.attnum",
+           "attname,attnum,atttypid,attlen\n\"a\",1,21,2\n\"b\",2,25,-1\n\"x\",3,20,8\n");
+    EXPECT("SELECT a.attname, a.attidentity, a.attgenerated, a.atthasdef, a.attnotnull FROM pg_catalog.pg_class AS c JOIN "
+           "pg_catalog.pg_attribute AS a ON a.attrelid = c.oid WHERE c.relname = 'c' AND a.attname IN ('g', 'i', 'ts', 's', "
+           "'b', 'sm') ORDER BY a.attnum",
+           "attname,attidentity,attgenerated,atthasdef,attnotnull\n"
+           "\"g\",\"\",\"s\",true,false\n\"i\",\"a\",\"\",false,true\n\"ts\",\"\",\"\",true,false\n"
+           "\"s\",\"\",\"\",true,false\n\"b\",\"\",\"\",false,false\n\"sm\",\"\",\"\",true,false\n");
+    EXPECT("SELECT typname, typtype, typcategory, typlen FROM pg_catalog.pg_type WHERE typnamespace = 2200",
+           "typname,typtype,typcategory,typlen\n\"mood\",\"e\",\"E\",4\n");
+    EXPECT("SELECT a.attname, t.typname FROM pg_catalog.pg_attribute AS a JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid "
+           "JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid WHERE c.relname = 'c' ORDER BY a.attnum",
+           "attname,typname\n\"id\",\"int4\"\n\"pid\",\"int8\"\n\"q\",\"int8\"\n\"g\",\"int8\"\n\"i\",\"int8\"\n"
+           "\"m\",\"mood\"\n\"ts\",\"timestamptz\"\n\"u\",\"uuid\"\n\"s\",\"text\"\n\"b\",\"bool\"\n\"f\",\"float8\"\n"
+           "\"dt\",\"date\"\n\"tm\",\"time\"\n\"tsl\",\"timestamp\"\n\"bb\",\"bytea\"\n\"iv\",\"interval\"\n\"sm\",\"int2\"\n");
+    EXPECT("SELECT e.enumlabel, e.enumsortorder FROM pg_catalog.pg_enum AS e JOIN pg_catalog.pg_type AS t ON t.oid = "
+           "e.enumtypid WHERE t.typname = 'mood' ORDER BY e.enumsortorder",
+           "enumlabel,enumsortorder\n\"a\",1\n\"b\",2\n");
+    const imdb_table *p = imdb_table_by_name(db, "p");
+    CHECK(p != NULL);
+    if (p) {
+        snprintf(want, sizeof want, "oid\n%u\n", imdb_pg_oid(IMDB_PGOID_TABLE, p->s.id, 0));
+        EXPECT("SELECT oid FROM pg_catalog.pg_class WHERE relname = 'p'", want);
+    }
+    REFUSED("DELETE FROM pg_catalog.pg_class", "is a catalog view: it is read only");
+    /* pg_attrdef (each DEFAULT and each generation expression, as column_default spells it; an IDENTITY none) through
+     * pg_get_expr, pgjdbc's getColumns' shape; pg_description empty; pg_get_expr strict, and refused in a view's text */
+    EXPECT("SELECT a.attname, pg_get_expr(d.adbin, d.adrelid) AS def FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_attribute AS a "
+           "ON a.attrelid = c.oid LEFT JOIN pg_catalog.pg_attrdef AS d ON a.attrelid = d.adrelid AND a.attnum = d.adnum WHERE "
+           "c.relname = 'c' AND a.attname IN ('g', 'i', 'ts', 'u', 's', 'sm', 'b') ORDER BY a.attnum",
+           "attname,def\n\"g\",\"id * 2\"\n\"i\",\n\"ts\",\"CURRENT_TIMESTAMP\"\n"
+           "\"u\",\"gen_random_uuid()\"\n\"s\",\"'it''s'\"\n\"b\",\n\"sm\",\"7\"\n");
+    EXPECT("SELECT c.relname, d.adnum, d.adbin FROM pg_catalog.pg_attrdef AS d JOIN pg_catalog.pg_class AS c ON c.oid = "
+           "d.adrelid WHERE c.relname IN ('p', 'n') ORDER BY 1",
+           "relname,adnum,adbin\n\"n\",2,\"nextval('sq')\"\n\"p\",3,\"1.50\"\n"); /* (ORDER BY 1: n before p) */
+    EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_description", "count\n0\n");
+    EXPECT("SELECT pg_get_expr(NULL, 1) IS NULL AS n", "n\ntrue\n");
+    REFUSED("CREATE VIEW vx AS SELECT pg_get_expr('a', 1) AS e", "nor pg_get_expr");
+    e4_close(db);
+}
+
 const test_case e4_tests[] = {
     {"e4_views", t_e4_views},       {"e4_asof", t_e4_asof},   {"e4_names", t_e4_names}, {"e4_refusals", t_e4_refusals},
     {"e4_serializable", t_e4_serializable}, {"e4_privs", t_e4_privs}, {"e4_probe", t_e4_probe},
     {"e4_ceiling", t_e4_ceiling}, {"e4_contexts", t_e4_contexts}, {"e4_writes", t_e4_writes}, {"e4_retire", t_e4_retire}, {"e4_keynames", t_e4_keynames},
+    {"e4_pg_catalog", t_e4_pg_catalog},
 };
 const size_t e4_ntests = sizeof e4_tests / sizeof *e4_tests;

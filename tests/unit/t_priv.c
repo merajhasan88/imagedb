@@ -188,7 +188,8 @@ static void t_priv_super(void)
     static const char *const any[] = {"SET statement_timeout = 5000", "SET TIME ZONE 'America/New_York'", "SHOW TIME ZONE",
                                       "SET statement_row_limit = 0", "SET identity = on", "SHOW TABLES", "SHOW VIEWS",
                                       "SHOW INDEXES", "SHOW RETENTION", "SHOW IDENTITY", "SHOW PREPARED", "BEGIN",
-                                      "SAVEPOINT a", "ROLLBACK TO a", "RELEASE a", "COMMIT", "SHOW GRANTS", "SHOW GRANTS FOR r"};
+                                      "SAVEPOINT a", "ROLLBACK TO a", "RELEASE a", "COMMIT", "SHOW GRANTS", "SHOW GRANTS FOR r",
+                                      "VACUUM", "VACUUM ANALYZE t", "ANALYZE u", "BEGIN", "END"}; /* s97: of no effect */
     for (size_t i = 0; i < sizeof any / sizeof any[0]; i++) TAKEN(any[i]);
     REFUSED("SHOW GRANTS FOR nobody", "another role");
     /* statement_memory: down from the default, never past it */

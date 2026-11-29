@@ -515,7 +515,6 @@ static void t_jkind_chain_rules(void)
         {"SELECT a.id FROM a, b FULL JOIN c ON b.k1 = c.k1", "FULL JOIN inside a FROM's comma item"},
         {"SELECT a.id FROM a, b JOIN c ON a.k1 = c.k1", "invalid reference to FROM-clause entry for table a"},
         {"SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id FOR UPDATE", "FOR UPDATE locks rows: not with"},
-        {"EXPLAIN SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id", "EXPLAIN of a join of three"},
         {"CREATE VIEW v3 AS SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id", "joins two relations at most"},
         {"SELECT k1 FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id", "column k1 is in two of the joined relations"},
         {"SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id WHERE k1 = 1", "column k1 is in two"},
@@ -743,8 +742,11 @@ static void t_jkind_chain_types(void)
                                           "ORDER BY 1, 2, 3"));
     const char *ug = csv("SELECT ua.id, ub.id, uc.id FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k ORDER BY 1, 2, 3");
     SOFT(!strcmp(body(ug), body(want)) && !strncmp(want, "id,id,id\n", 9));
-    const char *us = csv("SELECT * FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k");
-    SOFT(!strncmp(us, "ERR ", 4) && strstr(us, "SELECT * with USING"));
+    /* N (s96): SELECT * with USING, PostgreSQL's columns: the merged k (ua's), ua's others, ub's others, then uc's */
+    snprintf(want, sizeof want, "%s", csv("SELECT ua.k, ua.id, ub.id, uc.id, uc.kk FROM ua JOIN ub ON ua.k = ub.k JOIN uc ON "
+                                          "uc.kk = ub.k ORDER BY 2, 3, 4"));
+    const char *us = csv("SELECT * FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k ORDER BY 2, 3, 4");
+    SOFT(!strcmp(us, want) && !strncmp(want, "k,id,id,id,kk\n", 14));
     /* N (s93): a bare USING column is the merged one, ua's at an INNER step: each form against its twin naming ua.k */
     static const char *const bare[][2] = {
         {"SELECT k FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k ORDER BY 1",
@@ -1311,6 +1313,29 @@ static void t_jkind_chain_using(void)
         if (!strncmp(g, "ERR ", 4)) fprintf(stderr, "    twin2 %zu refused (taken as acceptable): %.200s\n", i, g);
         SOFT(ok);
     }
+    /* N (s96): SELECT * with USING, PostgreSQL's columns, the header compared too: each merged column first (the relation
+     * whose value it is), then each relation's others; a comma item its own list */
+    static const char *const star[][3] = {
+        {"SELECT * FROM ta JOIN tb USING (k) ORDER BY 2, 4", "SELECT ta.k, ta.id, ta.v, tb.id, tb.w FROM ta JOIN tb ON ta.k = tb.k "
+         "ORDER BY 2, 4", "k,id,v,id,w\n"},
+        {"SELECT * FROM ta RIGHT JOIN tb USING (k) ORDER BY 4", "SELECT tb.k, ta.id, ta.v, tb.id, tb.w FROM ta RIGHT JOIN tb ON "
+         "ta.k = tb.k ORDER BY 4", "k,id,v,id,w\n"},
+        {"SELECT * FROM ta JOIN tb USING (k) JOIN tc USING (k) ORDER BY 2, 4, 6", "SELECT ta.k, ta.id, ta.v, tb.id, tb.w, tc.id, "
+         "tc.u FROM ta JOIN tb ON ta.k = tb.k JOIN tc ON ta.k = tc.k ORDER BY 2, 4, 6", "k,id,v,id,w,id,u\n"},
+        {"SELECT * FROM ta RIGHT JOIN tb USING (k) JOIN tc USING (k) ORDER BY 4, 6", "SELECT tb.k, ta.id, ta.v, tb.id, tb.w, "
+         "tc.id, tc.u FROM ta RIGHT JOIN tb ON ta.k = tb.k JOIN tc ON tb.k = tc.k ORDER BY 4, 6", "k,id,v,id,w,id,u\n"},
+        {"SELECT * FROM td, tb JOIN tc USING (k) ORDER BY 1, 4, 6", "SELECT td.id, td.kk, tb.k, tb.id, tb.w, tc.id, tc.u FROM "
+         "td, tb JOIN tc ON tb.k = tc.k ORDER BY 1, 4, 6", "id,kk,k,id,w,id,u\n"},
+    };
+    for (size_t i = 0; i < sizeof star / sizeof *star; i++) {
+        snprintf(want, sizeof want, "%s", csv(star[i][1]));
+        const char *g = csv(star[i][0]);
+        bool ok = !strncmp(want, star[i][2], strlen(star[i][2])) && strchr(body(want), '\n') && !strcmp(g, want);
+        if (!ok) fprintf(stderr, "    star %zu: %.300s\n    its twin: %.300s\n", i, g, want);
+        SOFT(ok);
+    }
+    const char *sv = csv("CREATE VIEW vs AS SELECT * FROM ta JOIN tb USING (k)"); /* a view's text: format 1's refusal kept */
+    SOFT(!strncmp(sv, "ERR ", 4));
     for (int pass = 0; pass < 2; pass++) { /* in memory, then from the lake */
         if (pass) SOFT(run("CHECKPOINT") == 0);
         for (size_t i = 0; i < sizeof twin / sizeof *twin; i++) {
@@ -1339,7 +1364,9 @@ static void t_jkind_chain_using(void)
          IMDB_COND_DUPLICATE_COLUMN}, /* a chain's first step too */
         {"SELECT ta.id FROM ta FULL JOIN tb USING (k) JOIN tc USING (k)", "USING (k) after a FULL JOIN's USING of it", 0},
         {"SELECT k FROM ta FULL JOIN tb USING (k) JOIN td ON td.kk = ta.k", "USING (k) of a FULL JOIN", 0},
-        {"SELECT * FROM ta JOIN tb ON ta.id = tb.id JOIN tc USING (id)", "SELECT * with USING", 0},
+        {"SELECT * FROM ta JOIN tb ON ta.id = tb.id JOIN tc USING (id)", "common column name id appears more than once", /* s96 */
+         IMDB_COND_AMBIGUOUS_COLUMN},
+        {"SELECT * FROM ta FULL JOIN tb USING (k) JOIN tc ON tc.id = ta.id", "SELECT * with USING of a FULL JOIN", 0}, /* s96 */
         /* two merges of k (one a comma item's), or a merge and another relation's k: a bare k is ambiguous */
         {"SELECT k FROM ta JOIN tb USING (k), tc JOIN td ON td.kk = tc.k", "column k is in two", IMDB_COND_AMBIGUOUS_COLUMN},
         {"SELECT k FROM ta JOIN tb USING (k) JOIN tc ON tc.id = ta.id", "column k is in two", IMDB_COND_AMBIGUOUS_COLUMN},

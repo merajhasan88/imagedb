@@ -225,6 +225,7 @@ static void t_ro_taken(void)
         "PREPARE w AS INSERT INTO t VALUES (6, 'f')", "DEALLOCATE w", "SAVEPOINT p", "ROLLBACK TO p", "RELEASE p",
         "SET statement_timeout = 1000", "SET statement_timeout = 0", "SHOW TABLES", "SHOW transaction_read_only",
         "COPY t TO STDOUT", "SELECT * FROM t AS OF 3", "SET TRANSACTION READ ONLY",
+        "ANALYZE t", "ANALYZE", /* s97: of no effect (VACUUM: no block's, below) */
     };
     SRUN(&a, "BEGIN READ ONLY");
     for (size_t i = 0; i < sizeof in_block / sizeof *in_block; i++) {
@@ -249,6 +250,8 @@ static void t_ro_taken(void)
     SRUN(&a, "CHECKPOINT");
     SRUN(&a, "COMPACT t");
     SRUN(&a, "VERIFY");
+    SRUN(&a, "VACUUM ANALYZE t"); /* s97: PostgreSQL 14's COMMAND_OK_IN_READ_ONLY_TXN; nothing logged */
+    SRUN(&a, "VACUUM");
     SRUN(&a, "SELECT * FROM t");
     SRUN(&a, "SET default_transaction_read_only = 'off'");
     SRUN(&a, "INSERT INTO t VALUES (3, 'c')");
