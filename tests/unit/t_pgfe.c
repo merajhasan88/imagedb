@@ -102,6 +102,7 @@ static void t_pgfe_oids_tags(void)
     static const struct { const char *verb; uint64_t n; const char *tag; } t[] = {
         {"SELECT", 3, "SELECT 3"}, {"INSERT", 1, "INSERT 0 1"}, {"UPDATE", 0, "UPDATE 0"}, {"DELETE", 7, "DELETE 7"},
         {"COPY", 12, "COPY 12"}, {"CREATE TABLE", 0, "CREATE TABLE"}, {"BEGIN", 0, "BEGIN"}, {"", 0, ""},
+        {"TRUNCATE TABLE", 9, "TRUNCATE TABLE"}, /* s94: PostgreSQL's tag carries no count */
     };
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
         char out[64];

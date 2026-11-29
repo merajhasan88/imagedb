@@ -144,6 +144,7 @@ int main(int argc, char **argv)
         {"ro", ro_tests, &ro_ntests},          /* N2a slice 3a: READ ONLY transactions */
         {"e3", e3_tests, &e3_ntests},          /* E3: SERIALIZABLE */
         {"e4", e4_tests, &e4_ntests},          /* E4: the catalog views */
+        {"trunc", trunc_tests, &trunc_ntests}, /* s94: TRUNCATE */
         {"describe", describe_tests, &describe_ntests}, /* N2a: imdb_describe */
         {"pgfe", pgfe_tests, &pgfe_ntests}, /* N2a slice 1: PostgreSQL's protocol 3.0 */
         {"pq", pq_tests, &pq_ntests},          /* F5: the canonical Parquet subset's codec */

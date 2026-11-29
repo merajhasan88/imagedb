@@ -176,6 +176,9 @@ static const char *const g_writes[] = {
     "UPDATE public.t SET v = 'x' WHERE id = 99",
     "DELETE FROM public.t WHERE id = 99",
     "COPY public.t FROM STDIN",
+    "TRUNCATE t", /* s94: refused at its start, whatever it names (PostgreSQL's PreventCommandIfReadOnly) */
+    "TRUNCATE TABLE e, public.t",
+    "TRUNCATE nosuch",
 };
 
 static void t_ro_writes(void)

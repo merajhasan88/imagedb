@@ -5631,13 +5631,17 @@ static void alter_add(void)
  * relation, aggregates and GROUP BY over a chain, four relations), each answer a multiset (the engines order NULLs
  * apart) of integers compared with imagedb's. On by default; --no-chain the generator before it. */
 static bool g_chain = true;
-static unsigned long g_chain_compared, g_chain_prepared, g_chain_rows[14], g_chain_empty[14];
+#define NCHAINQ 18 /* the battery's queries a seed (N, s93: 14-17 its USING forms) */
+static unsigned long g_chain_compared, g_chain_prepared, g_chain_rows[NCHAINQ], g_chain_empty[NCHAINQ];
 static long g_chain_prep_k; /* the battery's prepared runs: exec_prepared's mode sequence, apart from g_prep_runs */
 static bool g_chain_wide; /* N slice 2a: --chain-wide: cx, cy, cz padded to 33 columns */
 
-/* a chain query's text (qn), its literal given as text: the digits, or $1 for imagedb's prepared run. 0-11 over the
- * battery's own cx, cy, cz (keys 0-4, NULLs: every join meets in most seeds), 12-13 over t and u as the seed left them */
-static void chain_sql(int qn, const char *kx, const char *vx, char *sql, size_t n, int *nty)
+/* a chain query's text (qn) in engine d's dialect, its literal given as text: the digits, or $1 for imagedb's prepared run.
+ * 0-11 over the battery's own cx, cy, cz (keys 0-4, NULLs: every join meets in most seeds), 12-13 over t and u as the seed
+ * left them; 14-17 (N, s93) USING at every step, PostgreSQL's merged column bare in SELECT, WHERE and GROUP BY: SQL Server
+ * has no USING (its ON, the merged column's relation named: the left's at INNER and LEFT, the right's at RIGHT), SQLite 3.37
+ * no RIGHT JOIN (its LEFT JOIN with the sides swapped, whose merged column is that same relation's) */
+static void chain_sql(int qn, int d, const char *kx, const char *vx, char *sql, size_t n, int *nty)
 {
     switch (qn) {
     case 0:
@@ -5692,8 +5696,37 @@ static void chain_sql(int qn, const char *kx, const char *vx, char *sql, size_t 
     case 12: /* t and u as the seed left them (--ckey's u, --fk's, --alter's t) */
         snprintf(sql, n, "SELECT t.id, u.id, t2.id FROM t LEFT JOIN u ON u.tid = t.id LEFT JOIN t AS t2 ON t2.id = u.v");
         break;
-    default:
+    case 13:
         snprintf(sql, n, "SELECT t.id, u.id, u2.id FROM t JOIN u ON t.id = u.tid JOIN u AS u2 ON u2.tid = u.tid");
+        break;
+    case 14:
+        if (d == D_MS)
+            snprintf(sql, n, "SELECT x.id, y.id, z.id FROM cx AS x JOIN cy AS y ON x.a = y.a JOIN cz AS z ON x.a = z.a");
+        else
+            snprintf(sql, n, "SELECT x.id, y.id, z.id FROM cx AS x JOIN cy AS y USING (a) JOIN cz AS z USING (a)");
+        break;
+    case 15:
+        if (d == D_MS)
+            snprintf(sql, n, "SELECT x.a, x.id, z.id FROM cx AS x LEFT JOIN cy AS y ON x.a = y.a JOIN cz AS z ON x.a = z.a "
+                             "WHERE x.a > %s", kx);
+        else
+            snprintf(sql, n, "SELECT a, x.id, z.id FROM cx AS x LEFT JOIN cy AS y USING (a) JOIN cz AS z USING (a) WHERE a > %s", kx);
+        break;
+    case 16:
+        if (d == D_MS)
+            snprintf(sql, n, "SELECT y.a, y.id, z.id FROM cx AS x RIGHT JOIN cy AS y ON x.a = y.a JOIN cz AS z ON y.a = z.a");
+        else if (d == D_SQLITE)
+            snprintf(sql, n, "SELECT a, y.id, z.id FROM cy AS y LEFT JOIN cx AS x USING (a) JOIN cz AS z USING (a)");
+        else
+            snprintf(sql, n, "SELECT a, y.id, z.id FROM cx AS x RIGHT JOIN cy AS y USING (a) JOIN cz AS z USING (a)");
+        break;
+    default:
+        if (d == D_MS)
+            snprintf(sql, n, "SELECT x.a, COUNT(*), MAX(z.id) FROM cx AS x JOIN cy AS y ON x.a = y.a AND x.b = y.b LEFT JOIN cz AS z "
+                             "ON x.a = z.a GROUP BY x.a");
+        else
+            snprintf(sql, n, "SELECT a, COUNT(*), MAX(z.id) FROM cx AS x JOIN cy AS y USING (a, b) LEFT JOIN cz AS z USING (a) "
+                             "GROUP BY a");
         break;
     }
 }
@@ -5764,7 +5797,7 @@ static int chain_battery(unsigned seed)
 {
     if (cx_make(seed)) return -1;
     int64_t k = rr(-1, 2), v = rr(-1, 2);
-    for (int qn = 0; qn < 14; qn++) {
+    for (int qn = 0; qn < NCHAINQ; qn++) {
         res out[ND];
         memset(out, 0, sizeof out);
         int ty[4] = {TY(CT_INT, 0), TY(CT_INT, 0), TY(CT_INT, 0), TY(CT_INT, 0)};
@@ -5772,16 +5805,16 @@ static int chain_battery(unsigned seed)
         char sql[1024], sqlp[1024], ks[24], vs[24];
         snprintf(ks, sizeof ks, "%" PRId64, k);
         snprintf(vs, sizeof vs, "%" PRId64, v);
-        chain_sql(qn, ks, vs, sql, sizeof sql, &nty);
+        chain_sql(qn, D_IMDB, ks, vs, sql, sizeof sql, &nty);
         /* a quarter run prepared in imagedb (by seed and query: no draw), its literal $1 (k in 5 and 7, v in 8 and 9) */
-        bool pm = (seed * 7u + (unsigned)qn) % 4 == 0, has_lit = qn == 5 || qn == 7 || qn == 8 || qn == 9;
-        if (pm) chain_sql(qn, "$1", "$1", sqlp, sizeof sqlp, &nty);
+        bool pm = (seed * 7u + (unsigned)qn) % 4 == 0, has_lit = qn == 5 || qn == 7 || qn == 8 || qn == 9 || qn == 15;
+        if (pm) chain_sql(qn, D_IMDB, "$1", "$1", sqlp, sizeof sqlp, &nty);
         for (int d = 0; d < ND; d++) {
             if (!g_eng[d].on) continue;
             if (d == D_IMDB && pm) {
                 g_npar = 0;
                 if (has_lit) {
-                    int64_t lit = qn == 5 || qn == 7 ? k : v;
+                    int64_t lit = qn == 5 || qn == 7 || qn == 15 ? k : v;
                     memset(&g_par[0], 0, sizeof g_par[0]);
                     snprintf(g_par[0].s, sizeof g_par[0].s, "%" PRId64, lit);
                     g_par[0].t = CT_INT, g_par[0].col = 1, g_par[0].v.i = lit;
@@ -5798,7 +5831,10 @@ static int chain_battery(unsigned seed)
                 g_npar = 0;
                 g_chain_prepared++;
             } else {
-                exec_eng(&g_eng[d], sql, true, ty, nty, &out[d]);
+                char sqld[1024]; /* (N, s93: its dialect's text) */
+                int nd = nty;
+                chain_sql(qn, d, ks, vs, sqld, sizeof sqld, &nd);
+                exec_eng(&g_eng[d], sqld, true, ty, nty, &out[d]);
             }
             if (!out[d].err && out[d].n > 1) qsort(out[d].rows, out[d].n, sizeof *out[d].rows, rows_cmp);
         }
@@ -7134,11 +7170,11 @@ int main(int argc, char **argv)
     if (g_gen) printf("oracle: %lu comparisons of F2c's generated column u.w (each engine's by its own expression), after every change\n", g_gen_compared);
     if (g_fk) printf("oracle: F2b-2's u.tid REFERENCES t (id): seeds with ON DELETE NO ACTION %lu, CASCADE %lu, SET NULL %lu\n",
                      g_fk_seeds[0], g_fk_seeds[1], g_fk_seeds[2]);
-    if (g_chain) printf("oracle: %lu comparisons of N's joins of three to six relations (fourteen a seed); EXPLAIN skipped for %lu "
-                        "(slice 1 refuses it)\n", g_chain_compared, g_explain_chain);
+    if (g_chain) printf("oracle: %lu comparisons of N's joins of three to six relations (%d a seed); EXPLAIN skipped for %lu "
+                        "(slice 1 refuses it)\n", g_chain_compared, NCHAINQ, g_explain_chain);
     if (g_chain) {
         printf("oracle: the chain battery: %lu of imagedb's run prepared; rows (empty answers) by query:", g_chain_prepared);
-        for (int q = 0; q < 14; q++) printf(" %d:%lu(%lu)", q, g_chain_rows[q], g_chain_empty[q]);
+        for (int q = 0; q < NCHAINQ; q++) printf(" %d:%lu(%lu)", q, g_chain_rows[q], g_chain_empty[q]);
         printf("\n");
     }
     if (g_bytes) printf("oracle: %lu comparisons of F3d's UUID and BYTEA battery (a table x a seed, nine queries)\n", g_bytes_compared);

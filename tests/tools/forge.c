@@ -2425,7 +2425,9 @@ static void view_lie(const char *dir, const char *kind)
         d.text = text;
         d.text_len = (uint32_t)strlen(text);
         op.vdef = &d;
-    } else if (strcmp(kind, "wide") == 0) { /* N slice 2a: a self-join of a table past 32 columns (64 together: format 1) */
+    } else if (strcmp(kind, "wide") == 0 || strcmp(kind, "wide-exists") == 0) { /* N slice 2a: a self-join of a table past 32
+        * columns (64 together: format 1); N (s93): wide-exists, the same join inside EXISTS (the auditor's dependency pass) */
+        bool ex = strcmp(kind, "wide-exists") == 0;
         const imdb_table *w = NULL;
         for (uint32_t i = 0; i < db->nt; i++)
             if (db->t[i]->s.ncols > IMDB_MAX_COLS / 2 && db->t[i]->s.cols[0].type == IMDB_T_INT64 && !db->t[i]->dropped_at) w = db->t[i];
@@ -2435,15 +2437,19 @@ static void view_lie(const char *dir, const char *kind)
         }
         op.code = IMDB_OP_CREATE_VIEW;
         d.id = db->nviews;
-        snprintf(d.name, sizeof d.name, "lie_wide");
+        snprintf(d.name, sizeof d.name, "%s", ex ? "lie_wide_exists" : "lie_wide");
         snprintf(col.name, sizeof col.name, "%s", w->s.cols[0].name);
         d.ncols = 1;
         d.cols = &col;
         dep.id = w->s.id;
         d.ndeps = 1;
         d.deps = &dep;
-        snprintf(text, sizeof text, "SELECT a.%s FROM %s AS a JOIN %s AS b ON a.%s = b.%s", w->s.cols[0].name, w->s.name,
-                 w->s.name, w->s.cols[0].name, w->s.cols[0].name);
+        if (ex)
+            snprintf(text, sizeof text, "SELECT a.%s FROM %s AS a WHERE EXISTS (SELECT 1 FROM %s AS x JOIN %s AS y ON x.%s = y.%s)",
+                     w->s.cols[0].name, w->s.name, w->s.name, w->s.name, w->s.cols[0].name, w->s.cols[0].name);
+        else
+            snprintf(text, sizeof text, "SELECT a.%s FROM %s AS a JOIN %s AS b ON a.%s = b.%s", w->s.cols[0].name, w->s.name,
+                     w->s.name, w->s.cols[0].name, w->s.cols[0].name);
         d.text = text;
         d.text_len = (uint32_t)strlen(text);
         op.vdef = &d;
@@ -2451,7 +2457,7 @@ static void view_lie(const char *dir, const char *kind)
         op.code = IMDB_OP_DROP_VIEW;
         op.view = 0;
     } else {
-        fputs("imdb-forge: view-lie DIR drop-table | name | deps | type (table 0's first column INT64) | drop-named (two views) | catalog | public | bare | chain | wide (a table past 32 columns) | comment | version\n", stderr);
+        fputs("imdb-forge: view-lie DIR drop-table | name | deps | type (table 0's first column INT64) | drop-named (two views) | catalog | public | bare | chain | wide, wide-exists (a table past 32 columns) | comment | version\n", stderr);
         exit(1);
     }
     append_commit(dir, db, &op, 1, &sg, NULL);

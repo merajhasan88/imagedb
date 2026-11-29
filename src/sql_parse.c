@@ -1417,6 +1417,73 @@ static int parse_drop_names(parser *p, sql_stmt *st)
     return IMDB_OK;
 }
 
+/* s94: one of TRUNCATE's relations, PostgreSQL's relation_expr: name, name *, ONLY name, ONLY (name) (imagedb's tables have
+ * no descendants, so each is the table itself, as PostgreSQL's is for a table without children); public.name is name; a
+ * catalog schema's name kept qualified (no table holds a '.'), so the run refuses it by PostgreSQL's rule in its order (a
+ * read-only transaction's refusal and Gate A first: the parse decides no name) */
+static int trunc_name(parser *p, char out[IMDB_MAX_IDENT + 1])
+{
+    bool only = false, paren = false;
+    if (tok_is_kw(p, p->i, "only") && (p->t[p->i + 1].kind == TK_IDENT || p->t[p->i + 1].kind == TK_LP)) {
+        p->i++; /* (ONLY is not reserved here: a table named only, alone, is that table) */
+        only = true;
+        paren = tok(p, TK_LP);
+    }
+    if (ident(p, out)) return p->e->code;
+    if (tok(p, TK_DOT)) {
+        char rel[IMDB_MAX_IDENT + 1];
+        if (ident(p, rel)) return p->e->code;
+        if (!strcmp(out, "public")) {
+            memcpy(out, rel, sizeof rel);
+        } else if (!strcmp(out, "information_schema") || !strcmp(out, "pg_catalog")) {
+            size_t ns = strlen(out), nr = strlen(rel);
+            if (ns + 1 + nr > IMDB_MAX_IDENT) /* (no catalog view's name is this long) */
+                return imdb_fail_c(p->e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_TABLE, "no table %s.%s", out, rel);
+            out[ns] = '.';
+            memcpy(out + ns + 1, rel, nr + 1);
+        } else {
+            return imdb_fail(p->e, IMDB_ERR_NOTFOUND, "no schema %s (imagedb has public, information_schema and pg_catalog)", out);
+        }
+    }
+    if (paren && expect(p, TK_RP, ")")) return p->e->code;
+    if (!only) tok(p, TK_STAR); /* name *: the table and its descendants (none) */
+    return IMDB_OK;
+}
+
+/* s94: TRUNCATE [TABLE] rel [, rel ...] [CONTINUE IDENTITY] [RESTRICT] (PostgreSQL 14's grammar; design.md §5, TRUNCATE):
+ * the first name in st->table, a list's every one in st->dnames as DROP's (IMDB_MAX_DROP_NAMES at most). RESTART IDENTITY
+ * and CASCADE refused by name: format 1's log takes a sequence's setval (op 27) beside no row op, so the restart would be
+ * a second commit and the statement not atomic (the first format step's); CASCADE would truncate tables the statement does
+ * not name (PostgreSQL's alone of the five engines: more deletes, no format change, held back: deferred.md D40 #30) */
+static int parse_truncate(parser *p, sql_stmt *st)
+{
+    st->kind = ST_TRUNCATE;
+    kw(p, "table");
+    if (trunc_name(p, st->table)) return p->e->code;
+    st->ndrop = 1;
+    if (p->t[p->i].kind == TK_COMMA) {
+        st->dnames = imdb_alloc_array(IMDB_MAX_DROP_NAMES, sizeof *st->dnames, p->e);
+        if (!st->dnames) return p->e->code;
+        memcpy(st->dnames[0], st->table, sizeof st->dnames[0]);
+        while (tok(p, TK_COMMA)) {
+            if (st->ndrop >= IMDB_MAX_DROP_NAMES)
+                return imdb_fail(p->e, IMDB_ERR_LIMIT, "a TRUNCATE of more than %u tables", IMDB_MAX_DROP_NAMES);
+            if (trunc_name(p, st->dnames[st->ndrop])) return p->e->code;
+            st->ndrop++;
+        }
+    }
+    if (tok_is_kw(p, p->i, "restart") && tok_is_kw(p, p->i + 1, "identity"))
+        return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "TRUNCATE ... RESTART IDENTITY: not in imagedb yet (a sequence's restart "
+                                                     "beside the rows' deletes is a later format step: setval each sequence "
+                                                     "after the TRUNCATE commits; CONTINUE IDENTITY, the default, is taken)");
+    if (tok_is_kw(p, p->i, "continue") && tok_is_kw(p, p->i + 1, "identity")) p->i += 2;
+    if (kw(p, "cascade"))
+        return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "TRUNCATE ... CASCADE: not in imagedb (name every table that references "
+                                                     "these in the one TRUNCATE)");
+    kw(p, "restrict");
+    return IMDB_OK;
+}
+
 /* F2b-1: CHECK (condition)
 , CHECK already read: the condition's text kept as written, from its first token to the end
  * of its last (balanced parentheses; the engine binds it on its own, as replay and the auditor do: design.md §5, CHECK
@@ -2067,11 +2134,38 @@ static int join_source(parser *p, sql_stmt *st, const char *what)
     in->join_kind = SQL_JOIN_INNER;
     memcpy(in->table, st->table, sizeof in->table);
     if (target_name(p, in->table2) || from_alias(p, in->alias2, NULL)) return p->e->code;
-    if (p->t[p->i].kind == TK_COMMA) return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "%s one table (more: a later step)", what);
     if (!strcmp(in->table2, st->table) && !in->alias2[0])
         return imdb_fail(p->e, IMDB_ERR_INVALID, "%s %s again: name it with AS", what, st->table);
     memcpy(st->table2, in->table2, sizeof st->table2);
     memcpy(st->alias2, in->alias2, sizeof st->alias2);
+    /* N (s93): FROM u, v, ...: the source a FROM of three or more relations, each after a comma (CROSS), its WHERE the
+     * chain's own conjuncts (each at the first step holding its relations: exec_chain's pushdown, an equality of two sides
+     * that step's key); one table keeps the two-table form below (ON, the path it always had) */
+    while (tok(p, TK_COMMA)) {
+        if (2u + in->njstep >= IMDB_MAX_JOIN_RELS)
+            return imdb_fail(p->e, IMDB_ERR_LIMIT, "a FROM joins at most %u relations", IMDB_MAX_JOIN_RELS);
+        if (p->t[p->i].kind == TK_LP) return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "%s a nested SELECT: a later step (name a table)", what);
+        if (!in->jstep && !(in->jstep = imdb_alloc_array(IMDB_MAX_JOIN_RELS - 2, sizeof *in->jstep, p->e))) return p->e->code;
+        sql_jstep *js = &in->jstep[in->njstep];
+        memset(js, 0, sizeof *js);
+        js->kind = SQL_JOIN_CROSS, js->comma = true, js->item0 = (uint8_t)(2u + in->njstep);
+        if (target_name(p, js->table) || from_alias(p, js->alias, NULL)) return p->e->code;
+        if (!strcmp(js->table, st->table) && !js->alias[0])
+            return imdb_fail(p->e, IMDB_ERR_INVALID, "%s %s again: name it with AS", what, st->table);
+        in->njstep++;
+    }
+    if (in->njstep) {
+        in->join_kind = SQL_JOIN_CROSS;
+        in->join_comma = true;
+        if (!kw(p, "where")) return IMDB_OK;
+        sql_stmt *saved = p->st;
+        p->st = in;
+        p->depth++;
+        int rc = preds(p, in);
+        p->depth--;
+        p->st = saved;
+        return rc;
+    }
     if (!kw(p, "where")) {
         in->join_kind = SQL_JOIN_CROSS;
         return IMDB_OK;
@@ -2373,6 +2467,44 @@ static int from_item(parser *p, sql_stmt *st, char *table, char *al)
     return IMDB_OK;
 }
 
+/* N (s93): one USING column of a FROM of three or more relations as lq.c = rq.c, ANDed onto *tree; *lnode its left
+ * operand (lq "": its relation exec_chain's). Indexes only across ex_new: it may move the nodes */
+static int using_eq(parser *p, const char *lq, const char *rq, const char *c, uint16_t *tree, uint16_t *lnode)
+{
+    uint16_t l, r, eq;
+    if (ex_new(p, EX_COL, 0, 0, &l)) return p->e->code;
+    snprintf(p->st->ex[l].qual, sizeof p->st->ex[l].qual, "%s", lq);
+    snprintf(p->st->ex[l].col, sizeof p->st->ex[l].col, "%s", c);
+    if (ex_new(p, EX_COL, 0, 0, &r)) return p->e->code;
+    snprintf(p->st->ex[r].qual, sizeof p->st->ex[r].qual, "%s", rq);
+    snprintf(p->st->ex[r].col, sizeof p->st->ex[r].col, "%s", c);
+    if (ex_new(p, EX_CMP, l, r, &eq)) return p->e->code;
+    p->st->ex[eq].cmp = CMP_EQ;
+    if (!*tree) *tree = eq;
+    else if (ex_new(p, EX_AND, *tree, eq, tree)) return p->e->code;
+    *lnode = l;
+    return IMDB_OK;
+}
+
+/* N (s93): USING (c, ...) of a FROM's relation past the second (rq its range name): ON's tree, each left operand bare */
+static int using_list(parser *p, const char *rq, uint16_t *tree, uint16_t lnode[IMDB_MAX_JOIN_KEYS], uint8_t *n)
+{
+    if (expect(p, TK_LP, "(")) return p->e->code;
+    do {
+        if (*n >= IMDB_MAX_JOIN_KEYS)
+            return imdb_fail(p->e, IMDB_ERR_LIMIT, "USING names more than %u columns", IMDB_MAX_JOIN_KEYS);
+        char c[IMDB_MAX_IDENT + 1];
+        if (ident(p, c)) return p->e->code;
+        for (uint8_t u = 0; u < *n; u++)
+            if (!strcmp(p->st->ex[lnode[u]].col, c))
+                return imdb_fail_c(p->e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_COLUMN,
+                                   "column %s appears more than once in USING clause", c);
+        if (using_eq(p, "", rq, c, tree, &lnode[*n])) return p->e->code;
+        (*n)++;
+    } while (tok(p, TK_COMMA));
+    return expect(p, TK_RP, ")") ? p->e->code : IMDB_OK;
+}
+
 static int parse_core(parser *p, sql_stmt *st)
 {
     st->kind = ST_SELECT;
@@ -2504,11 +2636,26 @@ static int parse_core(parser *p, sql_stmt *st)
             js->item0 = item0;
             if (from_item(p, st, js->table, js->alias)) return p->e->code;
             if (js->kind != SQL_JOIN_CROSS) {
-                if (tok_is_kw(p, p->i, "using"))
-                    return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "USING past a FROM's second relation: write ON (a later step)");
-                if (expect_kw(p, "on") || bexpr(p, &js->on_ex, 0)) return p->e->code;
+                if (kw(p, "using")) { /* N (s93): ON's tree, its left operands' relations exec_chain's (sql_jstep) */
+                    if (using_list(p, js->alias[0] ? js->alias : js->table, &js->on_ex, js->using_l, &js->nusing))
+                        return p->e->code;
+                } else if (expect_kw(p, "on") || bexpr(p, &js->on_ex, 0)) {
+                    return p->e->code;
+                }
             }
             st->njstep++;
+        }
+        if (st->njstep && st->nusing) { /* N (s93): the first step's USING as ON's tree too: relation 0's c = relation 1's c */
+            const char *lq = st->alias[0] ? st->alias : st->table, *rq = st->alias2[0] ? st->alias2 : st->table2;
+            for (uint8_t u = 0; u < st->nusing; u++) {
+                for (uint8_t v = 0; v < u; v++) /* PostgreSQL's 42701, a chain's alone: format 1's two-table USING took a
+                                                  * name twice (its key pair twice), so a stored view's text may hold one */
+                    if (!strcmp(st->using_col[v], st->using_col[u]))
+                        return imdb_fail_c(p->e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_COLUMN,
+                                           "column %s appears more than once in USING clause", st->using_col[u]);
+                uint16_t l;
+                if (using_eq(p, lq, rq, st->using_col[u], &st->using_on, &l)) return p->e->code;
+            }
         }
     }
     if (kw(p, "as")) {
@@ -3166,6 +3313,7 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
         else if (kw(&p, "role") || kw(&p, "user")) rc = parse_alter_role(&p, st); /* L */
         else if (!(rc = expect_kw(&p, "table")) && !(rc = ident(&p, st->table))) rc = parse_alter(&p, st);
     }
+    else if (kw(&p, "truncate")) rc = parse_truncate(&p, st); /* s94 */
     else if (kw(&p, "grant")) rc = parse_grant(&p, st, false); /* L */
     else if (kw(&p, "revoke")) rc = parse_grant(&p, st, true);
     else if (kw(&p, "insert")) rc = parse_insert(&p, st);

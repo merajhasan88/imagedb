@@ -2146,8 +2146,12 @@ static int bind_core(ab *b, const aq *q, const scope *up, int mode, ab_col *out,
         }
         if (!rc) sc.nr = (uint8_t)(s + 1);
     }
-    if (!rc && g_width_rule && mode == M_TYPED && q->nfrom == 2 && (unsigned)sc.r[0].ncols + sc.r[1].ncols > MAX_COLS)
-        rc = fail(b, "a join reads at most %u columns of its two tables", MAX_COLS); /* format 1 (the engine's re-bind) */
+    /* format 1 (the engine's re-bind refuses it at any depth): in both passes, so a join inside EXISTS or IN, bound in the
+     * dependency pass alone, meets it too (N, s93: D41's unverified item, found real by reading); a base table's columns
+     * are the catalog's in either pass, a derived table's only in the typed one (there its count reads low: lenient,
+     * never a refusal of an honest view) */
+    if (!rc && g_width_rule && q->nfrom == 2 && (unsigned)sc.r[0].ncols + sc.r[1].ncols > MAX_COLS)
+        rc = fail(b, "a join reads at most %u columns of its two tables", MAX_COLS);
     if (!rc && mode == M_TYPED) {
         if (q->star) rc = fail(b, "* in a typed query");
         for (uint16_t i = 0; !rc && i < q->nitems; i++) {

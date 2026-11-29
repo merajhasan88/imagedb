@@ -116,6 +116,7 @@ enum {
     ST_CREATE_TYPE, ST_ALTER_TYPE, ST_DROP_TYPE, /* F3g: ENUM types */
     ST_CREATE_ROLE, ST_ALTER_ROLE, ST_DROP_ROLE, ST_GRANT, ST_REVOKE, ST_SHOW_ROLES, ST_SHOW_GRANTS, /* L: roles and grants */
     ST_SHOW_VAR, ST_SET_SESSCHAR, /* N2a slice 3a: SHOW name (SHOW TRANSACTION ISOLATION LEVEL), SET SESSION CHARACTERISTICS AS TRANSACTION */
+    ST_TRUNCATE, /* s94: TRUNCATE [TABLE] a, b, ...: a DELETE of every row its view sees, op 3 a row (format 1's ops alone) */
     ST__END, /* N1e: past the last kind (t_priv walks every kind below it: each classified by imdb_priv_kind_need) */
 };
 
@@ -178,7 +179,13 @@ typedef struct sql_jstep {
     uint8_t kind;   /* SQL_JOIN_* */
     bool comma;     /* it came after a comma: a new comma item, CROSS with everything before */
     uint8_t item0;  /* the first relation of its comma item (0-based over the FROM's relations): its ON names those alone */
-    uint16_t on_ex; /* ON's tree (0: CROSS or a comma) */
+    uint16_t on_ex; /* ON's tree (0: CROSS or a comma); USING's, the parser's (below) */
+    /* N (s93): USING (columns) past the second relation: the parser writes it as ON's tree, left.c = right.c AND ...,
+     * its right operands qualified by this relation's name and its left operands bare: which relation of the left holds c
+     * is the catalog's (PostgreSQL's rule: the one merged column of an earlier USING, or the one relation having it),
+     * decided by exec_chain on its copy of the nodes at each run; using_l names each left operand's node (its col the name) */
+    uint8_t nusing;
+    uint16_t using_l[IMDB_MAX_JOIN_KEYS];
 } sql_jstep;
 
 typedef struct sql_stmt {
@@ -195,6 +202,8 @@ typedef struct sql_stmt {
                                                  * columns when it is one equality of columns (that path unchanged) */
     uint8_t nusing;                             /* P2 S3: USING (columns): each a key pair by its name */
     char using_col[IMDB_MAX_JOIN_KEYS][IMDB_MAX_IDENT + 1];
+    uint16_t using_on;                          /* N (s93): in a FROM of three or more relations, the USING above as ON's
+                                                 * tree (relation 0's c = relation 1's c AND ...), the chain's first step's */
     /* P2 S4: nested SELECTs, each run first into a row set the statement reads as a table by its name: FROM (SELECT ...)
      * AS name, a join's (SELECT ...) AS name, WITH name AS (SELECT ...) */
     struct sql_stmt *sub[IMDB_MAX_SUBQUERIES];
@@ -315,7 +324,8 @@ typedef struct sql_stmt {
     char (*ctname)[IMDB_MAX_IDENT + 1];         /* F3g: CREATE TABLE's (and ADD COLUMN's, at 0) ENUM columns' type names by
                                                    position, allocated (IMDB_MAX_COLS) at the first one; NULL: none */
     bool if_exists, if_not_exists;              /* F3g: DROP TYPE IF EXISTS; ALTER TYPE ... ADD VALUE IF NOT EXISTS */
-    char (*dnames)[IMDB_MAX_IDENT + 1];         /* s89 (M4): DROP TABLE or VIEW's names, a list's (NULL: st->table alone) */
+    char (*dnames)[IMDB_MAX_IDENT + 1];         /* s89 (M4): DROP TABLE or VIEW's names, a list's (NULL: st->table alone);
+                                                   s94: TRUNCATE's too (a catalog view's qualified, its run's refusal) */
     uint8_t ndrop;                              /* their count */
     bool drop_cascade;                          /* CASCADE: taken where nothing outside the list depends */
     sql_uniq *uniq;                             /* s89 (P1): CREATE TABLE's UNIQUE constraints (allocated) */

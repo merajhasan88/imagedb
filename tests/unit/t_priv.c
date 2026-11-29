@@ -172,7 +172,8 @@ static void t_priv_super(void)
                                      "COMPACT t", "VERIFY", "ERASE SUBJECT 1", "SHOW DIGEST", "SHOW LAKE", "SHOW STATS",
                                      "SHOW MEMORY", "SHOW REPLICAS", "SHOW ERASURE", "SHOW LOG", "SHOW TRANSACTIONS",
                                      "SHOW ROLES", "SET slow_statement_ms = 1", "SET cross_check = on",
-                                     "SET sync_replicas = 1", "SET sync_timeout_ms = 10"};
+                                     "SET sync_replicas = 1", "SET sync_timeout_ms = 10",
+                                     "TRUNCATE t", "TRUNCATE u, t", "TRUNCATE nosuch"}; /* s94: ALL holds no TRUNCATE */
     ADMIN("GRANT ALL ON t TO r");
     ADMIN("GRANT ALL ON u TO r");
     for (size_t i = 0; i < sizeof su / sizeof su[0]; i++) {
@@ -345,8 +346,17 @@ static void t_priv_writes(void)
     TAKEN("DELETE FROM t WHERE id = 2 RETURNING id");
     REFUSED("UPDATE t SET a = u.x FROM u WHERE u.id = t.id", "for table u");
     REFUSED("DELETE FROM t USING u WHERE u.id = t.id", "for table u");
+    REFUSED("UPDATE t SET a = u.nosuch FROM u WHERE u.id = t.id", "for table u"); /* N (s93): Gate B before SET binds */
     ADMIN("GRANT SELECT ON u TO r");
     TAKEN("UPDATE t SET a = u.x FROM u WHERE u.id = t.id");
+    /* N (s93): several FROM tables, each gated before SET binds over it: no SELECT on x, whatever SET names of it */
+    ADMIN("CREATE TABLE x (id INT64 PRIMARY KEY, z INT64)");
+    REFUSED("UPDATE t SET a = x.z FROM u, x WHERE u.id = t.id AND x.id = u.id", "for table x");
+    REFUSED("UPDATE t SET a = x.nosuch FROM u, x WHERE u.id = t.id", "for table x"); /* never "no column" */
+    REFUSED("DELETE FROM t USING u, x WHERE u.id = t.id AND x.id = u.id", "for table x");
+    REFUSED("UPDATE t SET a = 0 FROM u, w WHERE u.id = t.id", "for view w"); /* a view: its privilege, then its refusal */
+    ADMIN("GRANT SELECT ON x TO r");
+    TAKEN("UPDATE t SET a = x.z FROM u, x WHERE u.id = t.id AND x.id = u.id");
     /* a write to a view is the view's own refusal, never a privilege's */
     SOFT(run_on(&g_r, "INSERT INTO v VALUES (5, 5)") == IMDB_ERR_INVALID);
     /* nothing was written by a refused statement */

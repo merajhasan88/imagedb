@@ -6154,13 +6154,14 @@ static int gate_read(xctx *x, const sql_stmt *st, uint8_t okind, uint32_t oid, c
 /* Gate C: a write's target, before the statement reads or writes anything (its subqueries included). SELECT too unless
  * no column of the target can be read: fail closed, so a WHERE, RETURNING, a FROM or USING, an expression in SET (even
  * one naming no column) or any ON CONFLICT asks for it (UPDATE t SET a = 0 WHERE secret = 1 would tell secret by its
- * count). A name no table holds passes: the statement's own refusal follows (no table, or a view's) */
-static int gate_write(xctx *x, const sql_stmt *st, imdb_err *e)
+ * count). A name no table holds passes: the statement's own refusal follows (no table, or a view's). s94: table the target's
+ * name (a TRUNCATE's each of its list; every other kind's st->table) */
+static int gate_write_rel(xctx *x, const sql_stmt *st, const char *table, imdb_err *e)
 {
     /* N2a slice 3a: a row write in a read-only transaction, whoever runs it, once a table holds the name (PostgreSQL's
      * order: 42P01, 25006, 42501): every row of it refused, none written or not (a zero-row UPDATE too); EXPLAIN and a
      * describe write nothing (PostgreSQL's EXPLAIN INSERT runs) */
-    if (st->kind != ST_EXPLAIN && !x->dpar && !x->probe && ro_now(x->ss) && imdb_table_by_name(x->db, st->table))
+    if (st->kind != ST_EXPLAIN && !x->dpar && !x->probe && ro_now(x->ss) && imdb_table_by_name(x->db, table))
         return imdb_fail(e, IMDB_ERR_READ_ONLY, "cannot execute %s in a read-only transaction",
                          st->kind == ST_COPY_FROM ? "COPY FROM" : imdb_stmt_verb(st->kind));
     const imdb_role *r = gate_role(x->ss);
@@ -6173,7 +6174,7 @@ static int gate_write(xctx *x, const sql_stmt *st, imdb_err *e)
         return imdb_fail(e, IMDB_ERR_LIMIT, "the server's disk is below its headroom (--disk-headroom): a role's writes are "
                                             "refused until space is freed (reads run; a superuser's statements run)");
     }
-    imdb_table *t = imdb_table_by_name(x->db, st->table);
+    imdb_table *t = imdb_table_by_name(x->db, table);
     if (!t) return IMDB_OK;
     bool reads = st->nwhere || st->returning || st->src;
     uint32_t need = 0;
@@ -6188,13 +6189,17 @@ static int gate_write(xctx *x, const sql_stmt *st, imdb_err *e)
         for (uint16_t i = 0; i < st->nset; i++) reads |= st->set_vals[i].kind == LIT_EXPR;
         break;
     case ST_DELETE: need = IMDB_PRIV_DELETE; break;
-    default: return imdb_fail(e, IMDB_ERR_PRIVILEGE, "permission denied for table %s", st->table); /* (never: fail closed) */
+    /* (s94: TRUNCATE is a superuser's at Gate A, format 1's privileges holding no TRUNCATE bit: a role that reached here
+     * would be refused by the default, closed) */
+    default: return imdb_fail(e, IMDB_ERR_PRIVILEGE, "permission denied for table %s", table); /* (never: fail closed) */
     }
     if (reads) need |= IMDB_PRIV_SELECT;
     if ((imdb_role_effective(&x->db->rc, r->id, IMDB_OBJ_TABLE, t->s.id) & need) == need) return IMDB_OK;
     x->ss->priv_gate = 2, x->ss->priv_rel = t->s.id; /* N1e stage two: priv_note's */
-    return imdb_fail(e, IMDB_ERR_PRIVILEGE, "permission denied for table %s", st->table);
+    return imdb_fail(e, IMDB_ERR_PRIVILEGE, "permission denied for table %s", table);
 }
+
+static int gate_write(xctx *x, const sql_stmt *st, imdb_err *e) { return gate_write_rel(x, st, st->table, e); }
 
 /* Gate A's classes: anyone's (the session's own or names alone), the objects' (Gates B and C decide, or its own rule),
  * a superuser's. An allow-list: -1 for a kind it does not name, refused for an enforced session, so
@@ -6220,6 +6225,8 @@ int imdb_priv_kind_need(int kind)
     case ST_ERASE_WHERE: case ST_ERASE_ROLE: case ST_VERIFY: case ST_SHOW_DIGEST: case ST_SHOW_LOG: case ST_SHOW_LAKE:
     case ST_SHOW_REPLICAS: case ST_SHOW_ERASURE: case ST_SHOW_MEMORY: case ST_SHOW_STATS:
     case ST_SHOW_TRANSACTIONS: case ST_SHOW_ROLES:
+    case ST_TRUNCATE: /* s94: PostgreSQL's TRUNCATE privilege is a bit of its own, which format 1's grants lack (DELETE is
+                       * not it: a TRUNCATE runs no ON DELETE action); the first format step's */
         return NEED_SUPER;
     }
     return -1;
@@ -6249,6 +6256,8 @@ int imdb_ro_kind_need(int kind)
     case ST_ALTER_TABLE: case ST_CREATE_VIEW: case ST_DROP_VIEW: case ST_CREATE_SEQUENCE: case ST_DROP_SEQUENCE:
     case ST_CREATE_TYPE: case ST_ALTER_TYPE: case ST_DROP_TYPE: case ST_CREATE_ROLE: case ST_ALTER_ROLE:
     case ST_DROP_ROLE: case ST_GRANT: case ST_REVOKE: case ST_ERASE_SUBJECT: case ST_ERASE_WHERE: case ST_ERASE_ROLE:
+    case ST_TRUNCATE: /* s94: PostgreSQL's PreventCommandIfReadOnly, before any name ("cannot execute TRUNCATE TABLE in a
+                       * read-only transaction") */
         return IMDB_RO_REFUSED;
     }
     return -1;
@@ -9306,6 +9315,7 @@ static void chain_keep_stmt(const sql_stmt *s, chain_rel *rel, uint8_t n)
     for (uint16_t i = 0; i < s->nwhere; i++) chain_keep(rel, n, s->where[i].qual, s->where[i].col);
     chain_keep(rel, n, s->group_qual, s->group_col);
     for (uint8_t u = 0; u < s->nusing; u++) chain_keep(rel, n, "", s->using_col[u]);
+    /* (N, s93: a chain step's USING is ON's tree in the nodes above, its operands qualified by chain_using) */
     for (uint8_t i = 0; i < s->nsub; i++)
         if (s->sub[i]) chain_keep_stmt(s->sub[i], rel, n);
 }
@@ -10587,17 +10597,107 @@ static int exec_window(xctx *x, const sql_stmt *st, imdb_result *r, struct xplai
 
 /* ---- N (s91): a FROM of three or more relations (IMPL.md, NWAY.md 17-18) ---------------------------------------------- */
 
-/* N (s91): a USING column named bare in a join of three or more relations: refused (PostgreSQL merges it into one column;
- * the chain carries each table's own: qualify it) */
-static bool chain_bare_using(const sql_stmt *st, const char *qual, const char *col)
+/* N (s93): USING in a join of three or more relations (sql_jstep): each step's ON tree is the parser's, left.c = right.c;
+ * which relation of the left holds c is PostgreSQL's rule over the catalog at the read point: the one column an earlier
+ * USING of its comma item merged, or the one relation of the item having c (none: 42703; two: 42702). A merged column's
+ * value is one relation's (INNER and LEFT: the left's, equal to the right's where they matched; RIGHT: the right's), so a
+ * bare reference to it is that relation's column; a FULL JOIN's is COALESCE's of both, which the chain does not carry: a
+ * later step (refused by name). A bare name an output column's alias names otherwise (y AS c, SUM(c) AS c: ORDER BY c is
+ * the item) is left as it is: the bind's ambiguity refusal, never another column's value */
+typedef struct chain_merge {
+    const char *name;
+    uint64_t set;  /* the relations whose c it merges */
+    uint8_t rep;   /* the relation whose c is its value */
+    uint8_t item0; /* its comma item */
+    bool full;     /* merged by a FULL JOIN's USING */
+} chain_merge;
+
+static int chain_bare(const sql_stmt *st0, const chain_rel *rel, uint8_t n, const chain_merge *mg, unsigned nm, char *qual,
+                      const char *col, imdb_err *e)
 {
-    if (qual[0] || !col[0]) return false;
-    for (uint16_t i = 0; i < st->nitems; i++) /* an output column's alias: ORDER BY k names it (PostgreSQL's order; the
-                                                * parser leaves the key's node unreached), WHERE k meets the ambiguity refusal */
-        if (st->items[i].alias[0] && !strcmp(st->items[i].alias, col)) return false;
-    for (uint8_t u = 0; u < st->nusing; u++)
-        if (!strcmp(st->using_col[u], col)) return true;
-    return false;
+    if (qual[0] || !col[0]) return IMDB_OK;
+    for (uint16_t i = 0; i < st0->nitems; i++) { /* (the parsed items: never ones this pass qualified) */
+        const sql_item *it = &st0->items[i];
+        if (it->alias[0] && !strcmp(it->alias, col) && (it->expr || it->agg || it->qual[0] || strcmp(it->col, col)))
+            return IMDB_OK;
+    }
+    const chain_merge *hit = NULL;
+    unsigned cand = 0;
+    for (unsigned j = 0; j < nm; j++)
+        if (!strcmp(mg[j].name, col)) hit = &mg[j], cand++;
+    if (!hit) return IMDB_OK;
+    for (uint8_t i = 0; i < n; i++) { /* a relation having c outside every merge of c: another candidate */
+        if (imdb_schema_col(&rel[i].t->s, col) < 0) continue;
+        bool in = false;
+        for (unsigned j = 0; j < nm && !in; j++) in = !strcmp(mg[j].name, col) && (mg[j].set >> i & 1u);
+        cand += !in;
+    }
+    if (cand != 1) return IMDB_OK; /* ambiguous: the bind's refusal, its words */
+    if (hit->full)
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "USING (%s) of a FULL JOIN in a join of three or more relations: its merged "
+                         "column is COALESCE's (a later step): qualify %s or write COALESCE", col, col);
+    snprintf(qual, IMDB_MAX_IDENT + 1, "%s", rel[hit->rep].name);
+    return IMDB_OK;
+}
+
+/* N (s93): the chain's statement with its USINGs resolved: a copy of it and its nodes (the catalog decides, at each run;
+ * the parsed statement is a prepared one's too), each step's left operands qualified, each bare reference to a merged
+ * column qualified by its relation; NULL with e set on a refusal */
+static const sql_stmt *chain_using(xctx *x, const sql_stmt *st, const chain_rel *rel, uint8_t n, imdb_err *e)
+{
+    sql_stmt *c = xalloc(x, sizeof *c, e);
+    sql_expr *ex = c ? xalloc(x, ((size_t)st->nex + 1) * sizeof *ex, e) : NULL;
+    chain_merge *mg = ex ? xalloc(x, (size_t)(n - 1) * IMDB_MAX_JOIN_KEYS * sizeof *mg, e) : NULL;
+    if (!mg) return NULL;
+    memcpy(c, st, sizeof *c);
+    memcpy(ex, st->ex, ((size_t)st->nex + 1) * sizeof *ex);
+    c->ex = ex;
+    c->capex = (uint16_t)(st->nex + 1u);
+    unsigned nm = 0;
+    for (uint8_t k = 1; k < n; k++) {
+        uint8_t nu = k == 1 ? st->nusing : st->jstep[k - 2].nusing;
+        for (uint8_t u = 0; u < nu; u++) {
+            uint16_t ln = k == 1 ? 0 : st->jstep[k - 2].using_l[u];
+            const char *col = k == 1 ? st->using_col[u] : ex[ln].col;
+            chain_merge *m = NULL;
+            for (unsigned j = 0; j < nm && !m; j++)
+                if (mg[j].item0 == rel[k].item0 && !strcmp(mg[j].name, col)) m = &mg[j];
+            unsigned cand = m ? 1u : 0u;
+            uint8_t lone = 0;
+            for (uint8_t i = rel[k].item0; i < k; i++)
+                if (imdb_schema_col(&rel[i].t->s, col) >= 0 && !(m && (m->set >> i & 1u))) cand++, lone = i;
+            int bad = IMDB_OK;
+            if (!cand)
+                bad = imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_COLUMN, "column %s specified in USING clause "
+                                  "does not exist in left table", col);
+            else if (cand > 1)
+                bad = imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_AMBIGUOUS_COLUMN, "common column name %s appears more "
+                                  "than once in left table", col);
+            else if (imdb_schema_col(&rel[k].t->s, col) < 0)
+                bad = imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_COLUMN, "column %s specified in USING clause "
+                                  "does not exist in right table", col);
+            else if (m && m->full)
+                bad = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "USING (%s) after a FULL JOIN's USING of it: the merged column is "
+                                "COALESCE's (a later step): write ON", col);
+            if (bad) return NULL;
+            if (!m) {
+                m = &mg[nm++];
+                m->name = col, m->set = 1ull << lone, m->rep = lone, m->item0 = rel[k].item0, m->full = false;
+            }
+            if (k > 1) snprintf(ex[ln].qual, sizeof ex[ln].qual, "%s", rel[m->rep].name); /* (step 1's: relation 0, the parser's) */
+            m->set |= 1ull << k;
+            if (rel[k].kind == SQL_JOIN_RIGHT) m->rep = k;
+            else if (rel[k].kind == SQL_JOIN_FULL) m->full = true;
+        }
+    }
+    int rc = IMDB_OK; /* every bare reference: the trees' nodes, the items, the simple predicates, GROUP BY's column */
+    for (uint16_t k = 1; !rc && k <= c->nex; k++)
+        if (ex[k].op == EX_COL) rc = chain_bare(st, rel, n, mg, nm, ex[k].qual, ex[k].col, e);
+    for (uint16_t i = 0; !rc && i < c->nitems; i++)
+        if (!c->items[i].expr) rc = chain_bare(st, rel, n, mg, nm, c->items[i].qual, c->items[i].col, e);
+    for (uint16_t i = 0; !rc && i < c->nwhere; i++) rc = chain_bare(st, rel, n, mg, nm, c->where[i].qual, c->where[i].col, e);
+    if (!rc) rc = chain_bare(st, rel, n, mg, nm, c->group_qual, c->group_col, e);
+    return rc ? NULL : c;
 }
 
 static uint64_t g_chain_steps_run;
@@ -10626,25 +10726,17 @@ static int exec_chain(xctx *x, const sql_stmt *st, imdb_result *r, struct xplain
     if (st->for_update) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "FOR UPDATE with a join of three or more relations");
     if (xp && !x->probe) /* EXPLAIN tests no row, and this loop runs its steps before the last: slice 1 refuses it */
         return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "EXPLAIN of a join of three or more relations (a later step)");
-    if (st->star && st->nusing) /* (the two-table path's refusal, its words: step 1's copy carries no star to reach it) */
+    bool usng = st->nusing != 0; /* N (s93): a USING at any step */
+    for (uint8_t i = 0; !usng && i < st->njstep; i++) usng = st->jstep[i].nusing != 0;
+    if (st->star && usng) /* (the two-table path's refusal, its words: * of a USING join lists its merged columns first) */
         return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "SELECT * with USING: name the columns (the merged column of * is a later step)");
-    const char *bad = NULL; /* every bare reference: the trees' nodes, the items, the simple predicates, GROUP BY's */
-    for (uint16_t k = 1; st->nusing && !bad && k <= st->nex; k++)
-        if (st->ex[k].op == EX_COL && chain_bare_using(st, st->ex[k].qual, st->ex[k].col)) bad = st->ex[k].col;
-    for (uint16_t i = 0; st->nusing && !bad && i < st->nitems; i++)
-        if (chain_bare_using(st, st->items[i].qual, st->items[i].col)) bad = st->items[i].col;
-    for (uint16_t i = 0; st->nusing && !bad && i < st->nwhere; i++)
-        if (chain_bare_using(st, st->where[i].qual, st->where[i].col)) bad = st->where[i].col;
-    if (st->nusing && !bad && chain_bare_using(st, st->group_qual, st->group_col)) bad = st->group_col;
-    if (bad)
-        return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_AMBIGUOUS_COLUMN, "USING (%s) in a join of three or more relations: "
-                           "qualify %s by one of its two tables", bad, bad);
     chain_rel *rel = xalloc(x, (size_t)n * sizeof *rel, e);
     if (!rel) return e->code;
     for (uint8_t i = 0; i < n; i++) {
         chain_rel *c = &rel[i];
         if (i == 0) c->table = st->table, c->alias = st->alias;
-        else if (i == 1) c->table = st->table2, c->alias = st->alias2, c->kind = st->join_kind, c->on_ex = st->on_ex, c->item0 = st->join_comma ? 1 : 0;
+        else if (i == 1) c->table = st->table2, c->alias = st->alias2, c->kind = st->join_kind,
+                         c->on_ex = st->nusing ? st->using_on : st->on_ex, c->item0 = st->join_comma ? 1 : 0;
         else {
             const sql_jstep *js = &st->jstep[i - 2];
             c->table = js->table, c->alias = js->alias, c->kind = js->kind, c->on_ex = js->on_ex, c->item0 = js->item0;
@@ -10655,6 +10747,8 @@ static int exec_chain(xctx *x, const sql_stmt *st, imdb_result *r, struct xplain
                 return imdb_fail(e, IMDB_ERR_INVALID, "two relations of the FROM are named %s: give one an alias (AS)", c->name);
         if (read_table(x, st, c->table, &c->t, e)) return e->code;
     }
+    /* N (s93): its USINGs resolved over the relations as read (chain_using): the statement from here is that copy */
+    if (usng && !(st = chain_using(x, st, rel, n, e))) return e->code;
     /* the fold rule (decision 7, NWAY.md 18): a JOIN after a comma reads its comma item's relations alone (PostgreSQL's) */
     for (uint8_t i = 2; i < n; i++) {
         uint64_t m = 0;
@@ -10719,6 +10813,10 @@ static int exec_chain(xctx *x, const sql_stmt *st, imdb_result *r, struct xplain
             w->join_kind = rel[k].kind;
             w->join_left = rel[k].kind == SQL_JOIN_LEFT;
             w->on_ex = rel[k].on_ex;
+            w->on_qual[0][0] = w->on_qual[1][0] = w->on_col[0][0] = w->on_col[1][0] = 0;
+            w->nusing = 0;
+        } else if (st->nusing) { /* N (s93): the first step's USING as its ON tree (the parser's), as every later step's */
+            w->on_ex = st->using_on;
             w->on_qual[0][0] = w->on_qual[1][0] = w->on_col[0][0] = w->on_col[1][0] = 0;
             w->nusing = 0;
         }
@@ -11074,7 +11172,8 @@ static int ret_prepare(xctx *x, const sql_stmt *st, imdb_table *t, imdb_table *u
     if (res_cols(r, n)) return imdb_fail(e, IMDB_ERR_NOMEM, "a result's columns");
     for (uint16_t i = 0; i < n; i++) {
         char nm[sizeof r->names[0]];
-        if (st->star) snprintf(nm, sizeof nm, "%s", i < nt ? t->s.cols[i].name : u->s.cols[i - nt].name);
+        if (st->star) /* N (s93): several FROM tables: each column by its origin's name */
+            snprintf(nm, sizeof nm, "%s", i < nt ? t->s.cols[i].name : chain_of(u) ? chain_of(u)->col[i - nt] : u->s.cols[i - nt].name);
         else item_name(x, &st->items[i], nm, sizeof nm);
         res_name(r, i, nm);
     }
@@ -12043,17 +12142,63 @@ static int cmp_pkrow(const void *a, const void *b, void *arg)
  * name (PostgreSQL takes one of them, which one unspecified); DELETE removes it once. The writes, RETURNING's rows
  * with them, go in t's key order whichever plan the join took */
 static int fk_delete(xctx *x, imdb_table *t, uint64_t vid, imdb_err *e); /* F2b-2 */
+
+/* N (s93): UPDATE t ... FROM u, v, ... and DELETE FROM t USING u, v, ...: the source a FROM of three or more relations
+ * (join_source: t, u, v after commas, the WHERE the chain's conjuncts), its rows t's columns then u's, v's, ...; the write's
+ * scope t beside one row set of the FROM's tables (a chain_table: their columns in order, each named by its origin, so
+ * join_col resolves u.c and a bare c as a chain step's side does: a name two relations hold is ambiguous) */
+static imdb_table *write_from(xctx *x, const sql_stmt *st, const char *what, imdb_err *e)
+{
+    const sql_stmt *src = st->src;
+    chain_table *ct = xalloc(x, sizeof *ct, e);
+    if (!ct) return NULL;
+    imdb_schema *s = &ct->t.s;
+    snprintf(s->name, sizeof s->name, "\x01" "from");
+    s->npk = 0;
+    s->subject = -1;
+    for (uint8_t j = 0; j <= src->njstep; j++) {
+        const char *tn = j ? src->jstep[j - 1].table : st->table2, *al = j ? src->jstep[j - 1].alias : st->alias2;
+        const imdb_table *ut = imdb_table_by_name(x->db, tn); /* (the caller found each) */
+        for (uint16_t c = 0; ut && c < ut->s.ncols; c++) {
+            if (s->ncols >= IMDB_MAX_COLS) {
+                imdb_fail(e, IMDB_ERR_LIMIT, "%s reads at most %u columns of its tables", what, IMDB_MAX_COLS);
+                return NULL;
+            }
+            uint16_t o = s->ncols++;
+            s->cols[o] = ut->s.cols[c];
+            s->cols[o].flags = IMDB_COL_NULLABLE;
+            snprintf(s->cols[o].name, sizeof s->cols[o].name, "\x1f%u", (unsigned)o);
+            snprintf(ct->rel[o], sizeof ct->rel[o], "%s", al[0] ? al : tn);
+            snprintf(ct->col[o], sizeof ct->col[o], "%s", ut->s.cols[c].name);
+        }
+    }
+    return &ct->t;
+}
+
 static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r, xplain *xp, imdb_err *e)
 {
     /* upd: an UPDATE's (st->kind is EXPLAIN's under EXPLAIN) */
     const char *what = upd ? "UPDATE ... FROM" : "DELETE ... USING";
     if (xp && !x->dpar) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "EXPLAIN of %s: a later step", what);
-    imdb_table *t = imdb_table_by_name(x->db, st->table), *u = imdb_table_by_name(x->db, st->table2);
+    imdb_table *t = imdb_table_by_name(x->db, st->table), *u = NULL;
     if (!t) return no_table(x, st->table, e); /* P2 S7: a view says so */
-    if (!u && imdb_view_by_name(x->db, st->table2)) /* P2 S7: its rows bound as a table's here */
-        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "%s a view: a later step (name a table)", what);
-    if (!u) return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_TABLE, "no table %s", st->table2);
+    const sql_stmt *src = st->src;
+    for (uint8_t j = 0; j <= src->njstep; j++) { /* N (s93): FROM u, v, ...: each a table */
+        const char *tn = j ? src->jstep[j - 1].table : st->table2;
+        imdb_table *ut = imdb_table_by_name(x->db, tn);
+        const imdb_view *v = ut ? NULL : imdb_view_by_name(x->db, tn);
+        if (!ut && !v) return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_TABLE, "no table %s", tn);
+        /* N (s93): Gate B before SET and RETURNING bind over its columns (their names would otherwise answer a role that
+         * may not read it); the source's read_table gates it again. PostgreSQL's order: 42P01, then 42501 */
+        if (gate_read(x, st, ut ? IMDB_OBJ_TABLE : IMDB_OBJ_VIEW, ut ? ut->s.id : v->id, tn, e)) return e->code;
+        if (!ut) /* P2 S7: its rows bound as a table's here */
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "%s a view: a later step (name a table)", what);
+        if (!j) u = ut;
+    }
+    if (src->njstep && !(u = write_from(x, st, what, e))) return e->code;
     uint16_t nt = t->s.ncols, nu = u->s.ncols;
+    if ((unsigned)nt + nu > IMDB_MAX_COLS && src->njstep)
+        return imdb_fail(e, IMDB_ERR_LIMIT, "a join reads at most %u columns of its tables", IMDB_MAX_COLS);
     if ((unsigned)nt + nu > IMDB_MAX_COLS)
         return imdb_fail(e, IMDB_ERR_LIMIT, "a join reads at most %u columns of its two tables", IMDB_MAX_COLS);
     int cols[IMDB_MAX_COLS];
@@ -12103,7 +12248,8 @@ static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r
         if (n && !pkrow_keys(&pr[n - 1], &pr[i], &pc)) {
             if (upd)
                 rc = imdb_fail(e, IMDB_ERR_INVALID, "UPDATE ... FROM matched a row of %s with two rows of %s: it changes "
-                                                    "each row once (narrow the WHERE)", t->s.name, u->s.name);
+                                                    "each row once (narrow the WHERE)", t->s.name,
+                               chain_of(u) ? "its FROM's tables" : u->s.name); /* N (s93): several */
             continue;
         }
         pr[n++] = pr[i];
@@ -12372,6 +12518,86 @@ static int exec_delete(xctx *x, const sql_stmt *st, imdb_result *r, xplain *xp, 
     if (!rc) snprintf(r->path, sizeof r->path, "%s", x->vpath); /* P1 Q1: how the rows were found */
     if (!rc && st->returning) rc = res_finish(r, e); /* P2 S8 */
     return rc;
+}
+
+/* s94: TRUNCATE [TABLE] a, b, ... (design.md §5, TRUNCATE; parse_truncate): every row of each listed table that the
+ * statement's view sees deleted by the engine's row delete (op 3 each, format 1's: an older binary, a replica, VERIFY and
+ * the auditor take it as DELETEs), in the statement's transaction (one commit outside a block; rolled back with one), so it
+ * costs a delete a row where PostgreSQL's swaps the files. Every name is resolved, and the FOREIGN KEY rule asked, before
+ * the first row goes, in PostgreSQL 14's order: a name no table holds 42P01, another relation's 42809 ("v" is not a table),
+ * then the target's gate (a role's write is a superuser's at Gate A already: gate_write_rel's default closed behind it);
+ * a name twice truncated once. A table a FOREIGN KEY of an unlisted live table references is refused (0A000, PostgreSQL's
+ * words, by the constraint, rows or none); tables of the list referencing each other, and a self-reference, are taken. No
+ * ON DELETE action runs (imdb_delete, never fk_delete: PostgreSQL's TRUNCATE fires no ON DELETE trigger, its FOREIGN KEYs'
+ * actions among them), and the statement's end's FK
+ * check (imdb_fk_check) holds: every table referencing a listed one is listed, so a row it still sees referencing a deleted
+ * key is gone too, and a child committed after its snapshot is CONFLICT there. The rows come as a DELETE's (select_vids:
+ * the view's rows, SERIALIZABLE's read noted, the work limit, cross_check), each table's within the transaction's room or
+ * refused before its first delete (the limit's own, said for a TRUNCATE) */
+static int exec_truncate(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e)
+{
+    imdb_db *db = x->db;
+    uint8_t n = st->dnames ? st->ndrop : 1, k = 0;
+    imdb_table *t[IMDB_MAX_DROP_NAMES];
+    for (uint8_t i = 0; i < n; i++) {
+        const char *nm = drop_name(st, i);
+        imdb_table *ti = imdb_table_by_name(db, nm);
+        if (!ti) {
+            const char *dot = strchr(nm, '.'); /* information_schema.v or pg_catalog.v (trunc_name): a catalog view's, or none */
+            const char *o = dot ? NULL : other_rel(db, nm, "table");
+            if (dot && imdb_info_find(nm))
+                return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_WRONG_OBJECT_TYPE, "\"%s\" is not a table (%s is a catalog "
+                                   "view: read only)", dot + 1, nm);
+            if (o)
+                return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_WRONG_OBJECT_TYPE, "\"%s\" is not a table (it is %s %s: "
+                                   "TRUNCATE empties tables)", nm, o[0] == 'I' ? "an" : "a",
+                                   o[0] == 'V' ? "view" : o[0] == 'S' ? "sequence" : "index");
+            return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_TABLE, "no table %s", nm);
+        }
+        if (gate_write_rel(x, st, nm, e)) return e->code; /* N1e: Gate C, each target (CLAUDE.md's rule) */
+        bool dup = false;
+        for (uint8_t j = 0; j < k; j++) dup |= t[j] == ti;
+        if (!dup) t[k++] = ti;
+    }
+    /* PostgreSQL's heap_truncate_check_FKs: a listed table referenced by an unlisted live table's FOREIGN KEY, whatever its
+     * rows (the constraint decides, as PostgreSQL's does); DETAIL and HINT in the one message (imagedb's errors carry one) */
+    for (uint32_t ci = 0; ci < db->nt; ci++) {
+        const imdb_table *c = db->t[ci];
+        if (!c || c->dropped_at) continue;
+        bool listed = false;
+        for (uint8_t j = 0; j < k && !listed; j++) listed = t[j] == c;
+        for (uint16_t f = 0; !listed && f < c->hist.nfk; f++)
+            for (uint8_t j = 0; j < k; j++)
+                if (c->hist.fk[f].parent == t[j]->s.id)
+                    return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "cannot truncate a table referenced in a foreign key constraint: "
+                                     "Table \"%s\" references \"%s\". Truncate table \"%s\" at the same time (imagedb has no "
+                                     "TRUNCATE ... CASCADE)", c->s.name, t[j]->s.name, c->s.name);
+    }
+    const char *names[IMDB_MAX_DROP_NAMES]; /* the status in the written order, a name twice once */
+    for (uint8_t i = 0; i < k; i++) names[i] = t[i]->s.name;
+    int rc = IMDB_OK;
+    for (uint8_t i = 0; i < k && !rc; i++) {
+        uint64_t *vids = NULL, nv = 0;
+        wceil_set(x); /* P2 S8: the rows it selects, under the statement's ceiling as a DELETE's */
+        rc = select_vids(x, st, t[i], false, &vids, &nv, NULL, e); /* (nwhere 0: every row the view sees) */
+        wceil_lift(x);
+        if (rc) break;
+        if ((uint64_t)db->ntx + nv > db->lim_txn_ops) { /* the transaction's own limit, met before its first delete */
+            imdb_free(vids);
+            rc = imdb_fail(e, IMDB_ERR_LIMIT, "TRUNCATE %s: its %llu rows pass the transaction's room (%u operations, %u "
+                           "used): a TRUNCATE deletes and logs each row, in one commit; delete them in parts (DELETE ... "
+                           "WHERE)", t[i]->s.name, (unsigned long long)nv, db->lim_txn_ops, db->ntx);
+            break;
+        }
+        for (uint64_t v = 0; v < nv && !rc; v++)
+            if (!(rc = xtick(x, 64, e))) rc = imdb_delete(db, t[i], vids[v], e); /* no action: fk_delete's never */
+        imdb_free(vids);
+        if (rc == IMDB_ERR_LIMIT) /* the memory budget, or another bound the delete met: said for a TRUNCATE (L1: kept) */
+            imdb_err_rewrite(e, "TRUNCATE %s: %s (a TRUNCATE deletes and logs each row, in one commit)", t[i]->s.name, e->msg);
+    }
+    if (rc) return rc;
+    drop_status(r, "TRUNCATE TABLE", names, k); /* (no count: PostgreSQL's tag has none) */
+    return IMDB_OK;
 }
 
 /* EXPLAIN (P1 Q1): the explained statement's own executor, stopped at its plan (xp), then the plan's rows */
@@ -13028,7 +13254,9 @@ static bool is_write(uint8_t k)
            k == ST_CREATE_VIEW || k == ST_DROP_VIEW || /* P2 S7 */
            k == ST_CREATE_SEQUENCE || k == ST_DROP_SEQUENCE || /* F2a-2 */
            k == ST_CREATE_TYPE || k == ST_ALTER_TYPE || k == ST_DROP_TYPE || /* F3g */
-           k == ST_CREATE_ROLE || k == ST_ALTER_ROLE || k == ST_DROP_ROLE || k == ST_GRANT || k == ST_REVOKE; /* L */
+           k == ST_CREATE_ROLE || k == ST_ALTER_ROLE || k == ST_DROP_ROLE || k == ST_GRANT || k == ST_REVOKE || /* L */
+           k == ST_TRUNCATE; /* s94: its deletes the statement's transaction's, as a DELETE's (a replica's and a read-only
+                              * open's refusal: imdb_begin's, imdb_txn_enter's) */
 }
 
 /* A read statement's workspace (P0 R2): what SET statement_memory says, else a quarter of the memory budget, at most
@@ -13041,6 +13269,7 @@ static int stmt_class(int kind)
     switch (kind) {
     case ST_SELECT: return IMDB_SC_READ;
     case ST_INSERT: case ST_UPDATE: case ST_DELETE: case ST_COPY_FROM: return IMDB_SC_WRITE;
+    case ST_TRUNCATE: return IMDB_SC_WRITE; /* s94: row deletes (PostgreSQL counts it DDL; here it changes no catalog) */
     case ST_COPY_TO: return IMDB_SC_READ; /* P2 S10 */
     case ST_BEGIN: case ST_COMMIT: case ST_ROLLBACK: case ST_SAVEPOINT: case ST_ROLLBACK_TO: case ST_RELEASE:
     case ST_SET_TXN: return IMDB_SC_TXN;
@@ -13434,6 +13663,7 @@ const char *imdb_stmt_verb(int kind)
     case ST_DROP_ROLE: return "DROP ROLE";
     case ST_GRANT: return "GRANT";
     case ST_REVOKE: return "REVOKE";
+    case ST_TRUNCATE: return "TRUNCATE TABLE"; /* s94: PostgreSQL's tag (no count: pgfe_tag prints the verb alone) */
     default: return NULL;
     }
 }
@@ -13920,6 +14150,7 @@ static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char
     case ST_COPY_TO: rc = exec_copy_to(&x, st, r, e); break;
     case ST_UPDATE: rc = exec_update(&x, st, r, NULL, e); break;
     case ST_DELETE: rc = exec_delete(&x, st, r, NULL, e); break;
+    case ST_TRUNCATE: rc = exec_truncate(&x, st, r, e); break; /* s94 */
     case ST_SELECT: rc = exec_select(&x, st, r, NULL, e); break;
     case ST_EXPLAIN: rc = exec_explain(&x, st, r, e); break;
     case ST_PREPARE: rc = exec_prepare(ss, st, sql, r, e); break; /* P2 S9 */

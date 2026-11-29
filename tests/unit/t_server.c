@@ -7443,6 +7443,12 @@ static void t_server_pg_errors(void)
         {"DROP TABLE du, nosuch", "42P01"},
         {"UPDATE p SET n = NULL WHERE id = 1", "23502"},
         {"SELEC 1", "42601"},
+        {"TRUNCATE nosuch", "42P01"}, /* s94: TRUNCATE's names and its FOREIGN KEY rule (ch references p) */
+        {"TRUNCATE du, nosuch", "42P01"},
+        {"TRUNCATE pv", "42809"},
+        {"TRUNCATE sq", "42809"},
+        {"TRUNCATE information_schema.tables", "42809"},
+        {"TRUNCATE p", "0A000"},
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
@@ -7461,6 +7467,17 @@ static void t_server_pg_errors(void)
     PGQ(&c, "INSERT INTO p (id) VALUES (1)", "E[23505] Z[E]");
     PGQ(&c, "SELECT 1", "E[25P02] Z[E]");
     PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* s94: TRUNCATE's tag (no count), in a block and out; refused in a READ ONLY one (25006) before its name */
+    PGQ(&c, "BEGIN READ ONLY", "C[BEGIN] Z[T]");
+    PGQ(&c, "TRUNCATE nosuch", "E[25006] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, "TRUNCATE TABLE du", "C[TRUNCATE TABLE] Z[T]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    PGQ(&c, "TRUNCATE ONLY du *", "E[42601] Z[I]");
+    PGQ(&c, "TRUNCATE du RESTART IDENTITY", "E[0A000] Z[I]");
+    PGQ(&c, "TRUNCATE du", "C[TRUNCATE TABLE] Z[I]");
+    PGQ(&c, "SELECT COUNT(*) FROM du", "T[count:20] D[0] C[SELECT 1] Z[I]");
     static const uint32_t o0[1] = {0}; /* the extended protocol's ERROR carries it too */
     px_parse(c.fd, "", "INSERT INTO p (id) VALUES ($1)", 1, o0);
     const char *v1[1] = {"1"};

@@ -792,6 +792,13 @@ WCOLS=$(i=1; while [ $i -lt 40 ]; do printf ', c%d INT64' $i; i=$((i + 1)); done
 "$FORGE" view-lie "$PV" wide
 must_fail "joins tables of more than 64 columns together" "$BIN" verify "$PV"
 must_fail "view lie_wide: its text does not bind" "$AUD" verify "$PV"
+# N (s93): VK, the same join inside EXISTS: the auditor binds an EXISTS in its dependency pass alone, where its width rule
+# had not reached (D41's unverified item, real); the engine's re-bind refuses it at any depth
+PK=$WORK/view-wide-exists; make_vdb "$PK"
+"$BIN" sql "$PK" --nosync -c "CREATE TABLE w (id INT64 PRIMARY KEY$WCOLS);" >/dev/null
+"$FORGE" view-lie "$PK" wide-exists
+must_fail "joins tables of more than 64 columns together" "$BIN" verify "$PK"
+must_fail "view lie_wide_exists: its text does not bind" "$AUD" verify "$PK"
 # an honest view over exactly 64 columns (a table of 40 with 6 dropped joined to one of 30): taken by the engine, its replay,
 # VERIFY and the auditor, which counts the live columns at the view's commit as the engine does
 PH=$WORK/view-wide64; make_db "$PH"
@@ -804,7 +811,7 @@ C30=$(i=1; while [ $i -lt 30 ]; do printf ', d%d INT64' $i; i=$((i + 1)); done)
 "$BIN" verify "$PH" >/dev/null 2>&1 || fail "VERIFY refused an honest view over 64 columns"
 "$AUD" verify "$PH" >/dev/null 2>&1 || fail "the auditor refused an honest view over 64 columns (its count differs from the engine's)"
 echo "   VJ (N slice 2a) a signed CREATE VIEW joining tables of more than 64 columns together: the engine's re-bind and the
-   auditor's binder refuse it (format 1's binders read 64)"
+   auditor's binder refuse it (format 1's binders read 64); VK (N, s93) the same join inside EXISTS: both refuse it"
 for kind in catalog public bare; do
   PV=$WORK/view-$kind; make_vdb "$PV"
   "$FORGE" view-lie "$PV" "$kind"

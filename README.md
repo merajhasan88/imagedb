@@ -162,6 +162,21 @@ failure part way (a full disk) says which drops committed (at least: when a comm
 stops and that drop may be in the log too; a reopen shows it). PostgreSQL's is one transaction; imagedb's will be one
 with a later format step.
 
+`TRUNCATE [TABLE] [ONLY] t [*] [, ...] [CONTINUE IDENTITY] [RESTRICT]` deletes every row of each listed table (64 at
+most) that the statement sees, as one DELETE of all of them: the rows' deletes in the statement's transaction (one
+commit outside a block, rolled back with one), AS OF before it still reading them, a replica and the auditor taking
+them as deletes. Its cost is a delete a row, so tables past the transaction's room (1,048,576 rows at the default) are
+refused, nothing of the statement kept (delete them in parts); PostgreSQL's TRUNCATE is O(1). It is MVCC: a row another
+session committed after the statement's snapshot is not seen and stays, where PostgreSQL's lock would wait for it.
+Names answer as PostgreSQL 14's (`no table t`, 42P01; `"v" is not a table` for a view, a sequence, an index or a catalog
+view, 42809); ONLY and `*` name the table itself (imagedb has no inheritance); a name twice is truncated once. A table
+that an unlisted table's FOREIGN KEY references is refused, whether or not any row references it (`cannot truncate a
+table referenced in a foreign key constraint: Table "c" references "p"`, 0A000): list the referencing tables too, and
+no ON DELETE action runs (each listed table's rows are deleted as they are). Not in imagedb yet: CASCADE, and RESTART
+IDENTITY (format 1's log takes a sequence's reset beside no row write; CONTINUE IDENTITY is the default, and `setval`
+after the TRUNCATE commits resets a sequence). A superuser's statement for a server session (format 1's privileges have
+no TRUNCATE), refused in a READ ONLY transaction, on a replica and on a read-only open.
+
 **Install.** `make install` puts `imagedb` and `imagedb-audit` in `PREFIX/bin`,
 `libimagedb.a` in `PREFIX/lib` and this README and the licence in
 `PREFIX/share/doc/imagedb` (`PREFIX=/usr/local` by default; `DESTDIR` stages
@@ -867,7 +882,8 @@ only before its first statement.  `SET SESSION CHARACTERISTICS AS TRANSACTION ..
 (`default_transaction_isolation`, `default_transaction_read_only`). A READ ONLY transaction, or an autocommit statement
 while `default_transaction_read_only` is on, refuses every write (error `read-only`, code 17; PostgreSQL's 25006)
 whatever it would touch: INSERT, UPDATE, DELETE and COPY FROM (once a table holds the name, a zero-row one too),
-SELECT ... FOR UPDATE, nextval and setval, every DDL, role and grant statement, ERASE and COMPACT ... PURGE BEFORE;
+TRUNCATE (whatever it names), SELECT ... FOR UPDATE, nextval and setval, every DDL, role and grant statement, ERASE and
+COMPACT ... PURGE BEFORE;
 it runs reads, EXPLAIN, PREPARE (its EXECUTE of a write refused), CHECKPOINT, COMPACT and VERIFY. DEFERRABLE is
 refused where it would bind (a SERIALIZABLE READ ONLY transaction: imagedb has no wait for a safe snapshot) and
 as a session default.
@@ -1042,7 +1058,8 @@ it (joins, subqueries, derived tables, WITH, set operations, COPY TO, SHOW HISTO
 reader's rights), a CTE nothing reads and a branch no row reaches included; FOR UPDATE needs UPDATE too; a write
 needs INSERT, UPDATE or DELETE on its target (COPY FROM: INSERT, checked before the data is asked for) and SELECT on
 it too when it can read a column of it (a WHERE, RETURNING, a FROM or USING, an expression in SET, ON CONFLICT). A
-role holds its groups' privileges too (memberships, transitively; SUPERUSER never). DDL, the role statements, GRANT
+role holds its groups' privileges too (memberships, transitively; SUPERUSER never). DDL, TRUNCATE (PostgreSQL's
+TRUNCATE privilege is a later format step's), the role statements, GRANT
 and REVOKE, ERASE, CHECKPOINT, COMPACT, VERIFY, ALTER ... RETENTION, nextval and the other sequence functions (an
 IDENTITY's or a SERIAL's value in an INSERT aside), SHOW ROLES, SHOW TRANSACTIONS and the database-wide SHOWs are a
 superuser's; SHOW GRANTS shows a role its own; SHOW TABLES and SHOW RETENTION give counts and history only for the
@@ -1339,9 +1356,12 @@ SELECT c.id FROM customers AS c LEFT JOIN orders AS o ON c.id = o.cust WHERE o.i
   a.id = 5` joins one row of a. Each step is the two-table join above, its own plan and cross_check's; the rows of the
   steps before the last are held in memory (the statement's memory limit counts them), carrying only the columns the
   statement reads (at most 64); each step reads at most 64 of its two sides' columns. A column two relations hold is
-  qualified, a USING column too. Not yet: USING past the second relation, LATERAL, EXPLAIN of such a join, a view of three
+  qualified. USING works at every step, as PostgreSQL's: its left column is the one column an earlier USING merged, or
+  the one relation of its comma item holding the name (none, or two, is refused); a bare USING column is the merged one
+  (the left relation's after INNER and LEFT, the right's after RIGHT). Not yet: a FULL JOIN's merged column (COALESCE's)
+  named bare or used again, `SELECT *` with USING, LATERAL, EXPLAIN of such a join, a view of three
   or more relations or of a join past 64 columns (format 1's binders read two relations of 64), UPDATE ... FROM and
-  DELETE ... USING of more than one other table or of tables past 64 columns together.
+  DELETE ... USING of tables past 64 columns together.
 - Both tables are read at one snapshot (AS OF too). Each uses its own index or
   scan for its own WHERE predicates; a predicate on a table a join NULL-extends (LEFT's second,
   RIGHT's first, FULL's both) applies after the join, so the third query lists the customers
@@ -1610,8 +1630,12 @@ DELETE FROM sessions USING users WHERE users.id = sessions.user_id AND users.ban
   match is refused (PostgreSQL would take one of them, which one unspecified);
   DELETE removes it once. RETURNING reads both rows too, as PostgreSQL's does
   (`*` is t's columns then u's; a name in both must be qualified). The rows
-  are written, and RETURNING's rows come, in t's key order. Not yet: a
-  nested SELECT or more than one table after FROM or USING, EXPLAIN of either.
+  are written, and RETURNING's rows come, in t's key order. Several tables
+  after FROM or USING (`FROM u, v WHERE ...`) join t with each, the WHERE
+  applying at the first step holding every table it names, as a FROM of
+  three or more relations does (64 columns at most together); `*` is then
+  t's columns, then each table's in order. Not yet: a nested SELECT after
+  FROM or USING, EXPLAIN of either.
 - RETURNING, WITH and ON are reserved words; a SELECT item that is
   NULL is a TEXT NULL, with FROM or without.
 

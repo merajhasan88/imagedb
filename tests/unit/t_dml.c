@@ -710,7 +710,7 @@ static void t_dml_update_from(void)
     EXPECT("UPDATE t SET id = 1 FROM u WHERE u.tid = t.id", "ERR UPDATE cannot change the primary key");
     EXPECT("UPDATE t SET v = 1 FROM t WHERE t.id = 1", "ERR UPDATE ... FROM t again: name it with AS");
     EXPECT("UPDATE t SET v = 1 FROM (SELECT 1) AS q", "ERR UPDATE ... FROM a nested SELECT: a later step");
-    EXPECT("DELETE FROM t USING u, t AS b", "ERR DELETE ... USING one table (more: a later step)");
+    EXPECT("DELETE FROM t USING u, (SELECT 1) AS q", "ERR DELETE ... USING a nested SELECT: a later step"); /* N (s93) */
     EXPECT("UPDATE t SET v = 1 FROM nosuch WHERE 1 = 1", "ERR no table nosuch");
     EXPECT("EXPLAIN UPDATE t SET v = 1 FROM u WHERE u.tid = t.id", "ERR EXPLAIN of UPDATE ... FROM: a later step");
     EXPECT("EXPLAIN DELETE FROM t USING u WHERE u.tid = t.id", "ERR EXPLAIN of DELETE ... USING: a later step");
@@ -724,6 +724,56 @@ static void t_dml_update_from(void)
     done(db);
 }
 
+/* N (s93): UPDATE ... FROM and DELETE ... USING of several tables (D41 #5): the source a FROM of three or more relations
+ * (its WHERE the chain's conjuncts), SET's values and RETURNING over t beside the FROM's tables, each row written once in
+ * t's key order; every value below by hand from the rows */
+static void t_dml_from_many(void)
+{
+    imdb_db *db = open_fresh();
+    CHECK(db);
+    if (!db) return;
+    CHECK(run("CREATE TABLE t (id INT64 PRIMARY KEY, g INT64, v INT64)") == 0);
+    CHECK(run("CREATE TABLE u (id INT64 PRIMARY KEY, tid INT64, w INT64)") == 0);
+    CHECK(run("CREATE TABLE x (id INT64 PRIMARY KEY, uid INT64, z INT64)") == 0);
+    CHECK(run("INSERT INTO t VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30), (4, 4, 40)") == 0);
+    CHECK(run("INSERT INTO u VALUES (101, 1, 5), (102, 2, 6), (103, 3, 7)") == 0);
+    CHECK(run("INSERT INTO x VALUES (201, 101, 100), (202, 103, 300)") == 0);
+    for (int pass = 0; pass < 2; pass++) { /* in memory, then from the lake (a transaction rolled back each time) */
+        if (pass) CHECK(run("CHECKPOINT") == 0);
+        CHECK(run("BEGIN") == 0);
+        EXPECT("UPDATE t SET v = t.v + u.w + x.z FROM u, x WHERE u.tid = t.id AND x.uid = u.id RETURNING t.id, v",
+               "id,v\n1,115\n3,337\n");
+        EXPECT("SELECT id, v FROM t ORDER BY id", "id,v\n1,115\n2,20\n3,337\n4,40\n");
+        CHECK(run("ROLLBACK") == 0);
+    }
+    /* a bare column one relation holds; RETURNING * names each column by its own table's name */
+    CHECK(run("BEGIN") == 0);
+    EXPECT("UPDATE t SET v = z FROM u, x WHERE u.tid = t.id AND x.uid = u.id", "UPDATE 2"); /* (its status, no rows) */
+    EXPECT("SELECT id, v FROM t ORDER BY id", "id,v\n1,100\n2,20\n3,300\n4,40\n");
+    CHECK(!strcmp(csv("UPDATE t SET g = 0 FROM u, x WHERE u.tid = t.id AND x.uid = u.id AND x.z > 200 RETURNING *"),
+                  "id,g,v,id,tid,w,id,uid,z\n3,0,300,103,3,7,202,103,300\n"));
+    CHECK(run("ROLLBACK") == 0);
+    /* DELETE ... USING: the rows its pairs name, once each */
+    CHECK(run("BEGIN") == 0);
+    EXPECT("DELETE FROM t USING u, x WHERE u.tid = t.id AND x.uid = u.id AND x.z > 200 RETURNING t.id", "id\n3\n");
+    EXPECT("SELECT id FROM t ORDER BY id", "id\n1\n2\n4\n");
+    CHECK(run("ROLLBACK") == 0);
+    /* the refusals, before any row: a name every relation holds; one t row two pairs name; t again; a view; none such */
+    EXPECT("UPDATE t SET v = id FROM u, x WHERE u.tid = t.id AND x.uid = u.id", "ERR column id is in two");
+    EXPECT("UPDATE t SET v = 0 FROM u, x WHERE u.tid = t.id",
+           "ERR UPDATE ... FROM matched a row of t with two rows of its FROM's tables");
+    EXPECT("UPDATE t SET v = 1 FROM u, t WHERE u.tid = t.id", "ERR UPDATE ... FROM t again: name it with AS");
+    CHECK(run("CREATE VIEW vu AS SELECT id, tid FROM u") == 0);
+    EXPECT("UPDATE t SET v = 1 FROM u, vu WHERE u.tid = t.id", "ERR UPDATE ... FROM a view: a later step");
+    EXPECT("DELETE FROM t USING u, nosuch WHERE u.tid = t.id", "ERR no table nosuch");
+    EXPECT("SELECT id, g, v FROM t ORDER BY id", "id,g,v\n1,1,10\n2,2,20\n3,3,30\n4,4,40\n");
+    /* committed, then VERIFY re-derives it */
+    CHECK(run("UPDATE t SET v = t.v + u.w + x.z FROM u, x WHERE u.tid = t.id AND x.uid = u.id") == 0);
+    EXPECT("SELECT id, v FROM t ORDER BY id", "id,v\n1,115\n2,20\n3,337\n4,40\n");
+    CHECK(run("VERIFY") == 0);
+    done(db);
+}
+
 const test_case dml_tests[] = {
     {"dml_insert_forms", t_dml_insert_forms},
     {"dml_insert_rules", t_dml_insert_rules},
@@ -733,5 +783,6 @@ const test_case dml_tests[] = {
     {"dml_upsert", t_dml_upsert},
     {"dml_upsert_concurrent", t_dml_upsert_concurrent},
     {"dml_update_from", t_dml_update_from},
+    {"dml_from_many", t_dml_from_many},
 };
 const size_t dml_ntests = sizeof dml_tests / sizeof dml_tests[0];

@@ -508,7 +508,7 @@ static void t_jkind_chain_rules(void)
     static const struct {
         const char *sql, *words;
     } no[] = {
-        {"SELECT a.id FROM a JOIN b USING (k1) JOIN c USING (k1)", "USING past a FROM's second relation"},
+        {"SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c USING (k1)", "common column name k1 appears more than once in left table"},
         {"SELECT a.id FROM a JOIN b ON a.id = b.id CROSS JOIN LATERAL (SELECT 1) AS l", "LATERAL"},
         {"SELECT a.id FROM a JOIN b ON a.id = b.id JOIN a ON a.id = b.id", "two relations of the FROM are named a"},
         {"SELECT a.id FROM a, b RIGHT JOIN c ON b.k1 = c.k1", "RIGHT JOIN inside a FROM's comma item"},
@@ -745,19 +745,26 @@ static void t_jkind_chain_types(void)
     SOFT(!strcmp(body(ug), body(want)) && !strncmp(want, "id,id,id\n", 9));
     const char *us = csv("SELECT * FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k");
     SOFT(!strncmp(us, "ERR ", 4) && strstr(us, "SELECT * with USING"));
-    const char *ub = csv("SELECT k FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k");
-    SOFT(!strncmp(ub, "ERR ", 4) && strstr(ub, "USING (k) in a join of three or more relations: qualify k"));
-    static const char *const bare[] = {
-        "SELECT ua.id FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k WHERE k = 1",
-        "SELECT COUNT(*) FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k GROUP BY k",
-        "SELECT ua.id FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k ORDER BY k",
-        "SELECT ua.id FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = k",
-        "SELECT ua.id, k + 1 FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k",
+    /* N (s93): a bare USING column is the merged one, ua's at an INNER step: each form against its twin naming ua.k */
+    static const char *const bare[][2] = {
+        {"SELECT k FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k ORDER BY 1",
+         "SELECT ua.k FROM ua JOIN ub ON ua.k = ub.k JOIN uc ON uc.kk = ub.k ORDER BY 1"},
+        {"SELECT ua.id FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k WHERE k = 1 ORDER BY 1",
+         "SELECT ua.id FROM ua JOIN ub ON ua.k = ub.k JOIN uc ON uc.kk = ub.k WHERE ua.k = 1 ORDER BY 1"},
+        {"SELECT k, COUNT(*) FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k GROUP BY k ORDER BY 1",
+         "SELECT ua.k, COUNT(*) FROM ua JOIN ub ON ua.k = ub.k JOIN uc ON uc.kk = ub.k GROUP BY ua.k ORDER BY 1"},
+        {"SELECT ua.id, ub.id FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k ORDER BY k, 1, 2",
+         "SELECT ua.id, ub.id FROM ua JOIN ub ON ua.k = ub.k JOIN uc ON uc.kk = ub.k ORDER BY ua.k, 1, 2"},
+        {"SELECT ua.id, ub.id FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = k ORDER BY 1, 2",
+         "SELECT ua.id, ub.id FROM ua JOIN ub ON ua.k = ub.k JOIN uc ON uc.kk = ua.k ORDER BY 1, 2"},
+        {"SELECT ua.id, k + 1 FROM ua JOIN ub USING (k) JOIN uc ON uc.kk = ub.k ORDER BY 1, 2",
+         "SELECT ua.id, ua.k + 1 FROM ua JOIN ub ON ua.k = ub.k JOIN uc ON uc.kk = ub.k ORDER BY 1, 2"},
     };
     for (size_t i = 0; i < sizeof bare / sizeof *bare; i++) {
-        const char *g = csv(bare[i]);
-        bool ok = !strncmp(g, "ERR ", 4) && strstr(g, "USING (k) in a join of three or more relations");
-        if (!ok) fprintf(stderr, "    bare %zu: %.200s\n", i, g);
+        snprintf(want, sizeof want, "%s", csv(bare[i][1]));
+        const char *g = csv(bare[i][0]);
+        bool ok = strncmp(want, "ERR", 3) && strchr(body(want), '\n') && !strcmp(body(g), body(want));
+        if (!ok) fprintf(stderr, "    bare %zu: %.200s\n    its twin: %.200s\n", i, g, want);
         SOFT(ok);
     }
     snprintf(want, sizeof want, "%s", csv("SELECT ua.k AS k, ua.id FROM ua JOIN ub ON ua.k = ub.k JOIN uc ON uc.kk = ub.k ORDER BY k"));
@@ -1221,6 +1228,145 @@ static void t_jkind_aggregates(void)
     imdb_close(db);
 }
 
+/* N (s93): USING at every step of a chain, against its twin spelled with ON and the merged column's relation named
+ * (PostgreSQL's merged column: the left's at INNER and LEFT, the right's at RIGHT; FULL's COALESCE refused by name), bare
+ * references to it, a comma item's own left side, the refusals in PostgreSQL's words and SQLSTATEs, a prepared statement
+ * resolving again after DDL, and the same answers from the lake */
+static void t_jkind_chain_using(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_open_opts op = {.sync = 0};
+    imdb_db *db = NULL;
+    CHECK(imdb_open(dir, &op, &db, &e) == 0);
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    static char want[1 << 16];
+    SOFT(run("CREATE TABLE ta (id INT64 PRIMARY KEY, k INT64, v TEXT)") == 0);
+    SOFT(run("CREATE TABLE tb (id INT64 PRIMARY KEY, k INT64, w INT64)") == 0);
+    SOFT(run("CREATE TABLE tc (id INT64 PRIMARY KEY, k INT64, u INT64)") == 0);
+    SOFT(run("CREATE TABLE td (id INT64 PRIMARY KEY, kk INT64)") == 0);
+    SOFT(run("INSERT INTO ta VALUES (1, 1, 'p'), (2, 2, 'q'), (3, NULL, 'r'), (4, 4, NULL), (5, 1, 's')") == 0);
+    SOFT(run("INSERT INTO tb VALUES (1, 1, 10), (2, 1, 11), (3, 3, 12), (4, NULL, 13), (6, 4, 14)") == 0);
+    SOFT(run("INSERT INTO tc VALUES (1, 1, 20), (3, 3, 21), (4, 4, 22), (5, NULL, 23), (7, 2, 24)") == 0);
+    SOFT(run("INSERT INTO td VALUES (1, 1), (2, 4), (3, NULL)") == 0);
+    static const char *const twin[][2] = {
+        {"SELECT ta.id, tb.id, tc.id FROM ta JOIN tb USING (k) JOIN tc USING (k) ORDER BY 1, 2, 3",
+         "SELECT ta.id, tb.id, tc.id FROM ta JOIN tb ON ta.k = tb.k JOIN tc ON ta.k = tc.k ORDER BY 1, 2, 3"},
+        {"SELECT ta.id, tb.id, tc.id FROM ta LEFT JOIN tb USING (k) JOIN tc USING (k) ORDER BY 1, 2, 3",
+         "SELECT ta.id, tb.id, tc.id FROM ta LEFT JOIN tb ON ta.k = tb.k JOIN tc ON ta.k = tc.k ORDER BY 1, 2, 3"},
+        {"SELECT ta.id, tb.id, tc.id FROM ta JOIN tb USING (k) LEFT JOIN tc USING (k) ORDER BY 1, 2, 3",
+         "SELECT ta.id, tb.id, tc.id FROM ta JOIN tb ON ta.k = tb.k LEFT JOIN tc ON ta.k = tc.k ORDER BY 1, 2, 3"},
+        {"SELECT ta.id, tb.id, tc.id FROM ta RIGHT JOIN tb USING (k) JOIN tc USING (k) ORDER BY 1, 2, 3",
+         "SELECT ta.id, tb.id, tc.id FROM ta RIGHT JOIN tb ON ta.k = tb.k JOIN tc ON tb.k = tc.k ORDER BY 1, 2, 3"},
+        {"SELECT ta.id, tb.id, tc.id FROM ta JOIN tb USING (k) RIGHT JOIN tc USING (k) ORDER BY 1, 2, 3",
+         "SELECT ta.id, tb.id, tc.id FROM ta JOIN tb ON ta.k = tb.k RIGHT JOIN tc ON ta.k = tc.k ORDER BY 1, 2, 3"},
+        {"SELECT ta.id, tb.id, tc.id FROM ta JOIN tb USING (k, id) JOIN tc USING (id) ORDER BY 1, 2, 3",
+         "SELECT ta.id, tb.id, tc.id FROM ta JOIN tb ON ta.k = tb.k AND ta.id = tb.id JOIN tc ON ta.id = tc.id ORDER BY 1, 2, 3"},
+        /* the left a relation joined by ON that alone holds k */
+        {"SELECT ta.id, td.id, tb.id FROM ta JOIN td ON td.kk = ta.k JOIN tb USING (k) ORDER BY 1, 2, 3",
+         "SELECT ta.id, td.id, tb.id FROM ta JOIN td ON td.kk = ta.k JOIN tb ON ta.k = tb.k ORDER BY 1, 2, 3"},
+        /* a comma item's JOIN: its left the item's own relations (tb), never ta */
+        {"SELECT ta.id, tb.id, tc.id FROM ta, tb JOIN tc USING (k) ORDER BY 1, 2, 3",
+         "SELECT ta.id, tb.id, tc.id FROM ta, tb JOIN tc ON tb.k = tc.k ORDER BY 1, 2, 3"},
+        /* bare references: the merged column's relation */
+        {"SELECT k, ta.id, tc.id FROM ta JOIN tb USING (k) JOIN tc USING (k) WHERE k > 1 ORDER BY k, 2, 3",
+         "SELECT ta.k, ta.id, tc.id FROM ta JOIN tb ON ta.k = tb.k JOIN tc ON ta.k = tc.k WHERE ta.k > 1 ORDER BY ta.k, 2, 3"},
+        {"SELECT k, ta.id FROM ta LEFT JOIN tb USING (k) LEFT JOIN tc USING (k) ORDER BY 2, 1",
+         "SELECT ta.k, ta.id FROM ta LEFT JOIN tb ON ta.k = tb.k LEFT JOIN tc ON ta.k = tc.k ORDER BY 2, 1"},
+        {"SELECT k, tb.id FROM ta RIGHT JOIN tb USING (k) JOIN td ON td.kk = tb.k ORDER BY 2, 1",
+         "SELECT tb.k, tb.id FROM ta RIGHT JOIN tb ON ta.k = tb.k JOIN td ON td.kk = tb.k ORDER BY 2, 1"},
+        {"SELECT k, COUNT(*), SUM(u) FROM ta JOIN tb USING (k) JOIN tc USING (k) GROUP BY k ORDER BY 1",
+         "SELECT ta.k, COUNT(*), SUM(u) FROM ta JOIN tb ON ta.k = tb.k JOIN tc ON ta.k = tc.k GROUP BY ta.k ORDER BY 1"},
+        {"SELECT ta.id, td.id FROM ta JOIN tb USING (k) JOIN td ON td.kk = k ORDER BY 1, 2",
+         "SELECT ta.id, td.id FROM ta JOIN tb ON ta.k = tb.k JOIN td ON td.kk = ta.k ORDER BY 1, 2"},
+        /* two relations: format 1's USING (k, k), its key pair twice, answers as USING (k) (a stored view may hold one) */
+        {"SELECT ta.id, tb.id FROM ta JOIN tb USING (k, k) ORDER BY 1, 2", "SELECT ta.id, tb.id FROM ta JOIN tb USING (k) ORDER BY 1, 2"},
+        /* an output alias of the merged name's: ORDER BY k is the item (tc.u), never the column */
+        {"SELECT tc.u AS k, ta.id FROM ta JOIN tb USING (k) JOIN tc USING (k) ORDER BY k, 2",
+         "SELECT tc.u AS k, ta.id FROM ta JOIN tb ON ta.k = tb.k JOIN tc ON ta.k = tc.k ORDER BY k, 2"},
+    };
+    /* the forms a bare merged name reaches beyond the plain ones (the 17:13 review): a window's keys, a correlated
+     * subquery naming the outer merged column, DISTINCT, GROUP BY of two keys; a refusal here would be acceptable, an
+     * answer other than the twin's is the bug */
+    static const char *const twin2[][2] = {
+        {"SELECT ta.id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY tc.id) AS r FROM ta JOIN tb USING (k) JOIN tc USING (k) "
+         "ORDER BY 1, 2",
+         "SELECT ta.id, ROW_NUMBER() OVER (PARTITION BY ta.k ORDER BY tc.id) AS r FROM ta JOIN tb ON ta.k = tb.k JOIN tc ON "
+         "ta.k = tc.k ORDER BY 1, 2"},
+        {"SELECT ta.id, (SELECT COUNT(*) FROM td WHERE td.kk = k) FROM ta JOIN tb USING (k) JOIN tc USING (k) ORDER BY 1, 2",
+         "SELECT ta.id, (SELECT COUNT(*) FROM td WHERE td.kk = ta.k) FROM ta JOIN tb ON ta.k = tb.k JOIN tc ON ta.k = tc.k "
+         "ORDER BY 1, 2"},
+        {"SELECT DISTINCT k FROM ta JOIN tb USING (k) JOIN tc USING (k) ORDER BY 1",
+         "SELECT DISTINCT ta.k FROM ta JOIN tb ON ta.k = tb.k JOIN tc ON ta.k = tc.k ORDER BY 1"},
+        {"SELECT k, v, COUNT(*) FROM ta JOIN tb USING (k) JOIN tc USING (k) GROUP BY k, v ORDER BY 1, 2",
+         "SELECT ta.k, v, COUNT(*) FROM ta JOIN tb ON ta.k = tb.k JOIN tc ON ta.k = tc.k GROUP BY ta.k, v ORDER BY 1, 2"},
+    };
+    for (size_t i = 0; i < sizeof twin2 / sizeof *twin2; i++) {
+        snprintf(want, sizeof want, "%s", csv(twin2[i][1]));
+        const char *g = csv(twin2[i][0]);
+        bool ok = strncmp(want, "ERR", 3) && strchr(body(want), '\n') && (!strncmp(g, "ERR ", 4) || !strcmp(body(g), body(want)));
+        if (!ok) fprintf(stderr, "    twin2 %zu: %.300s\n    its twin: %.300s\n", i, g, want);
+        if (!strncmp(g, "ERR ", 4)) fprintf(stderr, "    twin2 %zu refused (taken as acceptable): %.200s\n", i, g);
+        SOFT(ok);
+    }
+    for (int pass = 0; pass < 2; pass++) { /* in memory, then from the lake */
+        if (pass) SOFT(run("CHECKPOINT") == 0);
+        for (size_t i = 0; i < sizeof twin / sizeof *twin; i++) {
+            snprintf(want, sizeof want, "%s", csv(twin[i][1]));
+            const char *g = csv(twin[i][0]);
+            bool ok = strncmp(want, "ERR", 3) && strchr(body(want), '\n') && !strcmp(body(g), body(want));
+            if (!ok) fprintf(stderr, "    pass %d twin %zu: %.300s\n    its twin: %.300s\n", pass, i, g, want);
+            SOFT(ok);
+        }
+    }
+    static const struct {
+        const char *sql, *words;
+        uint8_t cond;
+    } no[] = {
+        {"SELECT ta.id FROM ta JOIN tb ON ta.id = tb.id JOIN tc USING (k)",
+         "common column name k appears more than once in left table", IMDB_COND_AMBIGUOUS_COLUMN},
+        {"SELECT ta.id FROM ta JOIN tb USING (k) JOIN td USING (k)",
+         "column k specified in USING clause does not exist in right table", IMDB_COND_UNDEFINED_COLUMN},
+        {"SELECT ta.id FROM ta JOIN tb USING (k) JOIN td USING (kk)",
+         "column kk specified in USING clause does not exist in left table", IMDB_COND_UNDEFINED_COLUMN},
+        {"SELECT td.id FROM td, tb JOIN tc USING (kk)", /* td holds kk, but outside the comma item: its left is tb alone */
+         "column kk specified in USING clause does not exist in left table", IMDB_COND_UNDEFINED_COLUMN},
+        {"SELECT ta.id FROM ta JOIN tb USING (k) JOIN tc USING (k, k)", "column k appears more than once in USING clause",
+         IMDB_COND_DUPLICATE_COLUMN},
+        {"SELECT ta.id FROM ta JOIN tb USING (k, k) JOIN tc ON tc.id = ta.id", "column k appears more than once in USING clause",
+         IMDB_COND_DUPLICATE_COLUMN}, /* a chain's first step too */
+        {"SELECT ta.id FROM ta FULL JOIN tb USING (k) JOIN tc USING (k)", "USING (k) after a FULL JOIN's USING of it", 0},
+        {"SELECT k FROM ta FULL JOIN tb USING (k) JOIN td ON td.kk = ta.k", "USING (k) of a FULL JOIN", 0},
+        {"SELECT * FROM ta JOIN tb ON ta.id = tb.id JOIN tc USING (id)", "SELECT * with USING", 0},
+        /* two merges of k (one a comma item's), or a merge and another relation's k: a bare k is ambiguous */
+        {"SELECT k FROM ta JOIN tb USING (k), tc JOIN td ON td.kk = tc.k", "column k is in two", IMDB_COND_AMBIGUOUS_COLUMN},
+        {"SELECT k FROM ta JOIN tb USING (k) JOIN tc ON tc.id = ta.id", "column k is in two", IMDB_COND_AMBIGUOUS_COLUMN},
+    };
+    for (size_t i = 0; i < sizeof no / sizeof *no; i++) {
+        const char *got = csv(no[i].sql);
+        bool ok = !strncmp(got, "ERR ", 4) && strstr(got, no[i].words) && (!no[i].cond || g_e.cond == no[i].cond);
+        if (!ok) fprintf(stderr, "    refusal %zu: %.200s (cond %u)\n", i, got, (unsigned)g_e.cond);
+        SOFT(ok);
+    }
+    /* a prepared chain resolves its USING at each run, over the catalog then: pb gaining q makes the left's q two */
+    SOFT(run("CREATE TABLE pa (id INT64 PRIMARY KEY, q INT64)") == 0 && run("CREATE TABLE pb (id INT64 PRIMARY KEY)") == 0);
+    SOFT(run("CREATE TABLE pc (id INT64 PRIMARY KEY, q INT64)") == 0);
+    SOFT(run("INSERT INTO pa VALUES (1, 5), (2, 6)") == 0 && run("INSERT INTO pb VALUES (1), (2)") == 0);
+    SOFT(run("INSERT INTO pc VALUES (10, 5), (11, 6), (12, 6)") == 0);
+    SOFT(run("PREPARE pu AS SELECT pa.id, pc.id FROM pa JOIN pb ON pa.id = pb.id JOIN pc USING (q) ORDER BY 1, 2") == 0);
+    snprintf(want, sizeof want, "%s", csv("EXECUTE pu"));
+    SOFT(!strcmp(body(want), "1,10\n2,11\n2,12\n"));
+    SOFT(run("ALTER TABLE pb ADD COLUMN q INT64") == 0);
+    const char *amb = csv("EXECUTE pu");
+    SOFT(!strncmp(amb, "ERR ", 4) && strstr(amb, "common column name q appears more than once in left table"));
+    SOFT(run("ALTER TABLE pb DROP COLUMN q") == 0);
+    SOFT(!strcmp(body(csv("EXECUTE pu")), body(want)));
+    imdb_session_close(&g_s);
+    imdb_close(db);
+}
+
 const test_case jkind_tests[] = {
     {"jkind_model", t_jkind_model},
     {"jkind_aggregates", t_jkind_aggregates},
@@ -1230,6 +1376,7 @@ const test_case jkind_tests[] = {
     {"jkind_chain_types", t_jkind_chain_types},
     {"jkind_chain_reads", t_jkind_chain_reads},
     {"jkind_chain_prepared", t_jkind_chain_prepared},
+    {"jkind_chain_using", t_jkind_chain_using},
     {"jkind_wide", t_jkind_wide},
 };
 const size_t jkind_ntests = sizeof jkind_tests / sizeof *jkind_tests;

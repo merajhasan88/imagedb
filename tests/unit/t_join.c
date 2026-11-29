@@ -528,7 +528,8 @@ static void t_join_refusals(void)
     static const struct {
         const char *q, *msg;
     } bad[] = {
-        {"SELECT a.id FROM a JOIN b ON a.k = b.k JOIN c USING (k)", "USING past a FROM's second relation"}, /* N (s91): a chain */
+        {"SELECT a.id FROM a JOIN b ON a.k = b.k JOIN c USING (k)", "common column name k appears more than once in left table"},
+        /* N (s93): a chain's USING (PostgreSQL's 42702: a and b each hold k, neither merged) */
         {"SELECT * FROM a JOIN b USING (k)", "SELECT * with USING"}, /* P2 S3 (RIGHT, FULL and ON's ANDs answer now) */
         {"SELECT a.id FROM a JOIN b USING (nope)", "not a column of both tables"},
         {"SELECT a.id FROM a FULL JOIN b USING (k) WHERE k = 1", "in both tables"},
