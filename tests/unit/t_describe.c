@@ -1582,8 +1582,9 @@ static void t_describe_text_params(void)
     imdb_close(db);
 }
 /* s101 (D40 #22): a describe's columns' origins, RowDescription's table OID and attribute number: a plain column of one
- * base table its table's imdb_pg_oid and its position + 1 (pg_attribute's numbers), a star's every column; an expression,
- * an aggregate, a view's, a derived table's and a join's none (0), as s101 builds them */
+ * base table its table's imdb_pg_oid and its position + 1 (pg_attribute's numbers), a star's every column; s106: a join's
+ * column its side's, a derived table's and a WITH's carried from inside, a view's the view's own (PostgreSQL's rules); an
+ * expression, an aggregate, a window function and a set operation's column none (0) */
 static bool origins_are(const char *sql, uint16_t n, const uint32_t *rel, const uint16_t *att)
 {
     imdb_err e = {0};
@@ -1615,14 +1616,22 @@ static void t_describe_origins(void)
         CHECK(origins_are("SELECT s, id, g + 1 FROM t", 3, r1, a1));
         CHECK(origins_are("SELECT * FROM u", 3, r2, a2));
         CHECK(origins_are("SELECT COUNT(*), MAX(id) FROM t", 2, z, za));
-        CHECK(origins_are("SELECT id, s FROM v", 2, z, za));
-        CHECK(origins_are("SELECT t.id, u.x FROM t JOIN u ON u.tid = t.id", 2, z, za));
-        CHECK(origins_are("SELECT x FROM (SELECT x FROM u) AS q", 1, z, za));
+        uint32_t vo = 0;
+        for (uint32_t i = 0; i < db->nviews; i++)
+            if (!strcmp(db->views[i].name, "v")) vo = imdb_pg_oid(IMDB_PGOID_VIEW, db->views[i].id, 0);
+        CHECK(vo != 0);
+        const uint32_t rv[] = {vo, vo}, rj[] = {to, uo}, rq[] = {uo};
+        const uint16_t av[] = {1, 2}, aj[] = {1, 3}, aq[] = {3}, aw1[] = {1};
+        CHECK(origins_are("SELECT id, s FROM v", 2, rv, av)); /* s106: the view's own */
+        CHECK(origins_are("SELECT t.id, u.x FROM t JOIN u ON u.tid = t.id", 2, rj, aj)); /* s106: each side's */
+        CHECK(origins_are("SELECT x FROM (SELECT x FROM u) AS q", 1, rq, aq)); /* s106: carried from inside */
         const uint32_t rw[] = {to, 0};
         const uint16_t aw[] = {1, 0};
         CHECK(origins_are("SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM t", 2, rw, aw)); /* the window's column none */
         CHECK(origins_are("SELECT id FROM t UNION SELECT id FROM u", 1, z, za));
-        CHECK(origins_are("WITH w AS (SELECT id FROM u) SELECT id FROM w", 1, z, za));
+        const uint32_t rwu[] = {uo};
+        CHECK(origins_are("WITH w AS (SELECT id FROM u) SELECT id FROM w", 1, rwu, aw1)); /* s106: carried */
+        CHECK(origins_are("SELECT q.n FROM (SELECT id + 1 AS n FROM u) AS q", 1, z, za)); /* an expression inside: none */
     }
     imdb_session_close(&g_s);
     imdb_close(db);

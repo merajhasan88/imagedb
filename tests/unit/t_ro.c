@@ -426,7 +426,7 @@ static void t_ro_show(void)
     CHECK(r.ncols == 1 && !strcmp(r.names[0], "transaction_isolation"));
     imdb_result_free(&r);
     WANT(&a, "SHOW nosuch_setting", IMDB_ERR_NOTFOUND);
-    WANT(&a, "SHOW search_path", IMDB_ERR_NOTFOUND); /* no invented values */
+    SHOWS(&a, "SHOW search_path", "\"$user\", public"); /* s109: PostgreSQL's default, taken as SET is (one schema) */
     SHOWS(&a, "SHOW application_name", ""); /* slice 3b: a setting now (the CLI's and the API's none) */
     /* the describe the front end's Parse asks for: the run's column, no row, nothing run */
     imdb_result d;
@@ -871,10 +871,166 @@ static void t_ro_set_txn(void)
     ro_close(db, &a, &b);
 }
 
+/* s107: RESET, SET ... TO DEFAULT and DISCARD (PostgreSQL's; pgbouncer sends DISCARD ALL at each release): a setting's start
+ * value is the session's first statement's, then each startup setting's (a POSIX offset zone among them, kept alive by the
+ * start: the heap's counter fails a leak or a double free); a block's RESET undone by its ROLLBACK; DISCARD ALL refused in
+ * a block, outside one every setting its start value, every prepared statement gone, currval forgotten */
+static void t_ro_reset_discard(void)
+{
+    imdb_session a, b, c;
+    imdb_db *db = ro_setup(&a, &b);
+    CHECK(db);
+    if (!db) return;
+    SRUN(&a, "SET statement_row_limit = 5");
+    SHOWS(&a, "SHOW statement_row_limit", "5");
+    SRUN(&a, "RESET statement_row_limit");
+    SHOWS(&a, "SHOW statement_row_limit", "0");
+    SRUN(&a, "SET statement_row_limit = 6");
+    SRUN(&a, "SET statement_row_limit TO DEFAULT");
+    SHOWS(&a, "SHOW statement_row_limit", "0");
+    SRUN(&a, "SET statement_row_limit = 7");
+    SRUN(&a, "BEGIN");
+    SRUN(&a, "RESET statement_row_limit");
+    SHOWS(&a, "SHOW statement_row_limit", "0");
+    SRUN(&a, "ROLLBACK");
+    SHOWS(&a, "SHOW statement_row_limit", "7"); /* a block's RESET undone */
+    SRUN(&a, "SET TIME ZONE 'GMT-05:00'");
+    SRUN(&a, "RESET TIME ZONE");
+    SHOWS(&a, "SHOW TIME ZONE", "UTC");
+    SRUN(&a, "SET access_path = scan");
+    SRUN(&a, "RESET ALL");
+    SHOWS(&a, "SHOW access_path", "auto");
+    SHOWS(&a, "SHOW statement_row_limit", "0");
+    WANT(&a, "RESET no_such_setting", IMDB_ERR_NOTFOUND);
+    WANT(&a, "RESET server_version", IMDB_ERR_UNSUPPORTED);
+    SRUN(&a, "RESET client_encoding");
+    /* a startup's settings are the reset values: a POSIX offset zone, an application_name */
+    imdb_session_init(&c, db);
+    imdb_err e = {0};
+    CHECK(imdb_session_startup_set(&c, "TimeZone", 8, "GMT-03:00", 9, &e) == 0);
+    CHECK(imdb_session_startup_set(&c, "application_name", 16, "pool", 4, &e) == 0);
+    SRUN(&c, "SET TIME ZONE 'Europe/London'");
+    SRUN(&c, "SET application_name = 'other'");
+    SRUN(&c, "RESET TimeZone");
+    SHOWS(&c, "SHOW TIME ZONE", "GMT-03:00");
+    SRUN(&c, "SET TIME ZONE 'GMT-07:00'");
+    SRUN(&c, "SET TIME ZONE DEFAULT"); /* PostgreSQL's zone_value DEFAULT: a RESET */
+    SHOWS(&c, "SHOW TIME ZONE", "GMT-03:00");
+    SRUN(&c, "SET application_name = DEFAULT");
+    SHOWS(&c, "SHOW application_name", "pool");
+    SRUN(&c, "SET TIME ZONE 'GMT-08:00'");
+    SRUN(&c, "SET application_name = 'x'");
+    SRUN(&c, "PREPARE pd AS SELECT 1 AS one");
+    SRUN(&c, "SELECT nextval('s')");
+    SRUN(&c, "SELECT currval('s')");
+    SRUN(&c, "BEGIN");
+    WANT(&c, "DISCARD ALL", IMDB_ERR_STATE); /* PostgreSQL's 25001: never in a block */
+    SRUN(&c, "ROLLBACK");
+    SRUN(&c, "DISCARD ALL");
+    SHOWS(&c, "SHOW TIME ZONE", "GMT-03:00");
+    SHOWS(&c, "SHOW application_name", "pool");
+    WANT(&c, "EXECUTE pd", IMDB_ERR_NOTFOUND); /* every prepared statement gone */
+    CHECK(srun(&c, "SELECT currval('s')") != 0); /* currval forgotten */
+    SRUN(&c, "SELECT nextval('s')");
+    SRUN(&c, "DISCARD SEQUENCES");
+    CHECK(srun(&c, "SELECT currval('s')") != 0);
+    SRUN(&c, "DISCARD PLANS");
+    SRUN(&c, "DISCARD TEMP");
+    SRUN(&c, "BEGIN");
+    SRUN(&c, "DISCARD PLANS"); /* PLANS, SEQUENCES and TEMP run in a block, as PostgreSQL's do */
+    SRUN(&c, "ROLLBACK");
+    WANT(&c, "DISCARD everything", IMDB_ERR_SYNTAX);
+    imdb_session_close(&c);
+    { /* the API's startup TimeZone twice (the v3 front end refuses a name twice): the first offset zone let go, not leaked */
+        imdb_session d;
+        imdb_session_init(&d, db);
+        CHECK(imdb_session_startup_set(&d, "TimeZone", 8, "GMT-03:00", 9, &e) == 0);
+        CHECK(imdb_session_startup_set(&d, "TimeZone", 8, "GMT-04:00", 9, &e) == 0);
+        SHOWS(&d, "SHOW TIME ZONE", "GMT-04:00");
+        imdb_session_close(&d);
+    }
+    ro_close(db, &a, &b);
+}
+
+/* s109: the settings PostgreSQL's clients send that change nothing here: PostgreSQL's defaults in SHOW, each taken value given
+ * back, the values that would mean something imagedb does not do refused by name; pg_dump's preamble whole; transactional and
+ * RESET as every setting */
+static void t_ro_passive(void)
+{
+    imdb_session a, b;
+    imdb_db *db = ro_setup(&a, &b);
+    CHECK(db);
+    if (!db) return;
+    SHOWS(&a, "SHOW client_min_messages", "notice");
+    SHOWS(&a, "SHOW search_path", "\"$user\", public");
+    SHOWS(&a, "SHOW lock_timeout", "0");
+    SHOWS(&a, "SHOW synchronous_commit", "on");
+    SHOWS(&a, "SHOW default_table_access_method", "heap");
+    static const char *const dump[] = {"SET statement_timeout = 0", "SET lock_timeout = 0",
+                                       "SET idle_in_transaction_session_timeout = 0", "SET client_encoding = 'UTF8'",
+                                       "SET standard_conforming_strings = on", "SET check_function_bodies = false",
+                                       "SET xmloption = content", "SET client_min_messages = warning", "SET row_security = off",
+                                       "SET default_tablespace = ''", "SET default_table_access_method = heap"};
+    for (size_t i = 0; i < sizeof dump / sizeof *dump; i++) SRUN(&a, dump[i]); /* pg_dump 14's preamble */
+    SHOWS(&a, "SHOW client_min_messages", "warning");
+    SHOWS(&a, "SHOW row_security", "off");
+    SHOWS(&a, "SHOW check_function_bodies", "off");
+    SRUN(&a, "SET client_min_messages TO 'ERROR'");
+    SHOWS(&a, "SHOW client_min_messages", "error");
+    WANT(&a, "SET client_min_messages = info", IMDB_ERR_INVALID); /* (not a client level in PostgreSQL either) */
+    SRUN(&a, "SET search_path TO \"$user\", public");
+    SHOWS(&a, "SHOW search_path", "\"$user\", public");
+    SRUN(&a, "SET search_path = pg_catalog, PUBLIC");
+    SHOWS(&a, "SHOW search_path", "pg_catalog, public");
+    SRUN(&a, "SET search_path = ''");
+    SHOWS(&a, "SHOW search_path", "\"\"");
+    SRUN(&a, "SET search_path = \"public\"");
+    SHOWS(&a, "SHOW search_path", "public");
+    WANT(&a, "SET search_path = myschema", IMDB_ERR_UNSUPPORTED);
+    WANT(&a, "SET search_path = public, myschema", IMDB_ERR_UNSUPPORTED);
+    SRUN(&a, "SET lock_timeout = 5000");
+    SHOWS(&a, "SHOW lock_timeout", "5s");
+    SRUN(&a, "SET synchronous_commit = off");
+    SHOWS(&a, "SHOW synchronous_commit", "off");
+    SRUN(&a, "SET synchronous_commit = local");
+    WANT(&a, "SET synchronous_commit = sometimes", IMDB_ERR_INVALID);
+    WANT(&a, "SET default_table_access_method = columnar", IMDB_ERR_UNSUPPORTED);
+    WANT(&a, "SET default_tablespace = fast", IMDB_ERR_UNSUPPORTED);
+    WANT(&a, "SET standard_conforming_strings = off", IMDB_ERR_UNSUPPORTED);
+    SRUN(&a, "SET intervalstyle = postgres");
+    WANT(&a, "SET intervalstyle = iso_8601", IMDB_ERR_UNSUPPORTED);
+    WANT(&a, "SET xmloption = html", IMDB_ERR_INVALID);
+    SRUN(&a, "BEGIN"); /* transactional, as every setting */
+    SRUN(&a, "SET lock_timeout = 9000");
+    SRUN(&a, "SET LOCAL search_path = public");
+    SRUN(&a, "ROLLBACK");
+    SHOWS(&a, "SHOW lock_timeout", "5s");
+    SHOWS(&a, "SHOW search_path", "public");
+    SRUN(&a, "RESET lock_timeout");
+    SHOWS(&a, "SHOW lock_timeout", "0");
+    SRUN(&a, "RESET ALL");
+    SHOWS(&a, "SHOW client_min_messages", "notice");
+    { /* the 22:4x review: a startup search_path (pgjdbc's currentSchema, options -c search_path=...) held to the same rule */
+        imdb_session c;
+        imdb_session_init(&c, db);
+        imdb_err e = {0};
+        CHECK(imdb_session_startup_set(&c, "search_path", 11, "\"$user\", public", 15, &e) == 0);
+        SHOWS(&c, "SHOW search_path", "\"$user\", public");
+        CHECK(imdb_session_startup_set(&c, "search_path", 11, "myschema", 8, &e) == IMDB_ERR_UNSUPPORTED);
+        CHECK(imdb_session_startup_set(&c, "search_path", 11, "PUBLIC", 6, &e) == 0);
+        SHOWS(&c, "SHOW search_path", "public");
+        imdb_session_close(&c);
+    }
+    SHOWS(&a, "SHOW search_path", "\"$user\", public");
+    ro_close(db, &a, &b);
+}
+
 const test_case ro_tests[] = {
     {"ro_kinds", t_ro_kinds}, {"ro_writes", t_ro_writes},       {"ro_taken", t_ro_taken}, {"ro_order", t_ro_order},
     {"ro_modes", t_ro_modes}, {"ro_show", t_ro_show},           {"ro_backstop", t_ro_backstop},
     {"ro_policy", t_ro_policy}, {"ro_role", t_ro_role}, {"ro_parked", t_ro_parked}, {"ro_copies", t_ro_copies}, {"ro_describe", t_ro_describe}, {"ro_startup_twin", t_ro_startup_twin}, {"ro_prepared", t_ro_prepared},
     {"ro_set_txn", t_ro_set_txn},
+    {"ro_reset_discard", t_ro_reset_discard},
+    {"ro_passive", t_ro_passive},
 };
 const size_t ro_ntests = sizeof ro_tests / sizeof *ro_tests;

@@ -30,8 +30,9 @@
 #define IMDB_MAX_NUMERIC        128u         /* bytes in one numeric literal          */
 #define IMDB_MAX_EXPR_NODES     16384u       /* terms in one statement's expressions (1b; a literal value takes none) */
 #define IMDB_MAX_EXPR_DEPTH     64u          /* an expression's height: the parser's and evaluator's recursion */
-#define IMDB_MAX_REGEX          512u         /* s100: a regular expression's pattern bytes (~ and its kin): an NFA of
-                                              * at most 2 x 512 + 2 states (no {m,n}: nothing multiplies them) */
+#define IMDB_MAX_REGEX          512u         /* s100: a regular expression's pattern bytes (~ and its kin) */
+#define IMDB_MAX_REGEX_STATES   2048u        /* s104: its NFA's states past 2 x 512 + 4, what its bounds copy (refused past it) */
+#define IMDB_MAX_REGEX_DUP      255u         /* s104: a bound's m and n (PostgreSQL's DUPMAX) */
 #define IMDB_MAX_OPS_PER_COMMIT (1u << 20)   /* ops in one commit record             */
 #define IMDB_MAX_TXN_BYTES      (768u << 20) /* row bytes one transaction may write (fits a frame) */
 #define IMDB_MAX_TXN_LOCKS      (1u << 20)   /* rows one transaction may select FOR UPDATE */

@@ -6632,9 +6632,10 @@ static void t_server_pg_startup(void)
     CHECK(!strcmp(pg_ps(&c, "default_transaction_read_only"), "on"));
     PGQ(&c, "SET DateStyle = 'ISO, YMD'; SET application_name = 'two'", "C[SET] C[SET] Z[I]");
     CHECK(!strcmp(pg_ps(&c, "DateStyle"), "ISO, YMD") && !strcmp(pg_ps(&c, "application_name"), "two"));
-    PGQ(&c, "SET application_name = DEFAULT", "E[0A000] Z[I]");
-    PGQ(&c, "SET TIME ZONE DEFAULT", "C[SET] Z[I]");
-    CHECK(!strcmp(pg_ps(&c, "TimeZone"), "UTC"));
+    PGQ(&c, "SET application_name = DEFAULT", "C[SET] Z[I]"); /* s107: the startup's value (PostgreSQL's RESET) */
+    CHECK(!strcmp(pg_ps(&c, "application_name"), "caf?\?-app"));
+    PGQ(&c, "SET TIME ZONE DEFAULT", "C[SET] Z[I]"); /* s107: a RESET, the startup's zone (PostgreSQL's; to probe live) */
+    CHECK(!strcmp(pg_ps(&c, "TimeZone"), "America/New_York"));
     close(c.fd);
     /* s97 (D40 #20): a POSIX offset at the startup (pgjdbc's for a JVM in a custom GMT+05:30 zone, written GMT-05:30): taken
      * as PostgreSQL 14 takes it, five and a half hours east, SHOW and ParameterStatus the string as given */
@@ -7656,6 +7657,48 @@ static void t_server_pg_cached_plan(void)
     unserve(db, s);
 }
 
+/* s104 (D40 #7): EXPLAIN through the extended protocol, as pgjdbc sends a statement before its prepareThreshold: Parse,
+ * Describe (its columns unrun: item and detail, text), Bind, Execute (its plan's rows, EXPLAIN's tag); in parts by an
+ * Execute's row count; a $n refused at the Parse as a SHOW's is; VERIFY and COPY still refused there */
+static void t_server_pg_explain_ext(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8], lg[4096];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE ex (id INT64 PRIMARY KEY, v TEXT)", "C[CREATE TABLE] Z[I]");
+    px_parse(c.fd, "e1", "EXPLAIN SELECT v FROM ex WHERE id = 1", 0, NULL);
+    px_named(c.fd, 'D', 'S', "e1");
+    px_bind(c.fd, "", "e1", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    uint64_t rows = 0;
+    pg_q(&c, NULL, lg, sizeof lg, false, &rows);
+    CHECK(!strcmp(lg, "1 t T[item:25 detail:25] 2 C[EXPLAIN] Z[I]") && rows >= 1); /* D rows counted, not logged */
+    if (strcmp(lg, "1 t T[item:25 detail:25] 2 C[EXPLAIN] Z[I]")) fprintf(stderr, "      explain: %s\n", lg);
+    uint64_t all = rows;
+    px_bind(c.fd, "", "e1", 0, NULL, 0, 0); /* in parts: one row an Execute, then the rest */
+    px_exec(c.fd, "", 1);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    rows = 0;
+    pg_q(&c, NULL, lg, sizeof lg, false, &rows);
+    CHECK(rows == all);
+    CHECK(strstr(lg, " s ") != NULL); /* PortalSuspended after the first part */
+    px_parse(c.fd, "e2", "EXPLAIN SELECT v FROM ex WHERE id = $1", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+    CHECK(!strncmp(lg, "E[", 2) && strstr(lg, "Z[I]")); /* a $n refused at the Parse */
+    px_parse(c.fd, "e3", "VERIFY", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[0A000] Z[I]");
+    close(c.fd);
+    unserve(db, s);
+}
+
 static void t_server_pg_ro(void)
 {
     imdbs *s = NULL;
@@ -8455,6 +8498,7 @@ const test_case server_tests[] = {
     {"server_pg_tz_paths", t_server_pg_tz_paths},
     {"server_pg_declared", t_server_pg_declared},
     {"server_pg_cached_plan", t_server_pg_cached_plan},
+    {"server_pg_explain_ext", t_server_pg_explain_ext},
     {"server_pg_errors", t_server_pg_errors},
     {"server_errors_sqlstate", t_server_errors_sqlstate},
     {"server_pg_tls_sha384", t_server_pg_tls_sha384},

@@ -1449,7 +1449,8 @@ int imdb_x_like(const uint8_t *s, uint32_t n, const uint8_t *p, uint32_t m, uint
  * thread's locale and bytes): the subset PostgreSQL's ARE and POSIX ERE share, compiled to a Thompson NFA over code points
  * and simulated a state set a character, so nothing backtracks and a match costs at most (characters + 1) x states x 2
  * state visits, each counted into env->steps (the statement's timeout and cancel asked every 2^16, as LIKE's); a pattern
- * of m bytes makes at most 2m + 2 states (an empty branch and its ALT a | each; no {m,n}: nothing copies an atom); every
+ * of m bytes makes at most 2m + 2 states (an empty branch and its ALT a | each) and its bounds' copies at most
+ * IMDB_MAX_REGEX_STATES more (s104: a bound copies its atom m times and n - m optional ones, refused past them); every
  * array the counted heap's, freed before it returns. Neither the pattern's parser nor the closure recurses: the paren
  * stack and the closure's work list are arrays bounded by the pattern */
 enum { RX_CHAR = 1, RX_ANY, RX_SET, RX_BOL, RX_EOL, RX_NOP, RX_SPLIT, RX_MATCH };
@@ -1484,6 +1485,7 @@ typedef struct {
     uint32_t nrg;
     rx_set *set;
     uint32_t nset;
+    uint32_t capit; /* s104: it's and s's room (a bound's copies checked against it) */
 } rx_prog;
 
 static void rx_free(rx_prog *g)
@@ -1536,12 +1538,52 @@ static int rx_bracket(rx_prog *g, const uint8_t *p, uint32_t m, uint32_t j, uint
     return IMDB_OK;
 }
 
+/* s104: a one-range set, \d's [0-9] or \D's [^0-9] (PostgreSQL's [[:digit:]] is iswdigit's: C's 0-9 alone, past
+ * every locale): its index */
+static uint32_t rx_digits(rx_prog *g, bool neg)
+{
+    rx_set *t = &g->set[g->nset];
+    t->first = g->nrg, t->n = 1, t->neg = neg;
+    g->rg[g->nrg].lo = '0', g->rg[g->nrg].hi = '9';
+    g->nrg++;
+    return g->nset++;
+}
+
+/* s104: the last atom's items, it[a, nit), bounded: {lo} lo copies, {lo,} lo copies and a starred one, {lo,hi} lo copies and
+ * hi - lo optional ones ({0} and {0,0}: the empty string), each copy concatenated; room: the items it may reach (what the
+ * rest of the pattern needs kept), a refusal by name past it */
+static int rx_bound(rx_prog *g, uint32_t a, uint32_t lo, uint32_t hi, bool inf, uint32_t room, imdb_err *e)
+{
+    uint32_t len = g->nit - a, copies = lo + (inf ? 1 : hi - lo);
+    if (!copies) {
+        g->nit = a;
+        g->it[g->nit].op = RP_EMPTY, g->it[g->nit].c = 0, g->nit++;
+        return IMDB_OK;
+    }
+    if ((uint64_t)a + (uint64_t)copies * (len + 2) > room)
+        return imdb_fail(e, IMDB_ERR_LIMIT, "a regular expression's bound makes more than %u states", IMDB_MAX_REGEX_STATES);
+    rx_item *s = imdb_alloc_array(len, sizeof *s, e);
+    if (!s) return e->code;
+    memcpy(s, &g->it[a], (size_t)len * sizeof *s);
+    g->nit = a;
+    for (uint32_t k = 0; k < copies; k++) {
+        memcpy(&g->it[g->nit], s, (size_t)len * sizeof *s);
+        g->nit += len;
+        if (k >= lo) g->it[g->nit].op = inf ? RP_STAR : RP_QUEST, g->it[g->nit].c = 0, g->nit++;
+        if (k) g->it[g->nit].op = RP_CAT, g->it[g->nit].c = 0, g->nit++;
+    }
+    imdb_free(s);
+    return IMDB_OK;
+}
+
 /* the pattern to postfix items (an explicit CAT between atoms, Thompson's form) through a paren stack, every refusal by
  * name: what is not in the subset is never read another way */
 static int rx_postfix(rx_prog *g, const uint8_t *p, uint32_t m, imdb_err *e)
 {
     int32_t *pa = imdb_alloc_array(m + 1, sizeof *pa, e), *pl = pa ? imdb_alloc_array(m + 1, sizeof *pl, e) : NULL;
-    int rc = pl ? IMDB_OK : e->code;
+    int32_t *pst = pl ? imdb_alloc_array(m + 1, sizeof *pst, e) : NULL; /* s104: each open group's first item */
+    int rc = pst ? IMDB_OK : e->code;
+    uint32_t astart = 0; /* s104: the last atom's first item (a bound copies it[astart, nit)) */
     int32_t natom = 0, nalt = 0;
     uint32_t depth = 0, i = 0;
     uint8_t last = 0; /* 0 nothing to quantify (the start, after ( or |), 1 an atom or ), 2 an anchor, 3 a quantifier */
@@ -1555,6 +1597,7 @@ static int rx_postfix(rx_prog *g, const uint8_t *p, uint32_t m, imdb_err *e)
                 break;
             }
             if (natom > 1) natom--, RX_EMIT(RP_CAT, 0);
+            pst[depth] = (int32_t)g->nit;
             pa[depth] = natom, pl[depth] = nalt, depth++;
             natom = nalt = 0, last = 0, i = ni;
             continue;
@@ -1572,6 +1615,7 @@ static int rx_postfix(rx_prog *g, const uint8_t *p, uint32_t m, imdb_err *e)
             }
             for (; nalt > 0; nalt--) RX_EMIT(RP_ALT, 0);
             depth--, natom = pa[depth] + 1, nalt = pl[depth], last = 1, i = ni;
+            astart = (uint32_t)pst[depth];
             continue;
         }
         if (c == '*' || c == '+' || c == '?') {
@@ -1586,10 +1630,41 @@ static int rx_postfix(rx_prog *g, const uint8_t *p, uint32_t m, imdb_err *e)
             last = 3, i = ni;
             continue;
         }
-        if (c == '{') {
-            rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a regular expression's bound {m,n} (offset %u) is not taken yet (\\{ for "
-                           "a brace)", at);
-            break;
+        if (c == '{') { /* s104: a bound {m}, {m,} or {m,n} of the last atom (PostgreSQL's ARE and POSIX ERE alike) */
+            if (last != 1) {
+                rc = last == 3 ? imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a regular expression's bound after a quantifier (offset %u)", at)
+                               : imdb_fail(e, IMDB_ERR_INVALID, "a regular expression's bound at offset %u bounds nothing (a start, "
+                                           "a ( or |, or an anchor before it)", at);
+                break;
+            }
+            uint32_t lo = 0, hi = 0, q = ni;
+            bool d1 = false, d2 = false, inf = false;
+            for (; q < m && p[q] >= '0' && p[q] <= '9'; q++, d1 = true)
+                if (lo <= IMDB_MAX_REGEX_DUP) lo = lo * 10 + (uint32_t)(p[q] - '0');
+            hi = lo;
+            if (d1 && q < m && p[q] == ',') {
+                hi = 0;
+                for (q++; q < m && p[q] >= '0' && p[q] <= '9'; q++, d2 = true)
+                    if (hi <= IMDB_MAX_REGEX_DUP) hi = hi * 10 + (uint32_t)(p[q] - '0');
+                inf = !d2;
+            }
+            if (!d1 || q >= m || p[q] != '}') {
+                rc = imdb_fail(e, IMDB_ERR_INVALID, "a regular expression's bound at offset %u is not {m}, {m,} or {m,n} "
+                               "(\\{ for a brace)", at);
+                break;
+            }
+            if (lo > IMDB_MAX_REGEX_DUP || (!inf && hi > IMDB_MAX_REGEX_DUP)) {
+                rc = imdb_fail(e, IMDB_ERR_INVALID, "a regular expression's bound past %u (offset %u)", IMDB_MAX_REGEX_DUP, at);
+                break;
+            }
+            if (!inf && lo > hi) {
+                rc = imdb_fail(e, IMDB_ERR_INVALID, "a regular expression's bound {m,n} with m past n (offset %u)", at);
+                break;
+            }
+            uint32_t keep = 2 * (m - q) + 4; /* what the rest of the pattern may still emit */
+            if ((rc = rx_bound(g, astart, lo, hi, inf, g->capit > keep ? g->capit - keep : 0, e))) break;
+            last = 3, i = q + 1;
+            continue;
         }
         uint8_t op = RP_CHAR;
         uint32_t v = c;
@@ -1599,7 +1674,10 @@ static int rx_postfix(rx_prog *g, const uint8_t *p, uint32_t m, imdb_err *e)
                 break;
             }
             ni = u8_next(p, m, ni, &v);
-            if (rx_alnum(v)) {
+            if (v == 'd' || v == 'D') { /* s104 */
+                op = RP_SET;
+                v = rx_digits(g, v == 'D');
+            } else if (rx_alnum(v)) {
                 rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a regular expression's \\ before a letter or a digit (offset %u): "
                                "PostgreSQL's escapes and back-references are not taken", at);
                 break;
@@ -1613,6 +1691,7 @@ static int rx_postfix(rx_prog *g, const uint8_t *p, uint32_t m, imdb_err *e)
             if ((rc = rx_bracket(g, p, m, ni, at, &ni, e))) break;
         }
         if (natom > 1) natom--, RX_EMIT(RP_CAT, 0);
+        astart = g->nit;
         RX_EMIT(op, v);
         natom++;
         last = op == RP_BOL || op == RP_EOL ? 2 : 1, i = ni;
@@ -1626,6 +1705,7 @@ static int rx_postfix(rx_prog *g, const uint8_t *p, uint32_t m, imdb_err *e)
 #undef RX_EMIT
     imdb_free(pa);
     imdb_free(pl);
+    imdb_free(pst);
     return rc;
 }
 
@@ -1664,7 +1744,8 @@ static int rx_compile(const uint8_t *p, uint32_t m, bool icase, rx_prog *g, imdb
     /* items: at most m + 1 atoms (each a byte, or an empty branch's: one a | or ) and one at the end), as many CATs,
      * an ALT a |, a quantifier a byte; states: one an atom, an ALT or a quantifier (at most 2m + 1: an empty branch and
      * its ALT share a |), and the MATCH */
-    uint32_t cap = 2 * m + 4;
+    uint32_t cap = 2 * m + 4 + IMDB_MAX_REGEX_STATES; /* s104: and the bounds' copies */
+    g->capit = cap;
     g->it = imdb_alloc_array(cap, sizeof *g->it, e);
     g->s = g->it ? imdb_alloc_array(cap, sizeof *g->s, e) : NULL;
     g->rg = g->s ? imdb_alloc_array(m + 1, sizeof *g->rg, e) : NULL;

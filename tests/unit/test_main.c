@@ -159,10 +159,12 @@ int main(int argc, char **argv)
         {"tls", tls_tests, &tls_ntests},          /* N1c: TLS 1.3 on TCP */
     };
     int failed = 0, run = 0;
+    const char *only = getenv("IMDB_TEST_GROUP"); /* s104: that group alone, by its exact name (a run a group a process) */
     for (size_t g = 0; g < sizeof groups / sizeof *groups; g++) {
         for (size_t i = 0; i < *groups[g].n; i++) {
             const test_case *tc = &groups[g].t[i];
             if (argc > 1 && !strstr(tc->name, argv[1]) && strcmp(argv[1], groups[g].name) != 0) continue;
+            if (only && strcmp(only, groups[g].name) != 0) continue;
             g_rng = 0x9E3779B97F4A7C15ull ^ (uint64_t)(i + 1) * 0xBF58476D1CE4E5B9ull;
             g_test_failed = 0;
             g_test_current = tc->name;

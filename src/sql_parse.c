@@ -3333,13 +3333,58 @@ static int set_zone_value(parser *p, sql_stmt *st)
 {
     st->set_zone = true;
     st->set_value[0] = 0;
-    if (kw(p, "default") || kw(p, "local")) return IMDB_OK;
+    if (kw(p, "default") || kw(p, "local")) { /* s107: PostgreSQL's zone_value DEFAULT and LOCAL: a reset */
+        st->set_reset = 2;
+        return IMDB_OK;
+    }
     const sql_tok *v = &p->t[p->i];
     if (v->kind != TK_STR) return fail_at(p, "a time zone's name as a string, DEFAULT or LOCAL");
     if (!v->len || v->len > IMDB_MAX_IDENT) return imdb_fail(p->e, IMDB_ERR_INVALID, "a time zone's name of 1 to %u bytes", IMDB_MAX_IDENT);
     memcpy(st->set_value, p->s + v->off, v->len);
     st->set_value[v->len] = 0;
     p->i++;
+    return IMDB_OK;
+}
+
+/* s109: SET search_path's list, PostgreSQL's (names, strings, quoted names; '' alone the empty list), held to imagedb's one
+ * schema: "$user", public and pg_catalog alone, another refused by name; set_value its canonical text (PostgreSQL's SHOW) */
+static int search_path_value(parser *p, sql_stmt *st)
+{
+    size_t k = 0;
+    bool first = true;
+    do {
+        const sql_tok *w = &p->t[p->i];
+        char el[IMDB_MAX_IDENT + 1];
+        size_t n = 0;
+        if (w->kind == TK_IDENT || w->kind == TK_STR) {
+            if (w->len > IMDB_MAX_IDENT) return imdb_fail(p->e, IMDB_ERR_LIMIT, "a search_path element past %u bytes", IMDB_MAX_IDENT);
+            for (uint32_t i = 0; i < w->len; i++) {
+                char c = p->s[w->off + i];
+                el[n++] = w->kind == TK_IDENT && c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
+            }
+        } else if (w->kind == TK_QIDENT && w->len >= 2 && w->len - 2 <= IMDB_MAX_IDENT) {
+            for (uint32_t i = 1; i + 1 < w->len; i++) el[n++] = p->s[w->off + i];
+        } else {
+            return fail_at(p, "a schema's name");
+        }
+        el[n] = 0;
+        p->i++;
+        if (!n && first && p->t[p->i].kind != TK_COMMA) { /* '': the empty list, PostgreSQL's SHOW "" */
+            memcpy(st->set_value, "\"\"", 3);
+            return IMDB_OK;
+        }
+        const char *c = !strcmp(el, "$user") ? "\"$user\"" : !strcmp(el, "public") ? "public" : !strcmp(el, "pg_catalog") ? "pg_catalog" : NULL;
+        if (!c)
+            return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "search_path names \"$user\", public and pg_catalog alone (imagedb has one "
+                                                       "schema, public)");
+        size_t cl = strlen(c);
+        if (k + (first ? 0 : 2) + cl > IMDB_MAX_IDENT) return imdb_fail(p->e, IMDB_ERR_LIMIT, "a search_path past %u bytes", IMDB_MAX_IDENT);
+        if (!first) st->set_value[k++] = ',', st->set_value[k++] = ' ';
+        memcpy(st->set_value + k, c, cl);
+        k += cl;
+        first = false;
+    } while (tok(p, TK_COMMA));
+    st->set_value[k] = 0;
     return IMDB_OK;
 }
 
@@ -3839,6 +3884,22 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
         } else {
             rc = fail_at(&p, "TABLES, VIEWS, DIGEST, HISTORY, LOG, LAKE, IDENTITY, REPLICAS or a setting's name after SHOW");
         }
+    } else if (kw(&p, "reset")) { /* s107: RESET name, RESET ALL, RESET TIME ZONE: SET ... TO DEFAULT, the session's start value */
+        st->kind = ST_SET;
+        st->set_reset = 1;
+        if (kw(&p, "all")) memcpy(st->set_name, "all", 4), st->set_reset = 3; /* RESET ALL: 3, never a setting's name */
+        else if (tok_is_kw(&p, p.i, "time") && tok_is_kw(&p, p.i + 1, "zone")) p.i += 2, memcpy(st->set_name, "timezone", 9);
+        else if (tok_is_kw(&p, p.i, "session") && tok_is_kw(&p, p.i + 1, "authorization"))
+            rc = imdb_fail(p.e, IMDB_ERR_UNSUPPORTED, "RESET SESSION AUTHORIZATION: imagedb has no SET SESSION AUTHORIZATION");
+        else rc = ident(&p, st->set_name);
+        if (!rc && !strcmp(st->set_name, "timezone")) st->set_zone = true;
+    } else if (kw(&p, "discard")) { /* s107: PostgreSQL's DISCARD (pgbouncer's server_reset_query is DISCARD ALL) */
+        st->kind = ST_DISCARD;
+        if (kw(&p, "all")) st->discard = 0;
+        else if (kw(&p, "plans")) st->discard = 1;
+        else if (kw(&p, "sequences")) st->discard = 2;
+        else if (kw(&p, "temp") || kw(&p, "temporary")) st->discard = 3;
+        else rc = fail_at(&p, "ALL, PLANS, SEQUENCES or TEMP after DISCARD");
     } else if (kw(&p, "set")) {
         st->kind = ST_SET;
         /* s102 (D40 #15): SET LOCAL, until the block ends; SET SESSION, the default scope (not SESSION CHARACTERISTICS) */
@@ -3863,7 +3924,9 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
                 /* E3: a value as PostgreSQL writes it, quoted too ('read committed'); slice 3b: any name's, as PostgreSQL's;
                  * application_name's case kept, its quotes unescaped and its bytes by PostgreSQL's rule (imdb_app_name) */
                 bool quoted = v->kind == TK_STR;
-                if (quoted && !strcmp(st->set_name, "application_name")) {
+                if (!strcmp(st->set_name, "search_path") && !(v->kind == TK_IDENT && tok_is_kw(&p, p.i, "default"))) {
+                    rc = search_path_value(&p, st); /* s109: a list */
+                } else if (quoted && !strcmp(st->set_name, "application_name")) {
                     char raw[IMDB_MAX_IDENT * 4 + 1];
                     size_t rn = 0;
                     for (uint32_t k = 0; k < v->len && rn < sizeof raw - 1; k++) { /* '' is one ' (the lexer kept both) */
@@ -3872,8 +3935,9 @@ int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e)
                     }
                     imdb_app_name((const uint8_t *)raw, rn, st->set_value);
                     p.i++;
-                } else if (!quoted && !strcmp(st->set_name, "application_name") && tok_is_kw(&p, p.i, "default")) {
-                    rc = imdb_fail(p.e, IMDB_ERR_UNSUPPORTED, "SET application_name = DEFAULT (and RESET): not taken"); /* PostgreSQL's: the startup's */
+                } else if (!quoted && tok_is_kw(&p, p.i, "default")) { /* s107: any name's DEFAULT, its RESET: the session's start value */
+                    st->set_reset = 2;
+                    p.i++;
                 } else if (((v->kind == TK_IDENT || v->kind == TK_INT) || quoted) && v->len <= IMDB_MAX_IDENT) {
                     for (uint32_t k = 0; k < v->len; k++) {
                         char c = s[v->off + k];

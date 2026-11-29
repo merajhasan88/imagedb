@@ -134,6 +134,7 @@ enum {
     ST_SHOW_VAR, ST_SET_SESSCHAR, /* N2a slice 3a: SHOW name (SHOW TRANSACTION ISOLATION LEVEL), SET SESSION CHARACTERISTICS AS TRANSACTION */
     ST_TRUNCATE, /* s94: TRUNCATE [TABLE] a, b, ...: a DELETE of every row its view sees, op 3 a row (format 1's ops alone) */
     ST_VACUUM, ST_ANALYZE, /* s97: PostgreSQL's VACUUM and ANALYZE: names checked, nothing done or logged (imagedb's upkeep is its own) */
+    ST_DISCARD, /* s107: DISCARD ALL, PLANS, SEQUENCES, TEMP (PostgreSQL's; what pgbouncer sends at a release) */
     ST__END, /* N1e: past the last kind (t_priv walks every kind below it: each classified by imdb_priv_kind_need) */
 };
 
@@ -366,6 +367,9 @@ typedef struct sql_stmt {
     bool set_zone;                              /* P2: SET TIME ZONE / timezone: set_value the zone's name as written, "" for
                                                  * DEFAULT or LOCAL (UTC) */
     bool set_local;                             /* s102: SET LOCAL (a block's end takes it back) */
+    uint8_t set_reset;                          /* s107: 1 RESET name, 2 SET name TO DEFAULT, 3 RESET ALL: the session's
+                                                 * start value (imdb_session.start) */
+    uint8_t discard;                            /* s107: DISCARD ALL 0, PLANS 1, SEQUENCES 2, TEMP 3 */
     uint64_t n;                                 /* SHOW LOG n */
     uint8_t iso;                                /* BEGIN / SET TRANSACTION ... ISOLATION LEVEL */
     uint8_t txro;                               /* slice 3a: READ ONLY 1, READ WRITE 2, none 0 (BEGIN, START TRANSACTION, SET TRANSACTION, SET SESSION CHARACTERISTICS) */

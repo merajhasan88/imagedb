@@ -55,6 +55,25 @@ typedef struct imdb_repl_outcome {
 typedef long (*imdb_copy_read_fn)(void *arg, char *buf, size_t cap);
 typedef int (*imdb_copy_write_fn)(void *arg, const char *buf, size_t len);
 
+/* s109: the settings PostgreSQL's clients send that change nothing here (sql_exec.c pas_def: client_min_messages, search_path,
+ * lock_timeout, idle_in_transaction_session_timeout, synchronous_commit, row_security, check_function_bodies, xmloption,
+ * default_tablespace, default_table_access_method): each a text, "" its PostgreSQL default */
+#define IMDB_NPASSIVE 10
+
+/* s107: the settings a session holds (sql_exec.c's groups: a SET's, a block's levels' and a RESET's values) */
+typedef struct imdb_settings {
+    bool cross_check, show_identity, default_iso_unc, default_ro;
+    int access_path, join_plan;
+    uint64_t min_commit, row_limit, stmt_memory;
+    uint32_t sync_replicas, sync_wait_ms, slow_ms, stmt_timeout_ms, txn_timeout_ms, idle_timeout_ms;
+    uint8_t default_iso, efd, dsorder;
+    const struct imdb_tz *zone;
+    struct imdb_tz *zone_own;
+    char zone_name[IMDB_MAX_TZ_NAME + 1];
+    char app_name[64];
+    char pas[IMDB_NPASSIVE][IMDB_MAX_IDENT + 1]; /* s109 */
+} imdb_settings;
+
 typedef struct imdb_session {
     imdb_db *db;
     uint32_t role;           /* N1e: the role it acts as (0: none); its privileges checked only when enforce is set */
@@ -107,7 +126,11 @@ typedef struct imdb_session {
                                * offsets are unbounded where tzdata's names are not), freed at the next SET and the close */
     struct imdb_gucs *gs;     /* s102 (D40 #15): the open block's settings levels (sql_exec.c: PostgreSQL's GUC stack), NULL
                                * outside one and until its first SET */
+    imdb_settings start;      /* s107: its settings at its start (imdb_session_init, then each startup setting): what RESET, SET
+                               * ... TO DEFAULT and DISCARD ALL put back (PostgreSQL's reset values) */
+    bool start_taken;         /* s107: start taken (at its first statement: what its owner set directly before it counts) */
     char app_name[64];        /* N2a slice 3b: SET application_name (PostgreSQL's rule: a byte outside printable ASCII a ?, 63 bytes) */
+    char pas[IMDB_NPASSIVE][IMDB_MAX_IDENT + 1]; /* s109: the passive settings (sql_exec.c pas_def), "" PostgreSQL's default */
     uint8_t efd;              /* slice 3b: SET extra_float_digits 1..3 (0: the default, 1); imagedb's float text never rounded */
     uint8_t dsorder;          /* slice 3b: SET DateStyle's order for SHOW (0 MDY, 1 DMY, 2 YMD); the output ISO alone */
     struct imdb_seqcur *seqcur; /* F2a-2: currval: each sequence's last value in this session (allocated; by id) */
@@ -269,13 +292,15 @@ int imdb_prepare_ex(imdb_session *s, const char *name, const char *sql, size_t l
 /* N2a slice 2: what a statement's text is, for the PostgreSQL front end's Parse: a kind a prepared statement takes (SELECT,
  * INSERT, UPDATE, DELETE), one that runs as written and returns no rows (BEGIN, COMMIT, SET, DDL, ...), or one that returns
  * rows but is never prepared (SHOW, EXPLAIN, VERIFY, COPY, EXECUTE); its greatest $n. A text that does not parse: its error */
-enum { IMDB_STMT_PREPARABLE = 1, IMDB_STMT_PLAIN = 2, IMDB_STMT_ROWS = 3, IMDB_STMT_SHOW = 4 }; /* SHOW: N2a slice 3a */
+enum { IMDB_STMT_PREPARABLE = 1, IMDB_STMT_PLAIN = 2, IMDB_STMT_ROWS = 3, IMDB_STMT_SHOW = 4, IMDB_STMT_EXPLAIN = 5 }; /* SHOW: N2a
+                                                                                                    * slice 3a; EXPLAIN: s104 */
 int imdb_stmt_probe(const char *sql, size_t len, int *klass, uint16_t *nparam, bool *txexit, imdb_err *e); /* txexit: COMMIT, ROLLBACK, ROLLBACK TO (an aborted block takes them alone) */
 int imdb_session_startup_set(imdb_session *ss, const char *name, size_t nl, const char *val, size_t vl, imdb_err *e); /* N2a slice 3b:
                                                                                       * a StartupMessage setting as its SET */
 const char *imdb_session_param(const imdb_session *ss, const char *name); /* slice 3b: the reported settings' values */
 int imdb_show_describe(const imdb_session *ss, const char *sql, size_t len, imdb_result *r, imdb_err *e); /* slice 3a: an
                                                                                             * IMDB_STMT_SHOW's columns, no row */
+int imdb_explain_describe(imdb_result *r, imdb_err *e); /* s104: an IMDB_STMT_EXPLAIN's columns (item, detail), no row */
 /* whether the session holds a prepared statement of this name (the front end's: a DEALLOCATE ALL drops its statements too) */
 bool imdb_prepared_has(const imdb_session *s, const char *name);
 /* N2a slice 2: a $n's text (the PostgreSQL front end's text-format parameter) as a value of its described type, by the

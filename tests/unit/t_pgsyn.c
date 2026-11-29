@@ -1181,6 +1181,12 @@ static void t_pgsyn_regex(void)
     EXPECT("SELECT 'a.b' ~ 'a\\.b' AS a, 'axb' ~ 'a\\.b' AS b, 'a(b' ~ 'a\\(b' AS c, '\\' ~ '\\\\' AS d, 'a{' ~ 'a\\{' AS e, "
            "'}' ~ '}' AS f, ']' ~ ']' AS g",
            "a,b,c,d,e,f,g\ntrue,false,true,true,true,true,true\n");
+    /* s104: bounds (by the rules: {m} exactly, {m,} at least, {m,n} between; a group's copies; {0} the empty string) and \d,
+     * \D (0-9 alone) */
+    EXPECT("SELECT 'abc' ~ '^[a-c]{3}$' AS a, 'ab' ~ '^[a-c]{3}$' AS b, 'aaa' ~ '^a{2,}$' AS c, 'a' ~ '^a{2,}$' AS d, "
+           "'aaaa' ~ '^a{1,3}$' AS e, 'aa' ~ '^a{1,3}$' AS f, '' ~ '^a{0}$' AS g, 'abab' ~ '^(ab){2}$' AS h, "
+           "'x1' ~ '^x\\d$' AS i, 'x1' ~ '^x\\D$' AS j, 'b' ~ '^a{0,0}b$' AS k, 'aaaaaa' ~ '^(a{2}){3}$' AS l",
+           "a,b,c,d,e,f,g,h,i,j,k,l\ntrue,false,true,false,false,true,true,true,true,false,true,true\n");
     /* characters, not bytes: one é is one . (^.+.+$ meets 'é' in no way: PostgreSQL's answer) */
     EXPECT("SELECT '\xc3\xa9' ~ '^.$' AS a, '\xc3\xa9' ~ '^..$' AS b, '\xc3\xa9' ~ '^.+.+$' AS c, '\xc3\xa9x' ~ '^[^a]x$' AS d, "
            "'\xc3\xa9' ~ '[\xc3\xa0-\xc3\xbc]' AS e, '\xc3\xa9' ~ '\xc3\xa9' AS f, '\xc3\x89' ~* 'x' AS g",
@@ -1207,7 +1213,14 @@ static void t_pgsyn_regex(void)
         const char *pat;
         int code;
         const char *words;
-    } bad[] = {{"\\d", IMDB_ERR_UNSUPPORTED, "before a letter or a digit"},
+    } bad[] = {{"\\w", IMDB_ERR_UNSUPPORTED, "before a letter or a digit"},
+               {"a{256}", IMDB_ERR_INVALID, "bound past 255"},
+               {"a{2", IMDB_ERR_INVALID, "is not {m}, {m,} or {m,n}"},
+               {"a{,2}", IMDB_ERR_INVALID, "is not {m}, {m,} or {m,n}"},
+               {"a{3,2}", IMDB_ERR_INVALID, "m past n"},
+               {"{2}", IMDB_ERR_INVALID, "bounds nothing"},
+               {"(abcdefgh){255}", IMDB_ERR_LIMIT, "more than 2048 states"},
+               {"a*{2}", IMDB_ERR_UNSUPPORTED, "bound after a quantifier"},
                {"(a)\\1", IMDB_ERR_UNSUPPORTED, "back-references are not taken"},
                {"(?:a)", IMDB_ERR_UNSUPPORTED, "(? at offset 0"},
                {"a*?", IMDB_ERR_UNSUPPORTED, "a quantifier after a quantifier"},
@@ -1215,7 +1228,6 @@ static void t_pgsyn_regex(void)
                {"*a", IMDB_ERR_INVALID, "quantifies nothing"},
                {"^*", IMDB_ERR_INVALID, "quantifies nothing"},
                {"a|*", IMDB_ERR_INVALID, "quantifies nothing"},
-               {"a{2}", IMDB_ERR_UNSUPPORTED, "bound {m,n}"},
                {"[[:alpha:]]", IMDB_ERR_UNSUPPORTED, "[:class:]"},
                {"[[.a.]]", IMDB_ERR_UNSUPPORTED, "[.x.]"},
                {"[\\d]", IMDB_ERR_UNSUPPORTED, "inside a regular expression's bracket"},
@@ -1467,15 +1479,14 @@ static void t_pgsyn_pgjdbc(void)
            "\"imagedb\",\"public\",\"p\",\"TABLE\",,\"\",\"\",\"\",\"\",\"\"\n");
     /* getColumns: every form there (s96's catalog, s100's pg_catalog.pg_get_expr) */
     EXPECT(pgj_columns,
-           "current_database(),nspname,relname,attname,atttypid,attnotnull,atttypmod,attlen,typtypmod,attnum,attidentity,"
+           "current_database,nspname,relname,attname,atttypid,attnotnull,atttypmod,attlen,typtypmod,attnum,attidentity,"
            "attgenerated,adsrc,description,typbasetype,typtype\n"
            "\"imagedb\",\"public\",\"p\",\"id\",20,true,-1,8,-1,1,,,,,0,\"b\"\n"
            "\"imagedb\",\"public\",\"p\",\"n\",1043,false,12,-1,-1,2,,,,,0,\"b\"\n"
            "\"imagedb\",\"public\",\"p\",\"a\",20,false,-1,8,-1,3,,,\"5\",,0,\"b\"\n"
            "\"imagedb\",\"public\",\"pv\",\"id\",20,false,-1,8,-1,1,,,,,0,\"b\"\n");
-    /* GAP, by design until it is built: PostgreSQL names an unaliased call by its function (FigureColname:
-     * current_database), imagedb by its text, so pgjdbc's rs.getBytes("current_database") finds no column. This check
-     * fails until that rule exists for statements that are not stored (a view's logged names are its items' texts) */
+    /* s104: PostgreSQL names an unaliased call by its function (FigureColname: current_database), and imagedb does for a
+     * call no stored text holds (pgonly_name), so pgjdbc's rs.getBytes("current_database") finds its column */
     NAMES(pgj_columns, "current_database|nspname|relname|attname|atttypid|attnotnull|atttypmod|attlen|typtypmod|attnum|"
                        "attidentity|attgenerated|adsrc|description|typbasetype|typtype");
     /* getSchemas: every form there (s100: quoted names, !~, (pg_catalog.current_schemas(true))[1]) */

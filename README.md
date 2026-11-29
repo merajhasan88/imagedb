@@ -338,11 +338,14 @@ startup settings, bind a parameter and cancel their own statements; pgjdbc 42.7 
 of every type it binds (past its `prepareThreshold`, a named statement with binary results), a batch, `setQueryTimeout`,
 `setReadOnly` and `setTransactionIsolation`, each answer PostgreSQL 14's but the version and the default level. A Describe's
 RowDescription names each plain column's table OID and attribute number (pg_catalog.pg_attribute's numbers), as
-PostgreSQL's does, for a column of one table; 0 for an expression or an aggregate (PostgreSQL's too), and for a view's, a
-derived table's or a join's column and in a simple Query's (PostgreSQL's name an origin there: a difference). A base
+PostgreSQL's does: a table's column through a join, a derived table or a WITH, a view's the view's own; 0 for an expression,
+an aggregate, a window function or a set operation's column (PostgreSQL's too), and in a simple Query's (PostgreSQL's names
+one there: a difference). A base
 table's SMALLINT, INTEGER, VARCHAR(n) and NUMERIC(p,s) columns go as int2, int4, varchar(n) and numeric(p,s) (an expression
 over them as int8, text or numeric), and a prepared statement whose columns DDL has changed since its Describe is refused
-at its Execute with 0A000, `cached plan must not change result type`, as PostgreSQL's. Values are PostgreSQL 14's text and binary forms (held byte for byte to
+at its Execute with 0A000, `cached plan must not change result type`, as PostgreSQL's. EXPLAIN goes through the extended
+protocol too (its columns described unrun, its plan made at the Execute), and an unaliased call of current_database(),
+current_schema(), version() or pg_get_expr() is named by its function, as PostgreSQL names it. Values are PostgreSQL 14's text and binary forms (held byte for byte to
 a PostgreSQL 14 through libpq), with its CommandComplete tags, its SQLSTATEs and its transaction-block rule (an error aborts the block: 25P02 until
 ROLLBACK). An error carries PostgreSQL's SQLSTATE for its condition, not its class alone: 23505 a duplicate key, 23503 a
 foreign key, 23502 NOT NULL, 23514 CHECK, 42P01 a missing table, view or sequence, 42703 a missing column, 42883 an
@@ -768,6 +771,10 @@ reads is listed here.
 A session setting (`SET name = value`) is transactional as PostgreSQL's: one made inside a block is undone by its ROLLBACK
 (or a ROLLBACK TO a savepoint made before it) and kept by its COMMIT; `SET LOCAL name = value` lasts until the block ends
 (outside a block it is a WARNING and changes nothing); `SET SESSION name = value` is the plain SET.
+`RESET name`, `RESET ALL` and `SET name TO DEFAULT` put a setting back to its value at the session's start (a
+PostgreSQL-protocol client's startup settings included), and `DISCARD ALL` (what pgbouncer sends when it releases a
+connection; refused inside a block) resets every setting, deallocates every prepared statement and forgets `currval`;
+`DISCARD PLANS`, `SEQUENCES` and `TEMP` are taken too.
 
 Command-line options (`imagedb` with no arguments prints the commands):
 
@@ -897,6 +904,16 @@ statement):
 | `extra_float_digits` | 1 to 3 | 1 | PostgreSQL's float text setting: a FLOAT64's text always reads back (the front end writes PostgreSQL 14's at 1 to 3, the shortest; the engine's own, the fewest of 15 to 17 digits); 0 and below, which round it, refused |
 | `datestyle` | ISO with an order: MDY, DMY or YMD (US, NonEuropean, European) | ISO, MDY | the order SHOW and a PostgreSQL client see; dates are written ISO alone (SQL, Postgres and German refused) |
 | `client_encoding` | UTF8 (PostgreSQL's spellings: `utf-8`, `Utf8`) | UTF8 | the one encoding (another refused) |
+| `standard_conforming_strings` | on | on | taken as SET (s109): a backslash in a string is a character (off refused) |
+| `intervalstyle` | postgres | postgres | taken as SET (s109): an INTERVAL's text (another refused) |
+| `search_path` | a list of `"$user"`, `public` and `pg_catalog` (or `''`) | `"$user", public` | taken (s109): imagedb has one schema, public (another name refused) |
+| `client_min_messages` | debug5 to debug1, log, notice, warning, error | notice | taken, no effect (s109): NOTICEs and WARNINGs are sent whatever it says |
+| `lock_timeout`, `idle_in_transaction_session_timeout` | 0 to 86,400,000 ms | 0 | taken, no effect (s109): imagedb waits for no lock; its own idle limit is `idle_in_transaction_timeout` |
+| `synchronous_commit` | on, off, local, remote_write, remote_apply | on | taken, no effect (s109): a commit is as durable as the database's options make it, never less |
+| `row_security`, `check_function_bodies` | on or off | on | taken, no effect (s109): no row security policies, no functions |
+| `xmloption` | content or document | content | taken, no effect (s109) |
+| `default_tablespace` | `''` or pg_default | `''` | taken, no effect (s109): one tablespace |
+| `default_table_access_method` | heap | heap | taken, no effect (s109): imagedb's own storage |
 
 Through the server, a role that is not a SUPERUSER sets each of these but `slow_statement_ms`, `cross_check`,
 `sync_replicas` and `sync_timeout_ms` (a superuser's: each reaches past its session), and `statement_memory` only
@@ -1256,8 +1273,9 @@ SELECT CAST('42' AS INT64), 'a' || CAST(7 AS TEXT), LENGTH('héllo');   -- no FR
 - `~`, `~*`, `!~` and `!~*` (s100), PostgreSQL's regular expression match: a search anywhere in the text (anchor with
   `^` and `$`), `~*` folding ASCII letters. The subset PostgreSQL's dialect and POSIX ERE share: characters, `.`, `^`,
   `$`, `|`, `( )`, `*`, `+`, `?`, brackets (`[a-z]`, `[^x]`), and `\` before any character that is not a letter or a
-  digit. Refused by name, never read another way: `\` before a letter or a digit (PostgreSQL's escapes and
-  back-references), bounds `{m,n}` (a later step), `[:alpha:]` and the other classes, `(?...)`, non-greedy `*?`, `\`
+  digit. Refused by name, never read another way: `\` before a letter or a digit but `\d` and `\D` (PostgreSQL's
+  other escapes and back-references; s104 takes bounds `{m}`, `{m,}` and `{m,n}` to 255, an NFA of at most 2,048 more
+  states, and `\d` and `\D` as `[0-9]` and `[^0-9]`), `[:alpha:]` and the other classes, `(?...)`, non-greedy `*?`, `\`
   inside brackets; a pattern of more than 512 bytes; a non-ASCII character in a `~*` pattern. imagedb's own matcher,
   which never backtracks (a match costs at most the text's characters times the pattern's states) and which a
   statement's timeout or cancel stops inside one match. A residual on every row: no index serves it. Not in a view, a

@@ -1517,6 +1517,7 @@ static int pg_describe(conn *c, pgx *x, pgstmt *t, const pgport *po, bool params
         t->has_sig = true, t->sig_ddl = c->ses.db->last_ddl;
     }
     if (t->klass == IMDB_STMT_SHOW && imdb_show_describe(&c->ses, t->text, t->tlen, &d, e)) return e->code; /* slice 3a */
+    if (t->klass == IMDB_STMT_EXPLAIN && imdb_explain_describe(&d, e)) return e->code; /* s104 */
     imdbw_buf o;
     imdbw_buf_init(&o);
     if (params) {
@@ -1559,9 +1560,9 @@ static int pg_parse(conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf 
     if (c->ses.txn.open && c->ses.txn.err_abort && !txexit) /* PostgreSQL's: an aborted block parses only its end */
         return pgx_code(x, "25P02", imdb_fail(e, IMDB_ERR_STATE, "current transaction is aborted, commands ignored until end of transaction block"));
     if (klass == IMDB_STMT_ROWS)
-        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "SHOW, EXPLAIN, VERIFY, COPY and EXECUTE through the extended query protocol: "
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "VERIFY, COPY and EXECUTE through the extended query protocol: "
                                                   "a later slice (send it as a simple Query)");
-    if ((klass == IMDB_STMT_PLAIN || klass == IMDB_STMT_SHOW) && nparam)
+    if ((klass == IMDB_STMT_PLAIN || klass == IMDB_STMT_SHOW || klass == IMDB_STMT_EXPLAIN) && nparam) /* s104: EXPLAIN too */
         return imdb_fail(e, IMDB_ERR_INVALID, "a statement of this kind takes no $n");
     if (klass == IMDB_STMT_SHOW) { /* slice 3a: a name imagedb has not refused at the Parse, PostgreSQL 14's (pqro) */
         imdb_result d;
@@ -1589,7 +1590,8 @@ static int pg_parse(conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf 
         rc = imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
     for (uint16_t i = 0; !rc && i < p.ntypes; i++) t.dtype[i] = types[i].type, t.dwidth[i] = types[i].width, t.doid[i] = p.oids[i];
     t.ndecl = p.ntypes;
-    if (!rc && (klass == IMDB_STMT_PLAIN || klass == IMDB_STMT_SHOW)) { /* slice 3a: a SHOW's text run as written too */
+    if (!rc && (klass == IMDB_STMT_PLAIN || klass == IMDB_STMT_SHOW || klass == IMDB_STMT_EXPLAIN)) { /* slice 3a: a SHOW's text run as
+                                                                                                         * written too; s104: an EXPLAIN's */
         if (!(t.text = imdbw_alloc(p.qlen ? p.qlen : 1, 1))) rc = imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
         else memcpy(t.text, p.query, p.qlen), t.tlen = p.qlen;
     } else if (!rc) {
@@ -1617,7 +1619,8 @@ static int pg_bind(conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf *
     const pgstmt *t = k >= 0 ? &x->st[k] : NULL;
     imdb_param_desc pd[IMDB_MAX_PARAMS];
     memset(pd, 0, sizeof pd);
-    int dcols = t && t->klass == IMDB_STMT_PLAIN ? 0 : t && t->klass == IMDB_STMT_SHOW ? 1 : -1; /* its result's columns (-1: no describe) */
+    int dcols = t && t->klass == IMDB_STMT_PLAIN ? 0 : t && t->klass == IMDB_STMT_SHOW ? 1 : t && t->klass == IMDB_STMT_EXPLAIN ? 2 : -1; /* its
+                                                                                                    * result's columns (-1: no describe) */
     uint16_t np = 0;
     if (!rc && t->klass == IMDB_STMT_PREPARABLE) { /* the $n's types now, as its run binds; a describe refused: Parse's, else TEXT */
         imdb_result d;
@@ -1863,7 +1866,7 @@ static int pg_execute(imdbs *s, conn *c, pgx *x, const uint8_t *body, uint32_t n
     pthread_mutex_unlock(&s->mu);
     c->ses.disk_low = disk_low(s, IMDBSP_FREE_DATA, 0);
     bool was_open = c->ses.txn.open;
-    int rc = t->klass == IMDB_STMT_PLAIN || t->klass == IMDB_STMT_SHOW ? imdb_exec_one(&c->ses, t->text, t->tlen, NULL, 0, res, e)
+    int rc = t->klass == IMDB_STMT_PLAIN || t->klass == IMDB_STMT_SHOW || t->klass == IMDB_STMT_EXPLAIN ? imdb_exec_one(&c->ses, t->text, t->tlen, NULL, 0, res, e)
                                          : imdb_execute(&c->ses, t->eng, p->nv ? p->v : NULL, p->nv, res, e);
     pthread_mutex_lock(&s->mu);
     s->n.statements++;

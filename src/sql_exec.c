@@ -40,11 +40,19 @@ void imdb_session_cancel_held(imdb_session *s, bool on)
 
 static void prep_all_free(imdb_session *ss); /* P2 S9 */
 static void guc_end(imdb_session *s, bool commit); /* s102 */
+static void gset_take(const imdb_session *s, imdb_settings *g); /* s107 */
+static int pas_find(const char *name); /* s109 */
 
 void imdb_session_close(imdb_session *s)
 {
     if (s->txn.open) imdb_txn_rollback(s->db, &s->txn);
     guc_end(s, false); /* s102: its block's settings levels, and the offset zones only they held */
+    struct imdb_tz *cur_own = s->zone_own, *start_own = s->start.zone_own; /* s107: the start's may be another */
+    s->start.zone_own = NULL;
+    if (start_own && start_own != cur_own) {
+        imdb_tz_free(start_own);
+        imdb_free(start_own);
+    }
     prep_all_free(s); /* P2 S9 */
     imdb_free(s->seqcur); /* F2a-2 */
     s->seqcur = NULL;
@@ -5809,6 +5817,26 @@ static void col_types(const xctx *x, const sql_stmt *st, const sink *k, const im
     }
 }
 
+/* s104 (pgjdbc's getColumns): an item that calls a function no stored text holds (format 1's binders know none: current_schema,
+ * current_database, version, pg_get_expr, current_schemas) is named by its function, as PostgreSQL's FigureColname names a
+ * FuncCall (an element of current_schemas by its function too: an indirection's argument), so a client finds it by
+ * PostgreSQL's name (rs.getBytes("current_database") through a derived table's *). A call a view may hold keeps its text's
+ * name: a view's logged column names are its items', and its re-bind compares them */
+static bool pgonly_name(const sql_stmt *st, const sql_item *it, char *out, size_t n)
+{
+    const sql_expr *f = &st->ex[it->expr];
+    if (f->op != EX_FN) return false;
+    const char *nm = f->fn == FN_CURRENT_SCHEMA     ? "current_schema"
+                     : f->fn == FN_CURRENT_DATABASE ? "current_database"
+                     : f->fn == FN_VERSION          ? "version"
+                     : f->fn == FN_PG_GET_EXPR      ? "pg_get_expr"
+                     : f->fn == FN_CURRENT_SCHEMAS  ? "current_schemas"
+                                                    : NULL;
+    if (!nm) return false;
+    snprintf(out, n, "%s", nm);
+    return true;
+}
+
 /* the name of a result's column i: a star's the schema's; an item's alias, else its text (item_name); an aggregate item
  * that is no tree its function's and column's (COUNT(*) count, SUM(a) sum_a), AVG of a column avg_a. One function for
  * a run's result and for the bind-only pass's (P2 S11): a derived table's columns in that pass are the ones its run makes */
@@ -5825,24 +5853,36 @@ static void col_name(const xctx *x, const sql_stmt *st, const imdb_schema *s, ui
     else if (ax && ax->op == EX_AGG && ax->agg == AGG_AVG && !ax->dist && !ax->x3 && ax->l && st->ex[ax->l].op == EX_COL)
         snprintf(nm, n, "avg_%s", st->ex[ax->l].col);
     else if (it->expr && dcast_name(x, st, it, nm, n)) return; /* s97: a :: item, PostgreSQL's name */
+    else if (it->expr && pgonly_name(st, it, nm, n)) return; /* s104: a call no stored text holds, PostgreSQL's name */
     else if (it->expr || it->agg == AGG_NONE) item_name(x, it, nm, n);
     else if (it->agg == AGG_COUNT_STAR) snprintf(nm, n, "count");
     else snprintf(nm, n, "%s_%s", an[it->agg], it->col);
 }
 
-/* s101 (D40 #22): each output column's origin when it is one of t's columns as it stands (a star's, a plain item's): PostgreSQL's
- * RowDescription table OID and attribute number, the ones pg_attribute lists (imdb_pg_oid, the position + 1); t a base table
- * alone (a row set's, a view's and a chain's pseudo tables give none), an expression or an aggregate 0, as PostgreSQL's */
+/* s106: column c of t's origin, PostgreSQL's RowDescription table OID and attribute number: a base table's own (imdb_pg_oid, the
+ * position + 1: pg_attribute's numbers), a row set's its result's (a derived table's and a WITH's carried from the statement
+ * inside, as PostgreSQL's targetlist origins recurse into a subquery; a view's the view's own, expand_view's stamp); else 0 */
+static void origin_of(const xctx *x, const imdb_table *t, int c, uint32_t *rel, uint16_t *att)
+{
+    *rel = 0, *att = 0;
+    const imdb_result *rr = rset_res(x, t);
+    if (rr) {
+        if (c >= 0 && c < rr->ncols && c < (int)IMDB_MAX_COLS) *rel = rr->corel[c], *att = rr->catt[c];
+        return;
+    }
+    if (c < 0 || c >= t->s.ncols || t->s.id >= x->db->nt || x->db->t[t->s.id] != t || !t->hist.nvers) return;
+    *rel = imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 0);
+    *att = (uint16_t)(t->hist.vers[t->hist.nvers - 1].pos[c] + 1);
+}
+
+/* s101 (D40 #22): each output column's origin when it is one of t's columns as it stands (a star's, a plain item's): t's own or, s106,
+ * a row set's carried (origin_of); an expression or an aggregate 0, as PostgreSQL's */
 static void col_origins(const xctx *x, const sql_stmt *st, const sink *k, const imdb_table *t, imdb_result *r)
 {
-    if (t->s.id >= x->db->nt || x->db->t[t->s.id] != t || !t->hist.nvers) return;
-    const imdb_sver *v = &t->hist.vers[t->hist.nvers - 1];
     uint16_t n = st->star ? t->s.ncols : st->nitems;
     for (uint16_t i = 0; i < n && i < IMDB_MAX_COLS; i++) {
         int c = st->star ? (int)i : !st->items[i].expr && st->items[i].agg == AGG_NONE && k ? k->item_col[i] : -1;
-        if (c < 0 || c >= t->s.ncols) continue;
-        r->corel[i] = imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 0);
-        r->catt[i] = (uint16_t)(v->pos[c] + 1);
+        origin_of(x, t, c, &r->corel[i], &r->catt[i]);
     }
 }
 
@@ -6435,7 +6475,10 @@ static int expand_view(xctx *x, const sql_stmt *st, imdb_view *v, imdb_table **o
         same = rs->r.ctype[c] == d->cols[c].type && (d->cols[c].type != IMDB_T_DECIMAL || rs->r.cscale[c] == d->cols[c].scale) &&
                (d->cols[c].type != IMDB_T_ENUM || rs->r.ceid[c] == d->cols[c].eid); /* F3g */
     if (!same) return imdb_fail(e, IMDB_ERR_STATE, "view %s no longer matches its definition", v->name);
-    for (uint16_t c = 0; c < d->ncols; c++) res_name(&rs->r, c, d->cols[c].name);
+    for (uint16_t c = 0; c < d->ncols; c++) { /* s106: a view's column's origin the view's own (PostgreSQL's: its OID, the column's number) */
+        res_name(&rs->r, c, d->cols[c].name);
+        rs->r.corel[c] = imdb_pg_oid(IMDB_PGOID_VIEW, v->id, 0), rs->r.catt[c] = (uint16_t)(c + 1);
+    }
     if (rset_table(x, rs, e)) return e->code;
     x->vis[x->nvis++] = rs;
     *out = rs->t;
@@ -6540,6 +6583,7 @@ int imdb_priv_kind_need(int kind)
     case ST_SHOW_REPLICATION: /* (this session's last commit's replication: ss->last_repl) */
     case ST_SHOW_VAR: case ST_SET_SESSCHAR: /* N2a slice 3a: the session's own (SHOW is_superuser its role's) */
     case ST_VACUUM: case ST_ANALYZE: /* s97: of no effect, names alone (as SHOW TABLES gives them: PostgreSQL's skips a non-owner's with a WARNING) */
+    case ST_DISCARD: /* s107: the session's own (its settings, prepared statements, sequences' currval) */
         return NEED_ANY;
     case ST_SELECT: case ST_INSERT: case ST_UPDATE: case ST_DELETE: case ST_COPY_FROM: case ST_COPY_TO:
     case ST_SHOW_HISTORY: case ST_SHOW_GRANTS: case ST_EXPLAIN: /* (EXPLAIN: Gate A asks for the explained kind) */
@@ -6572,6 +6616,7 @@ int imdb_ro_kind_need(int kind)
     case ST_RELEASE: case ST_SET_TXN: case ST_SET_SESSCHAR: case ST_SET: case ST_PREPARE: case ST_DEALLOCATE:
     case ST_EXECUTE: case ST_CHECKPOINT: case ST_COMPACT:
     case ST_VACUUM: case ST_ANALYZE: /* s97: PostgreSQL 14's COMMAND_OK_IN_READ_ONLY_TXN (unverified live) */
+    case ST_DISCARD: /* s107: writes nothing (PostgreSQL's ALL refused in a block, before this) */
         return IMDB_RO_TAKEN;
     case ST_SELECT: case ST_INSERT: case ST_UPDATE: case ST_DELETE: case ST_COPY_FROM: case ST_COPY_TO: case ST_EXPLAIN:
     case ST_VERIFY: case ST_SHOW_TABLES: case ST_SHOW_DIGEST: case ST_SHOW_HISTORY: case ST_SHOW_LOG: case ST_SHOW_LAKE:
@@ -6601,10 +6646,11 @@ static bool set_open(const char *name)
                                        "statement_memory", "statement_row_limit", "transaction_timeout",
                                        "idle_in_transaction_timeout", "statement_timeout", "default_transaction_isolation",
                                        "min_commit", "default_transaction_read_only", /* slice 3a */
-                                       "application_name", "extra_float_digits", "datestyle", "client_encoding"}; /* 3b */
+                                       "application_name", "extra_float_digits", "datestyle", "client_encoding", /* 3b */
+                                       "standard_conforming_strings", "intervalstyle"}; /* s109: and pas_def's, below */
     for (size_t i = 0; i < sizeof open / sizeof open[0]; i++)
         if (!strcmp(name, open[i])) return true;
-    return false;
+    return pas_find(name) >= 0; /* s109: the passive settings, anyone's */
 }
 
 /* N1e stage two: SET of a setting the server caps for a role: a role under its cap may lower it, never set it to 0 (none)
@@ -6694,19 +6740,115 @@ static void demoted_reset(imdb_session *ss)
  * undoes the levels at and past the savepoint's; RELEASE merges them into the savepoint's own. Session state alone: nothing
  * logged, nothing a replica or VERIFY reads. Levels are sparse (one only where a SET happened), so a transaction's
  * savepoints cost nothing here until a SET */
-typedef struct gset {
-    bool cross_check, show_identity, default_iso_unc, default_ro;
-    int access_path, join_plan;
-    uint64_t min_commit, row_limit, stmt_memory;
-    uint32_t sync_replicas, sync_wait_ms, slow_ms, stmt_timeout_ms, txn_timeout_ms, idle_timeout_ms;
-    uint8_t default_iso, efd, dsorder;
-    const struct imdb_tz *zone;
-    struct imdb_tz *zone_own;
-    char zone_name[IMDB_MAX_TZ_NAME + 1];
-    char app_name[64];
-} gset;
+typedef imdb_settings gset; /* s107: sql.h's, the session's start values one */
 enum { G_ZONE, G_CROSS, G_PATH, G_JOIN, G_IDENT, G_SYNCR, G_SYNCW, G_MEM, G_SLOW, G_ROWLIM, G_TXNTO, G_IDLETO, G_STMTTO, G_MINC,
-       G_ISO, G_RO, G_APP, G_EFD, G_DS, G__N };
+       G_ISO, G_RO, G_APP, G_EFD, G_DS, G_PAS0, G__N = G_PAS0 + IMDB_NPASSIVE }; /* s109: each passive setting its own group */
+
+/* s109: the settings PostgreSQL's clients send that change nothing here (pg_dump's preamble, Rails', migration tools'): taken at
+ * the values PostgreSQL has that mean what imagedb does, SHOW giving them back (PostgreSQL's default while unset); kind: 1
+ * client_min_messages' levels (NOTICEs are sent whatever it says), 2 search_path's list (the parser's canonical form), 3 a
+ * timeout's milliseconds (no effect: imagedb waits for no lock, and its own idle timeout is idle_in_transaction_timeout), 4
+ * synchronous_commit (no effect: a commit is as durable as the database's options make it, never less), 5 a boolean, 6
+ * xmloption, 7 a tablespace ('' or pg_default), 8 an access method (heap) */
+enum { PAS_CMM, PAS_PATH, PAS_LOCK_TO, PAS_IDLE_TO, PAS_SYNC, PAS_ROWSEC, PAS_CFB, PAS_XML, PAS_TS, PAS_TAM, PAS__N };
+_Static_assert(PAS__N == IMDB_NPASSIVE, "the session's passive settings");
+static const struct {
+    const char *name, *dflt;
+    uint8_t kind;
+} pas_def[PAS__N] = {{"client_min_messages", "notice", 1},  {"search_path", "\"$user\", public", 2},
+                     {"lock_timeout", "0", 3},             {"idle_in_transaction_session_timeout", "0", 3},
+                     {"synchronous_commit", "on", 4},      {"row_security", "on", 5},
+                     {"check_function_bodies", "on", 5},   {"xmloption", "content", 6},
+                     {"default_tablespace", "", 7},        {"default_table_access_method", "heap", 8}};
+
+static int pas_find(const char *name)
+{
+    for (int q = 0; q < PAS__N; q++)
+        if (!strcasecmp(name, pas_def[q].name)) return q;
+    return -1;
+}
+
+static bool pas_bool(const char *v, bool *on)
+{
+    if (!strcmp(v, "on") || !strcmp(v, "true") || !strcmp(v, "yes") || !strcmp(v, "1")) return *on = true;
+    if (!strcmp(v, "off") || !strcmp(v, "false") || !strcmp(v, "no") || !strcmp(v, "0")) return !(*on = false);
+    return false;
+}
+
+/* s109 (the 22:4x review): a search_path's text, the parser's canonical list or a startup setting's raw one (pgjdbc's
+ * currentSchema, options=-c search_path=...), held to imagedb's one schema: elements split at commas, spaces trimmed, a pair
+ * of double quotes taken off; "$user", public and pg_catalog alone; '', an empty text or "" the empty list; out the
+ * canonical text (PostgreSQL's SHOW) */
+static bool path_canon(const char *v, char *out, size_t cap)
+{
+    size_t k = 0, n = strlen(v);
+    out[0] = 0;
+    if (!n || !strcmp(v, "\"\"") || !strcmp(v, "''")) return snprintf(out, cap, "\"\"") > 0;
+    for (size_t i = 0; i <= n;) {
+        size_t j = i;
+        while (j < n && v[j] != ',') j++;
+        size_t a = i, b = j;
+        while (a < b && v[a] == ' ') a++;
+        while (b > a && v[b - 1] == ' ') b--;
+        if (b - a >= 2 && v[a] == '"' && v[b - 1] == '"') a++, b--;
+        const char *c = b - a == 5 && !memcmp(v + a, "$user", 5)        ? "\"$user\""
+                        : b - a == 6 && !memcmp(v + a, "public", 6)     ? "public"
+                        : b - a == 10 && !memcmp(v + a, "pg_catalog", 10) ? "pg_catalog"
+                                                                            : NULL;
+        if (!c) return false;
+        size_t cl = strlen(c);
+        if (k + (k ? 2 : 0) + cl + 1 > cap) return false;
+        if (k) out[k++] = ',', out[k++] = ' ';
+        memcpy(out + k, c, cl + 1);
+        k += cl;
+        i = j + 1;
+    }
+    return true;
+}
+
+/* SET of passive setting q to v (the parser's text: an identifier lowercased, search_path's list canonical) */
+static int pas_set(imdb_session *ss, int q, const char *v, imdb_err *e)
+{
+    static const char *const cmm[] = {"debug5", "debug4", "debug3", "debug2", "debug1", "log", "notice", "warning", "error"};
+    static const char *const syn[] = {"local", "remote_write", "remote_apply"};
+    char out[IMDB_MAX_IDENT + 1] = ""; /* (a SET value's own bound) */
+    bool on = false, ok = false;
+    switch (pas_def[q].kind) {
+    case 1:
+        for (size_t i = 0; i < sizeof cmm / sizeof *cmm && !ok; i++) ok = !strcmp(v, cmm[i]);
+        if (ok) snprintf(out, sizeof out, "%s", v);
+        break;
+    case 2: ok = path_canon(v, out, sizeof out); break; /* (the 22:4x review: a startup's value is checked here too) */
+    case 3: {
+        int64_t ms;
+        imdb_err ep = {0};
+        ok = !imdb_parse_int64(v, strlen(v), &ms, &ep) && ms >= 0 && ms <= IMDB_MAX_STATEMENT_TIMEOUT_MS;
+        if (ok) snprintf(out, sizeof out, "%lld", (long long)ms);
+        break;
+    }
+    case 4:
+        for (size_t i = 0; i < sizeof syn / sizeof *syn && !ok; i++) ok = !strcmp(v, syn[i]);
+        if (ok) snprintf(out, sizeof out, "%s", v);
+        else if ((ok = pas_bool(v, &on))) snprintf(out, sizeof out, "%s", on ? "on" : "off");
+        break;
+    case 5:
+        if ((ok = pas_bool(v, &on))) snprintf(out, sizeof out, "%s", on ? "on" : "off");
+        break;
+    case 6: ok = !strcmp(v, "content") || !strcmp(v, "document"), snprintf(out, sizeof out, "%s", v); break;
+    case 7: ok = !v[0] || !strcmp(v, "pg_default"), snprintf(out, sizeof out, "%s", v); break;
+    case 8: ok = !strcmp(v, "heap"), snprintf(out, sizeof out, "%s", v); break;
+    default: break;
+    }
+    if (!ok && pas_def[q].kind == 2)
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "search_path names \"$user\", public and pg_catalog alone (imagedb has one schema, "
+                                                  "public)");
+    if (!ok)
+        return imdb_fail(e, pas_def[q].kind && pas_def[q].kind < 7 ? IMDB_ERR_INVALID : IMDB_ERR_UNSUPPORTED,
+                         "invalid value for parameter \"%s\" (imagedb takes PostgreSQL's values that change nothing here)",
+                         pas_def[q].name);
+    memcpy(ss->pas[q], out, sizeof ss->pas[q]);
+    return IMDB_OK;
+}
 _Static_assert(G__N <= 32, "a group a bit of a uint32_t");
 typedef struct glevel {
     uint32_t at;        /* its nest level: the savepoints held when its SETs ran */
@@ -6733,6 +6875,7 @@ static void gset_take(const imdb_session *s, gset *g)
     g->zone = s->zone, g->zone_own = s->zone_own;
     memcpy(g->zone_name, s->zone_name, sizeof g->zone_name);
     memcpy(g->app_name, s->app_name, sizeof g->app_name);
+    memcpy(g->pas, s->pas, sizeof g->pas); /* s109 */
 }
 
 /* group k's fields from src into dst (a gset or the session through gset_put) */
@@ -6758,7 +6901,9 @@ static void gset_copy(gset *d, const gset *s, int k)
     case G_APP: memcpy(d->app_name, s->app_name, sizeof d->app_name); break;
     case G_EFD: d->efd = s->efd; break;
     case G_DS: d->dsorder = s->dsorder; break;
-    default: break;
+    default: /* s109: a passive setting's own */
+        if (k >= G_PAS0 && k < G__N) memcpy(d->pas[k - G_PAS0], s->pas[k - G_PAS0], sizeof d->pas[0]);
+        break;
     }
 }
 
@@ -6785,6 +6930,8 @@ static uint32_t gset_groups(const char *name)
         {"datestyle", G_DS}};
     for (size_t i = 0; i < sizeof t / sizeof *t; i++)
         if (!strcmp(name, t[i].n)) return 1u << t[i].k;
+    int q = pas_find(name); /* s109 */
+    if (q >= 0) return 1u << (G_PAS0 + q);
     return 0;
 }
 
@@ -6805,6 +6952,7 @@ static void gset_put(imdb_session *s, const gset *g, int k)
     s->zone = cur.zone, s->zone_own = cur.zone_own;
     memcpy(s->zone_name, cur.zone_name, sizeof s->zone_name);
     memcpy(s->app_name, cur.app_name, sizeof s->app_name);
+    memcpy(s->pas, cur.pas, sizeof s->pas); /* s109 */
     if (s->enforce)
         s->su_set |= k == G_CROSS ? SU_CROSS : k == G_SLOW ? SU_SLOW : k == G_SYNCR || k == G_SYNCW ? SU_SYNC : k == G_MEM ? SU_MEMORY : 0;
 }
@@ -6813,7 +6961,7 @@ static void gset_put(imdb_session *s, const gset *g, int k)
  * touched the zone, a level's masked where its state is SET_LOCAL */
 static void zone_release(imdb_session *s, struct imdb_tz *z)
 {
-    if (!z || z == s->zone_own) return;
+    if (!z || z == s->zone_own || z == s->start.zone_own) return; /* s107: the start's too */
     for (uint32_t i = 0; s->gs && i < s->gs->n; i++) {
         const glevel *l = &s->gs->lv[i];
         uint32_t b = 1u << G_ZONE;
@@ -6997,6 +7145,30 @@ static int guc_after_set(imdb_session *s, uint32_t m, bool local, bool txn, cons
     return rc;
 }
 
+/* s107 (PostgreSQL's RESET and SET ... TO DEFAULT): the groups the name names (all: every one) put back to the session's start
+ * values (imdb_session.start), then noted as a SET is (a block's ROLLBACK undoes it); client_encoding's none (UTF8 alone);
+ * a read-only name and an unknown one refused as SET refuses them */
+static int guc_reset(imdb_session *s, const sql_stmt *st, bool txn, const gset *g0, imdb_result *r, imdb_err *e)
+{
+    static const char *const ro[] = {"server_version", "server_version_num", "server_encoding", "integer_datetimes",
+                                     "in_hot_standby", "max_identifier_length", "is_superuser"};
+    uint32_t m = st->set_reset == 3 ? (1u << G__N) - 1 : gset_groups(st->set_name); /* 3: RESET ALL */
+    if (!m && strcmp(st->set_name, "client_encoding")) {
+        for (size_t i = 0; i < sizeof ro / sizeof *ro; i++)
+            if (!strcmp(st->set_name, ro[i])) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "parameter \"%s\" cannot be changed", ro[i]);
+        return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_OBJECT, "unrecognized configuration parameter \"%s\"",
+                           st->set_name);
+    }
+    for (int k = 0; k < G__N; k++)
+        if (m & (1u << k)) gset_put(s, &s->start, k);
+    int rc = guc_after_set(s, m, st->set_local, txn, g0, r, e);
+    if (!rc) {
+        snprintf(r->status, sizeof r->status, st->set_reset != 2 ? "RESET %s" : "SET %s = DEFAULT", st->set_name);
+        if (st->set_reset != 2) snprintf(r->verb, sizeof r->verb, "RESET"); /* PostgreSQL's tag */
+    }
+    return rc;
+}
+
 static int gate_kind(const imdb_session *ss, const sql_stmt *st, imdb_err *e)
 {
     if (!ss->role) return imdb_fail(e, IMDB_ERR_PRIVILEGE, "permission denied: this session acts as no role");
@@ -7008,7 +7180,8 @@ static int gate_kind(const imdb_session *ss, const sql_stmt *st, imdb_err *e)
     int need = imdb_priv_kind_need(st->kind == ST_EXPLAIN ? st->explained : st->kind);
     if (need == NEED_SUPER || need < 0)
         return imdb_fail(e, IMDB_ERR_PRIVILEGE, "permission denied: this statement needs a superuser");
-    if (st->kind == ST_SET && !set_open(st->set_name))
+    if (st->kind == ST_SET && !set_open(st->set_name) && st->set_reset != 3) /* s107: RESET ALL
+                                                                                                    * anyone's: its start values */
         return imdb_fail(e, IMDB_ERR_PRIVILEGE, "permission denied: SET %s needs a superuser", st->set_name);
     return IMDB_OK;
 }
@@ -8726,6 +8899,19 @@ typedef struct jctx {
     uint16_t nresid;
 } jctx;
 
+/* s106: a join's output columns' origins: each plain item's or star's column back to its side and that side's column (m[], kc[]:
+ * the identity unless the join is projected), then that side's origin (a base table's, a row set's carried) */
+static void join_origins(const xctx *x, const sql_stmt *st, const sink *k, const jctx *j, imdb_result *r)
+{
+    uint16_t n = st->star ? (uint16_t)(j->m[0] + j->m[1]) : st->nitems;
+    for (uint16_t i = 0; i < n && i < IMDB_MAX_COLS; i++) {
+        int c = st->star ? (int)i : !st->items[i].expr && st->items[i].agg == AGG_NONE && k ? k->item_col[i] : -1;
+        if (c < 0 || c >= j->m[0] + j->m[1]) continue;
+        int s = c < j->m[0] ? 0 : 1;
+        origin_of(x, j->t[s], s ? j->kc[1][c - j->m[0]] : j->kc[0][c], &r->corel[i], &r->catt[i]);
+    }
+}
+
 enum { JOIN_CHUNK = 1u << 16 }; /* more than IMDB_MAX_TEXT: a chunk holds any value whole */
 
 /* a join key as the map takes it: TEXT (and F3e a DECIMAL) itself, every other type its int64; false: NULL */
@@ -9753,7 +9939,10 @@ static int xp_join(xctx *x, const sql_stmt *st, jctx *j, qspec q[2], const jplan
         sink_free(&k);
         return rc;
     }
-    if (x->probe_r) probe_types(x, st, &k, &j->ct->s, x->probe_r); /* P2 S4b: the bind-only pass */
+    if (x->probe_r) { /* P2 S4b: the bind-only pass; s106: its columns' origins */
+        probe_types(x, st, &k, &j->ct->s, x->probe_r);
+        join_origins(x, st, &k, j, x->probe_r);
+    }
     static const char *const KIND[] = {"JOIN", "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "CROSS JOIN"};
     char jd[XP_DETAIL]; /* P2 S3: every kind, its key pairs, its other conditions */
     size_t jn = 0;
@@ -11887,7 +12076,7 @@ static int exec_select(xctx *x, const sql_stmt *st, imdb_result *r, xplain *xp, 
     if (xp) { /* P1 Q1: the plan, not run */
         if (!rc) xp_single(x, st, &q, &k, p1, xp);
         if (!rc && x->probe_r) probe_types(x, st, &k, &t->s, x->probe_r); /* P2 S4b: the bind-only pass */
-        if (!rc && x->probe_r && !q.rset) col_origins(x, st, &k, t, x->probe_r); /* s101: a base table's columns' origins */
+        if (!rc && x->probe_r) col_origins(x, st, &k, t, x->probe_r); /* s101: a base table's columns' origins; s106 a row set's */
         sink_free(&k);
         return rc;
     }
@@ -14404,6 +14593,28 @@ static int exec_deallocate(imdb_session *ss, const sql_stmt *st, imdb_result *r,
     return IMDB_OK;
 }
 
+/* s107 (PostgreSQL's DISCARD): ALL outside a block alone (PostgreSQL's 25001): every setting its start value, every prepared
+ * statement deallocated (the v3 front end's too: a portal of one is refused 26000 after, as DEALLOCATE ALL's), the sequences'
+ * currval and lastval forgotten; SEQUENCES the last alone; PLANS and TEMP nothing (imagedb keeps no plan and has no temporary
+ * table) */
+static int exec_discard(imdb_session *ss, const sql_stmt *st, bool txn, imdb_result *r, imdb_err *e)
+{
+    static const char *const what[] = {"ALL", "PLANS", "SEQUENCES", "TEMP"};
+    if (st->discard > 3) return imdb_fail(e, IMDB_ERR_STATE, "a DISCARD of no kind");
+    if (st->discard == 0 && txn) return imdb_fail(e, IMDB_ERR_STATE, "DISCARD ALL cannot run inside a transaction block");
+    if (st->discard == 0) {
+        gset g0;
+        gset_take(ss, &g0);
+        for (int k = 0; k < G__N; k++) gset_put(ss, &ss->start, k);
+        zone_release(ss, g0.zone_own);
+        while (ss->prep && ss->prep->n) prep_drop(ss, (uint16_t)(ss->prep->n - 1));
+    }
+    if (st->discard == 0 || st->discard == 2) ss->nseqcur = 0, ss->has_lastval = false;
+    snprintf(r->status, sizeof r->status, "DISCARD %s", what[st->discard]);
+    snprintf(r->verb, sizeof r->verb, "DISCARD %s", what[st->discard]);
+    return IMDB_OK;
+}
+
 /* SHOW PREPARED: the session's, by name: its declared types, its text (as written, if it is UTF-8), its runs */
 /* P2: SHOW TIME ZONE: the session's zone as SET */
 static int exec_show_timezone(const imdb_session *ss, imdb_result *r, imdb_err *e)
@@ -14493,6 +14704,15 @@ static const char *show_var(const imdb_session *ss, const char *n, const char **
     SN("max_identifier_length", "%u", (unsigned)IMDB_MAX_IDENT);
     SV("is_superuser", !ss->enforce || imdb_role_superuser(&ss->db->rc, ss->role) ? "on" : "off");
     SV("in_hot_standby", ss->db->replica ? "on" : "off"); /* a replica's handle (the server refuses one: its startup's off) */
+    else { /* s109: a passive setting: its value, PostgreSQL's default while unset */
+        int q = pas_find(n);
+        if (q >= 0) {
+            const char *pv = ss->pas[q][0] ? ss->pas[q] : pas_def[q].dflt;
+            col = pas_def[q].name;
+            if (pas_def[q].kind == 3) ms_text(buf, bufn, strtoull(pv, NULL, 10)), v = buf;
+            else v = pv;
+        }
+    }
 #undef SV
 #undef SN
 #undef ST
@@ -14575,6 +14795,7 @@ static bool group_neutral(int kind)
     case ST_SHOW_STATS: case ST_SHOW_TRANSACTIONS: case ST_SHOW_PREPARED: case ST_SHOW_TIMEZONE: case ST_SHOW_VAR:
     case ST_SET_SESSCHAR: /* N2a slice 3a */
     case ST_VACUUM: case ST_ANALYZE: /* s97: nothing logged, nothing synced */
+    case ST_DISCARD: /* s107 */
         return true;
     default:
         return false;
@@ -14629,6 +14850,7 @@ const char *imdb_stmt_verb(int kind)
     case ST_REVOKE: return "REVOKE";
     case ST_TRUNCATE: return "TRUNCATE TABLE"; /* s94: PostgreSQL's tag (no count: pgfe_tag prints the verb alone) */
     case ST_VACUUM: return "VACUUM"; /* s97: PostgreSQL's tags */
+    case ST_DISCARD: return "DISCARD"; /* s107: its run sets the whole tag (DISCARD ALL) */
     case ST_ANALYZE: return "ANALYZE";
     default: return NULL;
     }
@@ -14643,6 +14865,7 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
 static int exec_stmt_body(imdb_session *ss, sql_stmt *st, bool owned, const char *sql, size_t len, const imdb_value *params,
                           uint32_t nparams, const char *pname, imdb_result *r, imdb_err *e)
 {
+    if (!ss->start_taken) gset_take(ss, &ss->start), ss->start_taken = true; /* s107: its reset values */
     if (ss->gs && !ss->txn.open) guc_end(ss, ss->gs->committed);
     int rc = exec_stmt_core(ss, st, owned, sql, len, params, nparams, pname, r, e);
     if (ss->gs && !ss->txn.open) guc_end(ss, ss->gs->committed); /* after its COMMIT's replica wait, which a SET LOCAL may set */
@@ -14761,6 +14984,7 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
                    st->kind == ST_RELEASE || st->kind == ST_SET_TXN || st->kind == ST_PREPARE || st->kind == ST_DEALLOCATE ||
                    st->kind == ST_SHOW_PREPARED || st->kind == ST_SHOW_TIMEZONE || /* P2 S9, P2: the session's, no transaction's */
                    st->kind == ST_SHOW_VAR || st->kind == ST_SET_SESSCHAR || /* N2a slice 3a: the session's and its block's modes alone */
+                   st->kind == ST_DISCARD || /* s107: the session's own */
                    st->kind == ST_VACUUM || st->kind == ST_ANALYZE; /* s97: no transaction's: nothing read or written (a block's VACUUM refused at its run) */
     /* R1: a cancel asked for before this statement is dropped; what runs to its end (COMMIT, the statements that commit
      * on their own, the physical ones) is never checked, so neither a cancel nor the deadline cuts a logged op part
@@ -15140,6 +15364,7 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
     case ST_DELETE: rc = exec_delete(&x, st, r, NULL, e); break;
     case ST_TRUNCATE: rc = exec_truncate(&x, st, r, e); break; /* s94 */
     case ST_VACUUM: case ST_ANALYZE: rc = exec_vacuum(&x, st, txn, r, e); break; /* s97 */
+    case ST_DISCARD: rc = exec_discard(ss, st, txn, r, e); break; /* s107 */
     case ST_SELECT: rc = exec_select(&x, st, r, NULL, e); break;
     case ST_EXPLAIN: rc = exec_explain(&x, st, r, e); break;
     case ST_PREPARE: rc = exec_prepare(ss, st, sql, r, e); break; /* P2 S9 */
@@ -15359,6 +15584,10 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
     case ST_SET: {
         gset g0; /* s102 (D40 #15): the settings before this SET (its prior, or a SET LOCAL's masked value) */
         gset_take(ss, &g0);
+        if (st->set_reset) { /* s107: RESET, SET ... TO DEFAULT, SET TIME ZONE DEFAULT and LOCAL: the session's start value */
+            rc = guc_reset(ss, st, txn, &g0, r, e);
+            break;
+        }
         if (strcmp(st->set_name, "timezone") == 0) { /* P2: SET TIME ZONE 'name' (or timezone = 'name'), DEFAULT, LOCAL */
             const struct imdb_tz *z = NULL;
             if (!st->set_zone) {
@@ -15518,6 +15747,14 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
             if (imdb_parse_int64(st->set_value, strlen(st->set_value), &v, e) || v < 0)
                 rc = imdb_fail(e, IMDB_ERR_INVALID, "min_commit is a commit number (0: no requirement)");
             else ss->min_commit = (uint64_t)v;
+        } else if (pas_find(st->set_name) >= 0) { /* s109: a passive setting, PostgreSQL's values that change nothing here */
+            rc = pas_set(ss, pas_find(st->set_name), st->set_value, e);
+        } else if (strcmp(st->set_name, "standard_conforming_strings") == 0 || strcmp(st->set_name, "intervalstyle") == 0) {
+            bool scs = st->set_name[0] == 's', on = false; /* s109: SHOW's one value each, taken as SET */
+            if (scs ? !pas_bool(st->set_value, &on) || !on : strcmp(st->set_value, "postgres") != 0)
+                rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, scs ? "standard_conforming_strings is on in imagedb (a backslash in a string is a "
+                                                               "character)"
+                                                             : "IntervalStyle is postgres in imagedb (its INTERVAL text)");
         } else {
             rc = imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_OBJECT, "unknown setting %s (cross_check, access_path, join_plan, identity, min_commit, idle_in_transaction_timeout, statement_memory, statement_row_limit, statement_timeout, slow_statement_ms, sync_replicas, transaction_timeout, sync_timeout_ms, default_transaction_isolation, default_transaction_read_only, application_name, extra_float_digits, DateStyle, client_encoding)",
                            st->set_name);
@@ -15765,7 +16002,8 @@ int imdb_stmt_probe(const char *sql, size_t len, int *klass, uint16_t *nparam, b
         *txexit = k == ST_COMMIT || k == ST_ROLLBACK || k == ST_ROLLBACK_TO;
         *klass = k == ST_SELECT || k == ST_INSERT || k == ST_UPDATE || k == ST_DELETE ? IMDB_STMT_PREPARABLE
                  : k == ST_SHOW_VAR || k == ST_SHOW_TIMEZONE ? IMDB_STMT_SHOW /* N2a slice 3a: described unrun */
-                 : k == ST_EXPLAIN || k == ST_VERIFY || k == ST_COPY_TO || k == ST_COPY_FROM || k == ST_EXECUTE ||
+                 : k == ST_EXPLAIN ? IMDB_STMT_EXPLAIN /* s104 (D40 #7): described unrun, its plan made at the Execute */
+                 : k == ST_VERIFY || k == ST_COPY_TO || k == ST_COPY_FROM || k == ST_EXECUTE ||
                          (imdb_stmt_verb(k) && !strcmp(imdb_stmt_verb(k), "SHOW"))
                      ? IMDB_STMT_ROWS
                      : IMDB_STMT_PLAIN;
@@ -15779,6 +16017,17 @@ bool imdb_prepared_has(const imdb_session *s, const char *name) { return prep_fi
 
 /* N2a slice 3a: an IMDB_STMT_SHOW's columns as its run gives them, no row (the extended protocol's Describe): SHOW name's one
  * TEXT column by the setting's spelling, SHOW TIME ZONE's; a name imagedb has not refused as its run refuses it (42704) */
+/* s104 (D40 #7): EXPLAIN through the extended protocol: the columns its run gives (exec_explain's item and detail), whatever it
+ * explains, no row; its rows, the plan, made at the Execute by its text run as written (PostgreSQL's QUERY PLAN is one column,
+ * imagedb's two: the simple protocol's difference already) */
+int imdb_explain_describe(imdb_result *r, imdb_err *e)
+{
+    res_cols(r, 2);
+    res_name(r, 0, "item");
+    res_name(r, 1, "detail");
+    return res_finish(r, e);
+}
+
 int imdb_show_describe(const imdb_session *ss, const char *sql, size_t len, imdb_result *r, imdb_err *e)
 {
     sql_stmt *st = imdb_alloc(sizeof *st, e);
@@ -16042,6 +16291,11 @@ int imdb_session_startup_set(imdb_session *ss, const char *name, size_t nl, cons
     imdb_op_enter(ss->db);
     rc = exec_stmt_body(ss, st, true, "SET", 3, NULL, 0, NULL, &r, e);
     imdb_op_leave(ss->db);
+    if (!rc) { /* s107: a startup setting is the session's reset value (PostgreSQL's); the start's old offset zone let go */
+        struct imdb_tz *was = ss->start.zone_own;
+        gset_take(ss, &ss->start);
+        zone_release(ss, was);
+    }
     imdb_result_free(&r);
     return rc;
 }
