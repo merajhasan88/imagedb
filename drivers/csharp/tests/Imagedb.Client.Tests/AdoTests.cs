@@ -354,8 +354,8 @@ public static class AdoTests
             T.Eq(18, r.FieldCount, "18 columns");
             T.Check(r.HasRows, "rows");
             for (int k = 0; k < 18; k++) T.Eq(types[k], r.GetFieldType(k), "GetFieldType " + r.GetName(k));
-            T.Eq("INT64,INT64,INT64,INT64,DECIMAL(*,2),DECIMAL(*,6),FLOAT64,BOOL,TEXT,TEXT,TIMESTAMP,TIMESTAMPTZ,DATE,TIME,UUID,BYTEA,INTERVAL,ENUM",
-                 string.Join(",", Enumerable.Range(0, 18).Select(r.GetDataTypeName)), "GetDataTypeName (COLUMNS as imagedb-server sends it: §4 DEFECTS D9)");
+            T.Eq("INT64,INT64,SMALLINT,INTEGER,DECIMAL(10,2),DECIMAL(38,6),FLOAT64,BOOL,TEXT,VARCHAR(5),TIMESTAMP,TIMESTAMPTZ,DATE,TIME,UUID,BYTEA,INTERVAL,ENUM",
+                 string.Join(",", Enumerable.Range(0, 18).Select(r.GetDataTypeName)), "GetDataTypeName (COLUMNS as imagedb-server sends it: s101 a base table's widths)");
             T.Eq(5, r.GetOrdinal("W"), "GetOrdinal ignoring case after an exact miss");
             // row 1
             T.Check(r.Read(), "row 1");

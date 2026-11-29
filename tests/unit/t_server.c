@@ -7516,7 +7516,8 @@ static void t_server_pg_errors(void)
     /* s100 (2, 3): the regular expression operators (BOOL), a construct outside the subset refused by name (0A000);
      * current_schemas' two forms */
     PGQ(&c, "SELECT 'abc' ~ 'b' AS m, 'abc' !~* 'B' AS n", "T[m:16 n:16] D[t|f] C[SELECT 1] Z[I]");
-    PGQ(&c, "SELECT 'a' ~ '\\d'", "E[0A000] Z[I]");
+    PGQ(&c, "SELECT 'a' ~ '\\w'", "E[0A000] Z[I]"); /* s104: \d is taken now; \w stays refused */
+    PGQ(&c, "SELECT 'a' ~ '\\d' AS d", "T[d:16] D[f] C[SELECT 1] Z[I]");
     PGQ(&c, "SELECT 'public' = ANY (current_schemas(true)) AS a, (current_schemas(false))[1] AS b",
         "T[a:16 b:25] D[t|public] C[SELECT 1] Z[I]");
     PGQ(&c, "SELECT current_schemas(true)", "E[0A000] Z[I]");

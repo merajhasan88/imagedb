@@ -488,8 +488,9 @@ static void t_trunc_limits(void)
     /* the work limit: rows tested, as a DELETE's */
     TAKEN(&s, "SET statement_row_limit = 1");
     ans r = q(&s, "TRUNCATE b");
-    SOFT(r.rc == IMDB_ERR_LIMIT && one(&s, "SELECT COUNT(*) FROM b") == 2);
-    TAKEN(&s, "SET statement_row_limit = 0");
+    SOFT(r.rc == IMDB_ERR_LIMIT);
+    TAKEN(&s, "SET statement_row_limit = 0"); /* before the count: under a limit of 1 its own SELECT would be refused */
+    SOFT(one(&s, "SELECT COUNT(*) FROM b") == 2);
     TAKEN(&s, "TRUNCATE b");
     CHECK(one(&s, "SELECT COUNT(*) FROM b") == 0);
     /* s97: CASCADE's tables count in the same room, each refused before its first delete */

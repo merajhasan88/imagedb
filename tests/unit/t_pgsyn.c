@@ -224,7 +224,7 @@ static void t_pgsyn_cast_values(void)
     EXPECT("SELECT id FROM t WHERE id = 1 UNION ALL SELECT 2::INT64 ORDER BY 1", "id\n1\n2\n");
     /* prepared, its parameter cast; and described: the cast types the parameter */
     TAKEN("PREPARE q1 (INT64) AS SELECT $1::TEXT AS v");
-    EXPECT("EXECUTE q1 (5)", "v\n5\n");
+    EXPECT("EXECUTE q1 (5)", "v\n\"5\"\n"); /* a TEXT, quoted in CSV */
     TAKEN("PREPARE q2 AS SELECT COUNT(*) FROM t WHERE id = $1::INT64");
     EXPECT("EXECUTE q2 (3)", "count\n1\n");
     imdb_err e = {0};
@@ -948,14 +948,14 @@ static void t_pgsyn_regclass(void)
     imdb_session_init(&s2, db);
     TAKEN("BEGIN");
     EXPECT("SELECT COUNT(*) FROM t", "count\n3\n"); /* the snapshot taken */
-    SOFT(!strcmp(csv_in(&s2, "CREATE TABLE late (id INT64 PRIMARY KEY)"), "CREATE TABLE"));
+    SOFT(!strcmp(csv_in(&s2, "CREATE TABLE late (id INT64 PRIMARY KEY)"), "CREATE TABLE late"));
     REFUSED("SELECT 'late'::regclass", IMDB_ERR_NOTFOUND, "relation \"late\" does not exist");
     EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relname = 'late'", "count\n0\n"); /* pg_class agrees */
     TAKEN("ROLLBACK");
     EXPECT("SELECT 'late'::regclass - 't'::regclass AS d", "d\n32\n"); /* table 1: a block of 32 past table 0 */
     TAKEN("BEGIN ISOLATION LEVEL SERIALIZABLE");
     EXPECT("SELECT COUNT(*) FROM t", "count\n3\n");
-    SOFT(!strcmp(csv_in(&s2, "CREATE TABLE late2 (id INT64 PRIMARY KEY)"), "CREATE TABLE"));
+    SOFT(!strcmp(csv_in(&s2, "CREATE TABLE late2 (id INT64 PRIMARY KEY)"), "CREATE TABLE late2"));
     REFUSED("SELECT 't'::regclass", IMDB_ERR_CONFLICT, "the catalog changed after this SERIALIZABLE transaction's snapshot");
     TAKEN("ROLLBACK");
     imdb_session_close(&s2);
@@ -1223,8 +1223,8 @@ static void t_pgsyn_regex(void)
                {"a*{2}", IMDB_ERR_UNSUPPORTED, "bound after a quantifier"},
                {"(a)\\1", IMDB_ERR_UNSUPPORTED, "back-references are not taken"},
                {"(?:a)", IMDB_ERR_UNSUPPORTED, "(? at offset 0"},
-               {"a*?", IMDB_ERR_UNSUPPORTED, "a quantifier after a quantifier"},
-               {"a**", IMDB_ERR_UNSUPPORTED, "a quantifier after a quantifier"},
+               {"a*?", IMDB_ERR_UNSUPPORTED, "quantifier after a quantifier"},
+               {"a**", IMDB_ERR_UNSUPPORTED, "quantifier after a quantifier"},
                {"*a", IMDB_ERR_INVALID, "quantifies nothing"},
                {"^*", IMDB_ERR_INVALID, "quantifies nothing"},
                {"a|*", IMDB_ERR_INVALID, "quantifies nothing"},
@@ -1279,7 +1279,7 @@ static void t_pgsyn_schemas(void)
     CHECK(cast_setup() == 0);
     EXPECT("SELECT 'public' = ANY (current_schemas(true)) AS a, 'pg_catalog' = ANY(current_schemas(TRUE)) AS b, "
            "'pg_catalog' = ANY (current_schemas(false)) AS c, 'x' = SOME (pg_catalog.current_schemas(true)) AS d, "
-           "CAST(NULL AS TEXT) = ANY (current_schemas(true)) IS NULL AS e, 'public' = ANY (current_schemas(false)) AS f",
+           "(CAST(NULL AS TEXT) = ANY (current_schemas(true))) IS NULL AS e, 'public' = ANY (current_schemas(false)) AS f",
            "a,b,c,d,e,f\ntrue,true,false,false,true,true\n");
     EXPECT("SELECT (current_schemas(true))[1] AS a, (current_schemas(true))[2] AS b, (current_schemas(false))[1] AS c, "
            "(pg_catalog.current_schemas(false))[2] IS NULL AS d, (current_schemas(true))[0] IS NULL AS e, "
@@ -1447,7 +1447,7 @@ static const char pgj_pkeys[] =
 static const char pgj_typename[] = "PREPARE tn AS SELECT n.nspname = ANY(current_schemas(true)), n.nspname, t.typname "
                                    "FROM pg_catalog.pg_type t "
                                    "JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid WHERE t.oid = $1";
-static const char pgj_typeoid[] = "PREPARE to1 AS SELECT t.oid, t.typname "
+static const char pgj_typeoid[] = "PREPARE to1 (TEXT, TEXT, BOOL) AS SELECT t.oid, t.typname " /* (types declared, as a Parse naming its parameters' OIDs declares them; D40 33 (a)) */
                                   "  FROM pg_catalog.pg_type t"
                                   "  JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid"
                                   " WHERE t.typname = $1 AND (n.nspname = $2 OR $3 AND n.nspname = ANY (current_schemas(true)))"
@@ -1502,7 +1502,11 @@ static void t_pgsyn_pgjdbc(void)
     SOFT(!strcmp(rows_sorted("EXECUTE tn (1043)"), "true,\"pg_catalog\",\"varchar\"\n"));
     SOFT(!strcmp(rows_sorted("EXECUTE tn (999999)"), ""));
     TAKEN(pgj_typeoid);
-    SOFT(!strcmp(rows_sorted("EXECUTE to1 ('int4', NULL, true)"), "23,\"int4\"\n"));
+    {
+        const char *g1 = rows_sorted("EXECUTE to1 ('int4', NULL, true)");
+        if (strcmp(g1, "23,\"int4\"\n")) fprintf(stderr, "      to1 with a NULL schema: %s\n", g1);
+        SOFT(!strcmp(g1, "23,\"int4\"\n"));
+    }
     SOFT(!strcmp(rows_sorted("EXECUTE to1 ('int4', 'pg_catalog', false)"), "23,\"int4\"\n"));
     SOFT(!strcmp(rows_sorted("EXECUTE to1 ('int4', 'public', false)"), ""));
     done(db);

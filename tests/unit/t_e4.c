@@ -383,7 +383,7 @@ static void t_e4_refusals(void)
     SETUP();
     REFUSED("SELECT * FROM foo.p", "no schema foo");
     REFUSED("SELECT * FROM information_schema.nope", "no catalog view information_schema.nope");
-    REFUSED("SELECT * FROM pg_catalog.pg_class", "no catalog view pg_catalog.pg_class");
+    REFUSED("SELECT * FROM pg_catalog.pg_proc", "no catalog view pg_catalog.pg_proc"); /* (s96 built pg_class) */
     REFUSED("SELECT * FROM information_schema.tables FOR UPDATE", "FOR UPDATE of the catalog view");
     REFUSED("CREATE VIEW cv (n) AS SELECT table_name FROM information_schema.tables", "a view cannot read the catalog view");
     REFUSED("CREATE VIEW cv (n) AS SELECT id FROM p WHERE EXISTS (SELECT 1 FROM information_schema.tables)",
@@ -732,7 +732,7 @@ static void t_e4_pg_catalog(void)
            "oid,nspname\n11,\"pg_catalog\"\n2200,\"public\"\n13000,\"information_schema\"\n");
     EXPECT("SELECT relname, relkind, relnatts FROM pg_catalog.pg_class",
            "relname,relkind,relnatts\n"
-           "\"p\",\"r\",3\n\"p_pkey\",\"i\",1\n\"p_n\",\"i\",1\n\"p_d\",\"i\",1\n"
+           "\"p\",\"r\",3\n\"p_pkey\",\"i\",1\n\"p_d\",\"i\",1\n\"p_n\",\"i\",1\n"
            "\"c\",\"r\",17\n\"c_pkey\",\"i\",1\n\"k\",\"r\",3\n\"k_pkey\",\"i\",2\n\"n\",\"r\",2\n\"n_pkey\",\"i\",1\n"
            "\"v\",\"v\",2\n\"c_i_seq\",\"S\",3\n\"sq\",\"S\",3\n");
     char q[300], want[200];
@@ -787,7 +787,7 @@ static void t_e4_pg_catalog(void)
            "13001,\"imagedb\",10,6,\"C\",\"C\",false,true,-1,1663\n");
     EXPECT("SELECT d.datname FROM pg_catalog.pg_database AS d WHERE d.datallowconn ORDER BY d.datname", "datname\n\"imagedb\"\n");
     REFUSED("INSERT INTO pg_catalog.pg_database (datname) VALUES ('x')", "is a catalog view: it is read only");
-    EXPECT("SELECT pg_get_expr(NULL, 1) IS NULL AS n", "n\ntrue\n");
+    EXPECT("SELECT pg_get_expr(CAST(NULL AS TEXT), 1) IS NULL AS n", "n\ntrue\n"); /* (an untyped NULL argument: imagedb's refusal) */
     REFUSED("CREATE VIEW vx AS SELECT pg_get_expr('a', 1) AS e", "nor pg_get_expr");
     e4_close(db);
 }

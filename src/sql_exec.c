@@ -15603,7 +15603,11 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
                     imdb_err e2 = {0};
                     int prc = imdb_tz_posix_fixed(st->set_value, strlen(st->set_value), &own, &e2);
                     if (!prc) imdb_err_clear(e), rc = IMDB_OK, z = own;
-                    else if (prc != IMDB_ERR_INVALID) rc = imdb_fail_from(e, &e2, "%s", e2.msg); /* refused by name */
+                    else if (prc != IMDB_ERR_INVALID) { /* refused by name; s112: the lookup's error cleared first (imdb_fail_from
+                                                         * records nothing over one: the code was the rule's, the words the lookup's) */
+                        imdb_err_clear(e);
+                        rc = imdb_fail_from(e, &e2, "%s", e2.msg);
+                    }
                 }
                 if (!rc) { /* the last offset's freed once nothing holds it (guc_after_set: a level's prior may) */
                     ss->zone_own = own;

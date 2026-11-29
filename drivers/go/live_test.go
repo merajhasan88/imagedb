@@ -285,7 +285,7 @@ func TestLiveTypes(t *testing.T) {
 	}
 	// what the server reports of a result's columns (server/conv.c imdbw_columns_of; s101): a base table's plain column's
 	// declared width, VARCHAR length and DECIMAL precision (before s101 0 for each), an ENUM's labels in the type's order
-	wantPrec := map[string]uint16{"s": 16, "i": 32, "vc": 5, "d38": 38, "d10": 38, "d2": 10}
+	wantPrec := map[string]int{"s": 16, "i": 32, "vc": 5, "d38": 38, "d10": 38, "d2": 10}
 	for _, c := range cols {
 		if c.Precision != wantPrec[c.Name] {
 			t.Fatalf("column %s: precision %d, want %d", c.Name, c.Precision, wantPrec[c.Name])
@@ -936,7 +936,7 @@ func TestLiveSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		ct, _ := rows.ColumnTypes()
-		if p, s, ok := ct[1].DecimalSize(); !ok || p != 38 || s != 3 || ct[1].DatabaseTypeName() != "DECIMAL" ||
+		if p, s, ok := ct[1].DecimalSize(); !ok || p != 12 || s != 3 /* s101: the declared precision, 38 before */ || ct[1].DatabaseTypeName() != "DECIMAL" ||
 			ct[0].ScanType().Kind().String() != "int64" {
 			t.Fatalf("column types: %v %v %v", p, s, ok)
 		}
