@@ -373,6 +373,26 @@ int imdb_fks_get(imdb_rd *r, bool none_ok, imdb_fk **out, uint16_t *n, const cha
 }
 int imdb_alter_put(imdb_buf *b, const imdb_op *o)
 {
+    if (o->akind == IMDB_ALTER_ADD_PRIMARY_KEY) { /* format 2: its columns by position, in key order, distinct; its name */
+        size_t nl = o->aname ? strnlen(o->aname, IMDB_MAX_IDENT + 1) : 0;
+        bool ok = o->akn >= 1 && o->akn <= IMDB_MAX_KEY_COLS && nl && nl <= IMDB_MAX_IDENT && imdb_ident_valid(o->aname, nl);
+        for (uint8_t i = 0; ok && i < o->akn; i++)
+            for (uint8_t j = 0; j < i; j++) ok &= o->akp[i] != o->akp[j];
+        if (!ok) {
+            b->err = IMDB_ERR_INVALID;
+            return IMDB_ERR_INVALID;
+        }
+        imdb_buf_put_u8(b, o->akind);
+        imdb_buf_put_u8(b, o->akn);
+        for (uint8_t i = 0; i < o->akn; i++) imdb_buf_put_u16(b, o->akp[i]);
+        imdb_buf_put_u8(b, (uint8_t)nl);
+        imdb_buf_put(b, o->aname, nl);
+        return IMDB_OK;
+    }
+    if (o->akind == IMDB_ALTER_DROP_PRIMARY_KEY) { /* format 2: no body */
+        imdb_buf_put_u8(b, o->akind);
+        return IMDB_OK;
+    }
     if (o->akind == IMDB_ALTER_ADD_FK) { /* F2b-2: one FOREIGN KEY, valid */
         if (o->nfk != 1 || !o->fk || !imdb_fks_ok(o->fk, 1)) {
             b->err = IMDB_ERR_INVALID;
@@ -468,12 +488,27 @@ int imdb_alter_put(imdb_buf *b, const imdb_op *o)
     return IMDB_OK;
 }
 
-int imdb_alter_get(imdb_rd *r, imdb_op *o, const char *what, imdb_err *e)
+int imdb_alter_get(imdb_rd *r, imdb_op *o, int format, const char *what, imdb_err *e)
 {
     o->akind = imdb_rd_u8(r);
     if (r->err) return IMDB_OK;
-    if (o->akind < IMDB_ALTER_ADD_COLUMN || o->akind > IMDB_ALTER_LAST)
+    if (o->akind < IMDB_ALTER_ADD_COLUMN || o->akind > (format >= 2 ? IMDB_ALTER_LAST_F2 : IMDB_ALTER_LAST))
         return imdb_fail(e, IMDB_ERR_CORRUPT, "%s: unknown ALTER TABLE kind %u", what, o->akind);
+    if (o->akind == IMDB_ALTER_ADD_PRIMARY_KEY) { /* format 2: n positions, distinct, and a name */
+        o->akn = imdb_rd_u8(r);
+        if (r->err) return IMDB_OK;
+        if (!o->akn || o->akn > IMDB_MAX_KEY_COLS) return imdb_fail(e, IMDB_ERR_CORRUPT, "%s: a PRIMARY KEY of %u columns", what, o->akn);
+        for (uint8_t i = 0; i < o->akn && !r->err; i++) {
+            o->akp[i] = imdb_rd_u16(r);
+            for (uint8_t j = 0; j < i; j++)
+                if (o->akp[j] == o->akp[i]) return imdb_fail(e, IMDB_ERR_CORRUPT, "%s: a PRIMARY KEY naming a column twice", what);
+        }
+        if (!(o->aname = imdb_alloc(IMDB_MAX_IDENT + 1, e))) return e->code;
+        imdb_err e2 = {0};
+        if (!r->err && imdb_rd_ident(r, o->aname, &e2)) return imdb_fail(e, IMDB_ERR_CORRUPT, "%s: a bad PRIMARY KEY name", what);
+        return IMDB_OK;
+    }
+    if (o->akind == IMDB_ALTER_DROP_PRIMARY_KEY) return IMDB_OK; /* format 2: no body */
     if (o->akind == IMDB_ALTER_ADD_CHECK) { /* F2b-1: one check (a list of one's rules), one allocation */
         imdb_check *c = imdb_alloc(sizeof *c + IMDB_MAX_CHECK_TEXT + 1, e);
         if (!c) return e->code;
@@ -558,9 +593,9 @@ int imdb_alter_get(imdb_rd *r, imdb_op *o, const char *what, imdb_err *e)
     return IMDB_OK;
 }
 
-static bool index_cols_ok(uint8_t flags, uint8_t ncols, const uint16_t *cols)
+static bool index_cols_ok(uint8_t flags, int format, uint8_t ncols, const uint16_t *cols)
 {
-    if ((flags & ~IMDB_INDEX_UNIQUE) || !ncols || ncols > IMDB_MAX_INDEX_COLS) return false;
+    if (!imdb_index_flags_ok(flags, format) || !ncols || ncols > IMDB_MAX_INDEX_COLS) return false;
     for (uint8_t i = 0; i < ncols; i++)
         for (uint8_t j = 0; j < i; j++)
             if (cols[i] == cols[j]) return false;
@@ -989,7 +1024,7 @@ static bool seq_ops_placed(const imdb_op *ops, uint32_t n)
 
 void imdb_commit_encode_header(const imdb_commit_rec *c, imdb_buf *b)
 {
-    imdb_buf_put_u8(b, IMDB_LOG_VERSION);
+    imdb_buf_put_u8(b, c->lver == IMDB_LOG_VERSION_F2 ? IMDB_LOG_VERSION_F2 : IMDB_LOG_VERSION); /* format 2: 4 from its step */
     imdb_buf_put_u8(b, c->alg); /* the database's (META); 0, never decodable, if a caller forgot it */
     imdb_buf_put_u64(b, c->seq);
     imdb_buf_put_u64(b, c->time_us);
@@ -1071,7 +1106,7 @@ void imdb_commit_encode_header(const imdb_commit_rec *c, imdb_buf *b)
             }
             imdb_buf_put_u32(b, o->table);
             if (o->code == IMDB_OP_CREATE_INDEX) {
-                if (!index_cols_ok(o->iflags, o->incols, o->icols)) {
+                if (!index_cols_ok(o->iflags, c->lver == IMDB_LOG_VERSION_F2 ? 2 : 1, o->incols, o->icols)) {
                     b->err = IMDB_ERR_INVALID;
                     break;
                 }
@@ -1108,6 +1143,23 @@ void imdb_commit_encode_header(const imdb_commit_rec *c, imdb_buf *b)
             imdb_checks_put(b, o->chk, o->nchk);
             break;
         }
+        case IMDB_OP_TABLE_KEY_NAME: { /* format 2: last after its CREATE_TABLE's ops, a version-4 commit's, a name */
+            uint32_t at = i;
+            if (at >= 1 && c->ops[at - 1].code == IMDB_OP_TABLE_FKS && c->ops[at - 1].table == o->table) at--;
+            if (at >= 1 && c->ops[at - 1].code == IMDB_OP_TABLE_CHECKS && c->ops[at - 1].table == o->table) at--;
+            if (at >= 1 && c->ops[at - 1].code == IMDB_OP_COLUMN_DEFAULTS && c->ops[at - 1].table == o->table) at--;
+            size_t nl = o->aname ? strnlen(o->aname, IMDB_MAX_IDENT + 1) : 0;
+            if (at < 2 || c->ops[at - 2].code != IMDB_OP_CREATE_TABLE || c->ops[at - 2].table != o->table ||
+                c->ops[at - 1].code != IMDB_OP_SET_RETENTION || c->lver != IMDB_LOG_VERSION_F2 || !nl || nl > IMDB_MAX_IDENT ||
+                !imdb_ident_valid(o->aname, nl)) {
+                b->err = IMDB_ERR_INVALID;
+                break;
+            }
+            imdb_buf_put_u32(b, o->table);
+            imdb_buf_put_u8(b, (uint8_t)nl);
+            imdb_buf_put(b, o->aname, nl);
+            break;
+        }
         case IMDB_OP_TABLE_FKS: { /* F2b-2: right after its CREATE_TABLE, SET_RETENTION and any COLUMN_DEFAULTS and TABLE_CHECKS */
             uint32_t at = i;
             if (at >= 1 && c->ops[at - 1].code == IMDB_OP_TABLE_CHECKS && c->ops[at - 1].table == o->table) at--;
@@ -1128,6 +1180,13 @@ void imdb_commit_encode_header(const imdb_commit_rec *c, imdb_buf *b)
             }
             imdb_buf_put_u32(b, o->table);
             imdb_buf_put_u64(b, o->retention_us);
+            break;
+        case IMDB_OP_FORMAT_STEP: /* format 2: alone, to format 2 alone (docs/format-2-step.md) */
+            if (c->nops != 1 || o->format != 2) {
+                b->err = IMDB_ERR_INVALID;
+                break;
+            }
+            imdb_buf_put_u32(b, o->format);
             break;
         case IMDB_OP_DROP_TABLE: /* the commit's last op, after at most its table's SET_RETENTION (log.h) */
             if (i + 1 != c->nops || i > 1 ||
@@ -1443,10 +1502,11 @@ int imdb_commit_decode_header(const uint8_t *h, size_t hlen, imdb_commit_rec *c,
     if (ver == 2)
         return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "commit: log version 2, from before the format design's version 3 "
                          "(2026-11-07), which this version does not read");
-    if (ver > IMDB_LOG_VERSION) /* format 1: a later imagedb's, by name (the replay first asks the frame's signature) */
-        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "commit: log version %u, written by a later imagedb, which format 1 "
-                         "(log version %u) does not read", ver, IMDB_LOG_VERSION);
-    if (ver != IMDB_LOG_VERSION) return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: unsupported log version %u", ver);
+    if (ver > IMDB_LOG_VERSION_F2) /* a later imagedb's, by name (the replay first asks the frame's signature) */
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "commit: log version %u, written by a later imagedb, which format 2 "
+                         "(log versions 3 and 4) does not read", ver);
+    if (ver != IMDB_LOG_VERSION && ver != IMDB_LOG_VERSION_F2) return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: unsupported log version %u", ver);
+    c->lver = ver; /* format 2: 4 from the step on (replay, VERIFY and the auditor hold it monotone) */
     /* digest_alg 2 alone (format 1); which one a database's commits must name is its META's, which the
      * engine (imdb_apply_commit, VERIFY, the snapshot open) and the auditor compare */
     if (alg == 1)
@@ -1473,7 +1533,7 @@ int imdb_commit_decode_header(const uint8_t *h, size_t hlen, imdb_commit_rec *c,
             o->table = imdb_rd_u32(&r);
             o->schema = imdb_alloc(sizeof *o->schema, e);
             if (!o->schema) return e->code;
-            if (imdb_schema_decode(&r, o->schema, e)) return e->code;
+            if (imdb_schema_decode(&r, o->schema, c->lver == IMDB_LOG_VERSION_F2 ? 2 : 1, e)) return e->code; /* format 2: by its commit */
             if (o->schema->id != o->table) return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: schema id mismatch");
             break;
         case IMDB_OP_INSERT:
@@ -1558,7 +1618,7 @@ int imdb_commit_decode_header(const uint8_t *h, size_t hlen, imdb_commit_rec *c,
                 o->iflags = imdb_rd_u8(&r);
                 o->incols = imdb_rd_u8(&r);
                 for (uint8_t k = 0; k < o->incols && k < IMDB_MAX_INDEX_COLS; k++) o->icols[k] = imdb_rd_u16(&r);
-                if (!r.err && !index_cols_ok(o->iflags, o->incols, o->icols))
+                if (!r.err && !index_cols_ok(o->iflags, c->lver == IMDB_LOG_VERSION_F2 ? 2 : 1, o->incols, o->icols))
                     return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: bad index definition");
             }
             o->iname = imdb_alloc(IMDB_MAX_IDENT + 1, e);
@@ -1592,6 +1652,22 @@ int imdb_commit_decode_header(const uint8_t *h, size_t hlen, imdb_commit_rec *c,
                 c->ops[at - 1].code != IMDB_OP_SET_RETENTION || (at != i && c->ops[i - 1].table != o->table))
                 return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: TABLE_CHECKS not right after its table's CREATE_TABLE");
             if (imdb_checks_get(&r, false, &o->chk, &o->nchk, "commit", e)) return e->code;
+            break;
+        }
+        case IMDB_OP_TABLE_KEY_NAME: { /* format 2: last after its CREATE_TABLE's ops, a version-4 commit's alone */
+            o->table = imdb_rd_u32(&r);
+            if (r.err) break;
+            uint32_t at = i;
+            if (at >= 1 && c->ops[at - 1].code == IMDB_OP_TABLE_FKS && c->ops[at - 1].table == o->table) at--;
+            if (at >= 1 && c->ops[at - 1].code == IMDB_OP_TABLE_CHECKS && c->ops[at - 1].table == o->table) at--;
+            if (at >= 1 && c->ops[at - 1].code == IMDB_OP_COLUMN_DEFAULTS && c->ops[at - 1].table == o->table) at--;
+            if (at < 2 || c->ops[at - 2].code != IMDB_OP_CREATE_TABLE || c->ops[at - 2].table != o->table ||
+                c->ops[at - 1].code != IMDB_OP_SET_RETENTION || c->lver != IMDB_LOG_VERSION_F2)
+                return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: TABLE_KEY_NAME not last after its table's CREATE_TABLE, in a version-4 "
+                                 "commit");
+            if (!(o->aname = imdb_alloc(IMDB_MAX_IDENT + 1, e))) return e->code;
+            imdb_err e2 = {0};
+            if (imdb_rd_ident(&r, o->aname, &e2)) return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: a bad PRIMARY KEY name");
             break;
         }
         case IMDB_OP_TABLE_FKS: { /* F2b-2: right after its CREATE_TABLE, SET_RETENTION and any COLUMN_DEFAULTS and TABLE_CHECKS */
@@ -1690,15 +1766,20 @@ int imdb_commit_decode_header(const uint8_t *h, size_t hlen, imdb_commit_rec *c,
         case IMDB_OP_ALTER_TABLE:
             o->table = imdb_rd_u32(&r);
             if (!r.err && nops != 1) return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: ALTER TABLE must be the only op");
-            if (!r.err && imdb_alter_get(&r, o, "commit", e)) return e->code;
+            if (!r.err && imdb_alter_get(&r, o, c->lver == IMDB_LOG_VERSION_F2 ? 2 : 1, "commit", e)) return e->code;
+            break;
+        case IMDB_OP_FORMAT_STEP: /* format 2 (docs/format-2-step.md): the format reached, 2 alone; alone in its commit */
+            o->format = imdb_rd_u32(&r);
+            if (!r.err && (nops != 1 || o->format != 2 || c->lver != IMDB_LOG_VERSION_F2))
+                return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: a FORMAT_STEP stands alone, to format 2, in a commit of log version 4");
             break;
         case IMDB_OP_DROP_TABLE:
             o->table = imdb_rd_u32(&r);
             break;
         default:
-            if (o->code > IMDB_OP_FORMAT1_LAST) /* a later imagedb's op, by name (the replay first asks the signature) */
-                return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "commit: op %u, written by a later imagedb, which format 1 "
-                                 "(ops 1 to %u) does not read", o->code, IMDB_OP_FORMAT1_LAST);
+            if (o->code > IMDB_OP_FORMAT2_LAST || o->code == 38) /* a later imagedb's op (or R1.1's reserved 38), by name */
+                return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "commit: op %u, written by a later imagedb, which format 2 "
+                                 "(ops 1 to 37, 39 and 40) does not read", o->code);
             return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: unknown op code %u", o->code);
         }
         if (r.err) return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: truncated op");

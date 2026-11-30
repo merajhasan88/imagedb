@@ -52,7 +52,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     imdb_rd_init(&r, b, size);
     imdb_schema s;
     imdb_err_clear(&e);
-    (void)imdb_schema_decode(&r, &s, &e);
+    (void)imdb_schema_decode(&r, &s, 1, &e);
     int64_t v;
     imdb_err_clear(&e);
     (void)imdb_parse_int64((const char *)b, size, &v, &e);

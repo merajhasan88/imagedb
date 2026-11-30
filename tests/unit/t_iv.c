@@ -457,7 +457,7 @@ static void t_iv_codec(void)
     s.cols[1].flags = IMDB_COL_NULLABLE;
     s.npk = 1;
     s.key[0] = 0;
-    OK(imdb_schema_check(&s, &e));
+    OK(imdb_schema_check(&s, 1, &e));
     imdb_value r[2], d[2];
     memset(r, 0, sizeof r);
     r[0].type = IMDB_T_INT64;
@@ -476,7 +476,7 @@ static void t_iv_codec(void)
     s.cols[1].flags = IMDB_COL_PK;
     s.npk = 2;
     s.key[1] = 1;
-    CHECK(imdb_schema_check(&s, &e) == IMDB_ERR_UNSUPPORTED);
+    CHECK(imdb_schema_check(&s, 1, &e) == IMDB_ERR_UNSUPPORTED);
     /* SQL's order is the span: '1 mon' = '30 days' = '720:00:00'; the hash is the triple's (the maps' identity) */
     imdb_value a = {.type = IMDB_T_INTERVAL}, b2 = {.type = IMDB_T_INTERVAL}, h = {.type = IMDB_T_INTERVAL};
     imdb_iv_set(&a, 1, 0, 0);

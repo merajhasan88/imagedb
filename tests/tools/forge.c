@@ -587,6 +587,13 @@ static void flip_alg(imdb_commit_rec *c, void *ctx)
     c->alg = 1;
 }
 
+/* format 2: the commit's log version the other one (3 and 4), re-encoded and signed (docs/format-2-step.md) */
+static void flip_lver(imdb_commit_rec *c, void *ctx)
+{
+    (void)ctx;
+    c->lver = c->lver == IMDB_LOG_VERSION_F2 ? IMDB_LOG_VERSION : IMDB_LOG_VERSION_F2;
+}
+
 static void swap_manifest(imdb_commit_rec *c, void *ctx)
 {
     man_swap *s = ctx;
@@ -1196,6 +1203,7 @@ static void append_commit_digest(const char *dir, imdb_db *db, imdb_op *ops, uin
 {
     imdb_commit_rec c;
     memset(&c, 0, sizeof c);
+    c.lver = db->log_format >= 2 ? IMDB_LOG_VERSION_F2 : IMDB_LOG_VERSION; /* format 2: a forged commit of the copy's version */
     c.seq = db->seq + 1;
     c.alg = db->meta.digest_alg;
     c.time_us = db->last_time + 1000;
@@ -1365,6 +1373,16 @@ static void manifest_lie(const char *dir, const char *kind)
             if (memcmp(nb.p + i, pat, sizeof pat) == 0) at = i + sizeof pat - 1;
         if (!at) exit(1);
         nb.p[at] = '1';
+    } else if (strcmp(kind, "keyname") == 0 && imdb_get_le32(man + 8) == IMDB_MANIFEST_VERSION_F2) {
+        /* format 2 (FS9): version 1's key name zkey9 (manifest 22: u8 5, the name, after the ALTERs) made zkey8: a name the log's op
+         * 40 never gave, which no hash covers */
+        imdb_buf_put(&nb, man, mn);
+        static const uint8_t pat[] = {5, 'z', 'k', 'e', 'y', '9'};
+        size_t at = 0;
+        for (size_t i = 0; i + sizeof pat <= mn && !at; i++)
+            if (memcmp(nb.p + i, pat, sizeof pat) == 0) at = i + sizeof pat - 1;
+        if (!at) exit(1);
+        nb.p[at] = '8';
     } else if (strcmp(kind, "grant-bits") == 0 && imdb_get_le32(man + 8) == IMDB_MANIFEST_VERSION) {
         /* L (LJ): staff's SELECT on t in section 6 (u8 1, u32 2, u8 1, u32 0, u32 1) made SELECT and INSERT: its one
          * encoding, another than the log's */
@@ -1456,6 +1474,59 @@ static void index_lie(const char *dir, const char *kind)
         op.code = IMDB_OP_CREATE_INDEX;
         op.icols[0] = db->t[0]->s.ncols;
         snprintf(nm, sizeof nm, "lie_column");
+    } else if (strcmp(kind, "pk-add-dup") == 0 || strcmp(kind, "pk-add-null") == 0) { /* format 2: ADD PRIMARY KEY (a) forged onto
+                                                       * the last table, whose live rows hold a duplicate or a NULL in a */
+        imdb_table *t = db->t[db->nt - 1];
+        int c = imdb_schema_col(&t->s, "a");
+        if (c < 0 || t->s.npk) {
+            fputs("imdb-forge: pk-add-*: the last table needs a column a and no key\n", stderr);
+            exit(1);
+        }
+        op.code = IMDB_OP_ALTER_TABLE;
+        op.table = t->s.id;
+        op.akind = IMDB_ALTER_ADD_PRIMARY_KEY;
+        op.akn = 1;
+        op.akp[0] = t->hist.vers[t->hist.nvers - 1].pos[c];
+        snprintf(nm, sizeof nm, "forged_pkey");
+        op.aname = nm;
+        op.iname = NULL;
+    } else if (strcmp(kind, "pk-drop-referenced") == 0) { /* format 2: DROP PRIMARY KEY forged onto table par, which a FOREIGN KEY
+                                                          * of a live table references */
+        imdb_table *t = imdb_table_by_name(db, "par");
+        if (!t || !t->s.npk) {
+            fputs("imdb-forge: pk-drop-referenced: a keyed table par\n", stderr);
+            exit(1);
+        }
+        op.code = IMDB_OP_ALTER_TABLE;
+        op.table = t->s.id;
+        op.akind = IMDB_ALTER_DROP_PRIMARY_KEY;
+        op.iname = NULL;
+    } else if (strcmp(kind, "keyname-default") == 0) { /* format 2: a CREATE of table kn (the last table's schema) whose op 40
+                                                       * carries the default name, kn_pkey: the one encoding is no op */
+        static imdb_schema ks;
+        static char kname[] = "kn_pkey";
+        ks = db->t[db->nt - 1]->s;
+        if (!ks.npk) {
+            fputs("imdb-forge: keyname-default: the last table keyed\n", stderr);
+            exit(1);
+        }
+        ks.id = db->nt;
+        snprintf(ks.name, sizeof ks.name, "kn");
+        imdb_op k3[3];
+        memset(k3, 0, sizeof k3);
+        k3[0].code = IMDB_OP_CREATE_TABLE;
+        k3[0].table = ks.id;
+        k3[0].schema = &ks;
+        k3[1].code = IMDB_OP_SET_RETENTION;
+        k3[1].table = ks.id;
+        k3[1].retention_us = IMDB_RETAIN_DEFAULT_US;
+        k3[2].code = IMDB_OP_TABLE_KEY_NAME;
+        k3[2].table = ks.id;
+        k3[2].aname = kname;
+        append_commit(dir, db, k3, 3, &sg, NULL);
+        imdb_close(db);
+        imdb_signer_wipe(&sg);
+        return;
     } else if (strcmp(kind, "duplicate") == 0 && db->t[0]->nidx) {
         op.code = IMDB_OP_CREATE_INDEX;
         snprintf(nm, sizeof nm, "%s", db->t[0]->idx[0].d.name);
@@ -2745,6 +2816,10 @@ int main(int argc, char **argv)
     }
     if (argc == 4 && strcmp(argv[1], "alg-flip") == 0) { /* commit SEQ (the log's last, as used) under the other algorithm */
         resign_from(argv[2], strtoull(argv[3], NULL, 10), flip_alg, NULL);
+        return 0;
+    }
+    if (argc == 4 && strcmp(argv[1], "lver-flip") == 0) { /* format 2: commit SEQ of the other log version, re-signed */
+        resign_from(argv[2], strtoull(argv[3], NULL, 10), flip_lver, NULL);
         return 0;
     }
     if (argc == 4 && strcmp(argv[1], "corpus") == 0) {

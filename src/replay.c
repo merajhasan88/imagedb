@@ -58,13 +58,15 @@ static int apply_insert(imdb_db *db, imdb_table *t, const imdb_op *op, uint64_t 
         imdb_err e2 = {0};
         if (imdb_row_decode(&t->s, op->row, op->row_len, vals, &e2))
             return imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: %s", (unsigned long long)seq, e2.msg);
-        imdb_pkey key;
-        if (imdb_pkey_of_values(&t->s, vals, &key, e)) return e->code;
-        uint64_t *head = imdb_hmap_get(&t->pk, &key.v);
-        imdb_pkey_done(&key);
-        if (head && imdb_vh(t, *head)->end == IMDB_LIVE)
-            return imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: duplicate live primary key in table %s",
-                             (unsigned long long)seq, t->s.name);
+        if (t->s.npk) { /* format 2, slice 2: a keyless table's rows never collide (its unique indexes below still do) */
+            imdb_pkey key;
+            if (imdb_pkey_of_values(&t->s, vals, &key, e)) return e->code;
+            uint64_t *head = imdb_hmap_get(&t->pk, &key.v);
+            imdb_pkey_done(&key);
+            if (head && imdb_vh(t, *head)->end == IMDB_LIVE)
+                return imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: duplicate live primary key in table %s",
+                                 (unsigned long long)seq, t->s.name);
+        }
         if (imdb_index_unique_replay(t, vals, seq, e)) return e->code; /* an UPDATE's old version ended already */
         if (t->hist.ngen) { /* F2c: each generated column the value its expression gives, as the writer computed it */
             imdb_err e4 = {0};
@@ -267,17 +269,25 @@ static int apply_commit_body(imdb_db *db, imdb_commit_rec *c, const imdb_commit_
 
     /* 2. apply operations in log order */
     uint64_t seq = c->seq;
+    /* format 2: the log versions monotone against the format reached (db->log_format: a replayed step, or a manifest 22 the
+     * snapshot or the seed was): no 3 after it, no 4 before it but the step's own */
+    if (c->lver != IMDB_LOG_VERSION_F2 && db->log_format >= 2)
+        rc = imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: log version %u after the FORMAT_STEP", (unsigned long long)seq,
+                       (unsigned)c->lver);
+    else if (c->lver == IMDB_LOG_VERSION_F2 && db->log_format < 2 && !(c->nops == 1 && c->ops[0].code == IMDB_OP_FORMAT_STEP))
+        rc = imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: log version 4 before the FORMAT_STEP", (unsigned long long)seq);
     for (uint32_t i = 0; i < c->nops && !rc; i++) {
         imdb_op *o = &c->ops[i];
         imdb_table *t = (o->code == IMDB_OP_CREATE_TABLE || o->code == IMDB_OP_CHECKPOINT || o->code == IMDB_OP_ERASE ||
-                         o->code == IMDB_OP_RETIRE || o->code == IMDB_OP_CREATE_VIEW || o->code == IMDB_OP_DROP_VIEW)
+                         o->code == IMDB_OP_RETIRE || o->code == IMDB_OP_CREATE_VIEW || o->code == IMDB_OP_DROP_VIEW ||
+                         o->code == IMDB_OP_FORMAT_STEP) /* format 2 */
                             ? NULL
                             : imdb_table_by_id(db, o->table);
         if (!t && (o->code == IMDB_OP_INSERT || o->code == IMDB_OP_DELETE || o->code == IMDB_OP_UPDATE ||
                    o->code == IMDB_OP_COMPACT || o->code == IMDB_OP_CREATE_INDEX || o->code == IMDB_OP_DROP_INDEX ||
                    o->code == IMDB_OP_SET_RETENTION || o->code == IMDB_OP_EXPIRE || o->code == IMDB_OP_DROP_TABLE ||
                    o->code == IMDB_OP_ALTER_TABLE || o->code == IMDB_OP_COLUMN_DEFAULTS ||
-                   o->code == IMDB_OP_TABLE_CHECKS || o->code == IMDB_OP_TABLE_FKS)) {
+                   o->code == IMDB_OP_TABLE_CHECKS || o->code == IMDB_OP_TABLE_FKS || o->code == IMDB_OP_TABLE_KEY_NAME)) {
             rc = imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: unknown table %u", (unsigned long long)seq, o->table);
             break;
         }
@@ -327,6 +337,16 @@ static int apply_commit_body(imdb_db *db, imdb_commit_rec *c, const imdb_commit_
                     rc = imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: %s", (unsigned long long)seq, e2.msg);
             }
             if (!rc) rc = imdb_hist_create_fks(&t->hist, o->fk, o->nfk, e);
+            break;
+        }
+        case IMDB_OP_TABLE_KEY_NAME: { /* format 2: version 1's key named, never its default (one encoding: the default is no op) */
+            char dn[IMDB_MAX_IDENT + 1];
+            imdb_key_default_name(t->s.name, dn);
+            if (!t->s.npk || t->hist.nvers != 1 || t->hist.kname0[0] || !strcmp(dn, o->aname))
+                rc = imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: TABLE_KEY_NAME of table %s: a keyless table, a later version, or "
+                               "its default name", (unsigned long long)seq, t->s.name);
+            else
+                snprintf(t->hist.kname0, sizeof t->hist.kname0, "%s", o->aname);
             break;
         }
         case IMDB_OP_DROP_TABLE: /* live, and its history not kept FOREVER (its commit's op 16 applied first) */
@@ -388,6 +408,15 @@ static int apply_commit_body(imdb_db *db, imdb_commit_rec *c, const imdb_commit_
             rc = imdb_role_apply(&db->rc, imdb_db_obj_live, db, o, seq, e);
             db->pending_auth += db->rc.npending - before;
         }
+            break;
+        case IMDB_OP_FORMAT_STEP: /* format 2 (docs/format-2-step.md): once in a log, from format 1 (its commit log version 4) */
+            if (db->log_format >= o->format)
+                rc = imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: a FORMAT_STEP to format %u, the log at format %u already",
+                               (unsigned long long)seq, o->format, db->log_format);
+            else {
+                db->log_format = (uint8_t)o->format;
+                if (db->format < db->log_format) db->format = db->log_format; /* the open rewrites META, writable */
+            }
             break;
         case IMDB_OP_CREATE_ENUM: /* F3g: the catalog's rules (db.c imdb_enum_apply) */
         case IMDB_OP_DROP_ENUM:
@@ -495,7 +524,7 @@ static int apply_commit_body(imdb_db *db, imdb_commit_rec *c, const imdb_commit_
             d.ncols = o->incols;
             memcpy(d.cols, o->icols, sizeof d.cols);
             uint32_t at = 0;
-            if (!imdb_index_def_ok(&d, &t->s))
+            if (!imdb_index_def_ok(&d, &t->s, c->lver == IMDB_LOG_VERSION_F2 ? 2 : 1))
                 rc = imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: an index on a column table %s does not have",
                                (unsigned long long)seq, t->s.name);
             else if (imdb_index_find(db, o->iname, NULL))
@@ -1900,6 +1929,18 @@ static int apply_from(imdb_db *db, const apply_src *src, uint64_t *applied, imdb
             if (!rc && imdb_commit_writer_op(&c) && imdb_writers_publish(db, &ew))
                 imdb_warn(db, "commit %llu changed the writer key, but WRITERS could not be written (%s)",
                           (unsigned long long)c.seq, ew.msg);
+            if (!rc && c.nops == 1 && c.ops[0].code == IMDB_OP_FORMAT_STEP) { /* format 2: this replica's META, once the op is
+                                                                        * durable (META 6 before it the open refuses) */
+                if ((rc = imdb_log_sync(db, e))) {
+                    db->failed = true;
+                } else {
+                    imdb_err em = {0};
+                    db->meta.format = 2;
+                    if (imdb_meta_write(db, db->replica, &em))
+                        imdb_warn(db, "format 2 is applied, but META could not be rewritten (%s): the next writable open does it",
+                                  em.msg);
+                }
+            }
             imdb_commit_free(&c);
         }
         if (rc) break;

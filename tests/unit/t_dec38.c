@@ -200,7 +200,7 @@ static void t_dec38_codec(void)
     snprintf(s.cols[2].name, sizeof s.cols[2].name, "z");
     s.cols[2].flags = IMDB_COL_NULLABLE;
     s.npk = 1;
-    OK(imdb_schema_check(&s, &e));
+    OK(imdb_schema_check(&s, 1, &e));
     imdb_value r3[3] = {{.type = IMDB_T_DECIMAL, .scale = 4}, {.type = IMDB_T_DECIMAL, .scale = 4},
                         {.type = IMDB_T_DECIMAL, .scale = 4, .null = true}};
     imdb_dec_set(&r3[0], -lim, true);
@@ -218,7 +218,7 @@ static void t_dec38_codec(void)
     CHECK(g1.wide && imdb_dec_value(&g1) == -lim);
     imdb_buf_free(&row);
     s.cols[2].precision = 39;
-    CHECK(imdb_schema_check(&s, &e) == IMDB_ERR_INVALID);
+    CHECK(imdb_schema_check(&s, 1, &e) == IMDB_ERR_INVALID);
     s.cols[2].precision = 38;
     /* the key encoding: memcmp order is numeric order over both forms; a number in either form one encoding */
     uint64_t rs = 0x9e3779b97f4a7c15ull;

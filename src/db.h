@@ -202,6 +202,7 @@ typedef struct imdb_schema_hist {
      * allocation) and the live ones by name, copies (each version 1's or an ADD FK version's) */
     imdb_fk *fk0;
     uint16_t nfk0;
+    char kname0[IMDB_MAX_IDENT + 1]; /* format 2: version 1's key name (op 40, manifest 22's byte); empty: the default */
     uint16_t nfk;
     imdb_fk fk[IMDB_MAX_FKS];
     char *cstaged;
@@ -219,6 +220,8 @@ typedef struct imdb_table {
     imdb_buf arena;           /* canonical bytes of memtable rows          */
     uint64_t mem_first;       /* first vid not yet flushed to a segment    */
     imdb_hmap pk;             /* key -> newest non-stub version            */
+    imdb_hmap pk_next;        /* format 2: ADD or DROP PRIMARY KEY's map, made at the prepare, swapped in at the install */
+    bool pk_next_on;
     imdb_hmap subj;           /* subject -> index into subj_lists          */
     imdb_vlist *subj_lists;
     uint32_t nsubj, capsubj;
@@ -390,6 +393,7 @@ typedef struct imdb_identity {
     bool has_root;
     uint8_t root[IMDB_PUBKEY_LEN];
     uint8_t digest_alg;       /* IMDB_DIGEST_ALG_* (log.h): every commit names it, every digest is computed by it */
+    uint8_t format;           /* format 2 (docs/format-2-step.md): 1 META 5, 2 META 6; 0 read as 1 */
 } imdb_identity;
 
 /* P1 M1: what a copy has done since its open, for SHOW STATS and the export (--stats FILE). Per copy, in memory,
@@ -574,6 +578,9 @@ typedef struct imdb_db {
     imdb_lthash global;
     /* transaction */
     bool in_txn;
+    uint8_t format;     /* format 2 (docs/format-2-step.md): the format this copy has reached, META's at the open and 2 once
+                         * a FORMAT_STEP replays or commits; a writable open rewrites META when it is past META's */
+    uint8_t log_format; /* format 2: the format the replayed log has reached (1 until it replays a FORMAT_STEP: one, ever) */
     uint64_t last_ddl;  /* E3: the last commit that changed the catalog (a name, a table's shape or index, a view's
                          * or a type's definition), which every statement reads by its snapshot: a SERIALIZABLE
                          * writer whose snapshot is below it is refused (txn.c ser_reads_current) */
@@ -702,7 +709,7 @@ int imdb_drop_index(imdb_db *db, const char *name, imdb_err *e);
 imdb_table *imdb_index_find(const imdb_db *db, const char *name, uint32_t *pos);
 /* a definition's own rules, whatever its table: a name, known flags, 1..IMDB_MAX_INDEX_COLS
  * distinct columns of s, none a DECIMAL past 18 digits (F3e: D25) (the decoders' strictness and CREATE INDEX share it) */
-bool imdb_index_def_ok(const imdb_index_def *d, const imdb_schema *s);
+bool imdb_index_def_ok(const imdb_index_def *d, const imdb_schema *s, int format); /* format 2: the CONSTRAINT mark */
 /* s89 (P1): CREATE INDEX's rules for d over schema s (its name's form and that no index holds it, each column's type, the
  * definition), the one function deciding: imdb_create_index's, and CREATE TABLE ... UNIQUE's before the table commits */
 int imdb_index_check(const imdb_db *db, const imdb_schema *s, const imdb_index_def *d, imdb_err *e);
@@ -874,6 +881,7 @@ int imdb_fk_children(imdb_db *db, imdb_table *c, uint16_t fki, const imdb_value 
 int imdb_fk_verify_commit(imdb_db *db, const imdb_commit_rec *c, uint64_t seq, imdb_err *e);
 /* a CREATE's FOREIGN KEYs (op 29, a valid list by name), pushed after its CREATE (and its defaults and checks) */
 int imdb_create_table_fks(imdb_db *db, uint32_t table, const imdb_fk *f, uint16_t n, imdb_err *e);
+int imdb_create_table_key_name(imdb_db *db, uint32_t table, const char *name, imdb_err *e); /* format 2: op 40 */
 /* column c of t's current schema generated */
 bool imdb_col_generated(const imdb_table *t, uint16_t c);
 
@@ -907,6 +915,9 @@ void imdb_test_group_age(uint64_t us);
 /* Due work between transactions (the size-triggered CHECKPOINT). The SQL layer calls
  * it after each statement; engine-API callers call it between their transactions. */
 int imdb_maintain(imdb_db *db, imdb_err *e);
+/* format 2 (docs/format-2-step.md): the operator's step to format to (2): a FORMAT_STEP committed alone and synced, then
+ * META 6; behind IMDB_FORMAT2_TESTS=1 until the step is whole */
+int imdb_upgrade(imdb_db *db, uint32_t to, imdb_err *e);
 void imdb_rollback(imdb_db *db);
 /* Statement-level atomicity inside a transaction. */
 typedef struct imdb_savepoint {

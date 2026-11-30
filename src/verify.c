@@ -86,6 +86,7 @@ typedef struct vsnap {
     vsnap_tab *t;      /* aligned */
     imdb_lthash global;
     uint8_t prev[32], manifest[32], prev_manifest[32];
+    uint8_t format;    /* format 2: the log's format at that commit (its manifest 21 or 22) */
     uint64_t boundary; /* the log's retirement boundary at that commit (0 until RETIRE, stage 3a's step (c)) */
     struct vview *v;   /* P2 S7: the views then (no dependencies kept) */
     uint32_t nv;
@@ -144,6 +145,7 @@ typedef struct vctx {
     imdb_enum *en;           /* F3g: the ENUM types the log made, by id (en[id - 1]): replay's rules, its own */
     uint32_t nen, capen;
     imdb_rcat rc;            /* L: the roles and grants the log made: replay's rules (role.c), on the model's objects */
+    uint8_t format;          /* format 2: the format the log has reached (1 until a FORMAT_STEP) */
 } vctx;
 
 /* ---- F2a-2: the sequences, by replay's rules (db.c imdb_seq_apply, imdb_seq_own) on the model -------------------- */
@@ -905,13 +907,21 @@ static int v_ops(vctx *x, const vbatch *b, size_t fi, const uint8_t **published,
     uint64_t seq = c->seq;
     *published = NULL;
     *erase = false;
+    /* format 2: replay's rule, the log versions monotone: no 3 after the step, no 4 before it (past a cut, FLOOR's copy
+     * starts at the format of F's manifest: verify_seed) */
+    if (c->lver != IMDB_LOG_VERSION_F2 && x->format >= 2)
+        return imdb_fail(e, IMDB_ERR_VERIFY, "verify: commit %llu: log version %u after the FORMAT_STEP", (unsigned long long)seq,
+                         (unsigned)c->lver);
+    if (c->lver == IMDB_LOG_VERSION_F2 && x->format < 2 && !(c->nops == 1 && c->ops[0].code == IMDB_OP_FORMAT_STEP))
+        return imdb_fail(e, IMDB_ERR_VERIFY, "verify: commit %llu: log version 4 before the FORMAT_STEP", (unsigned long long)seq);
     for (uint32_t k = 0; k < c->nops; k++) {
         const imdb_op *o = &c->ops[k];
         bool on_table = o->code == IMDB_OP_INSERT || o->code == IMDB_OP_DELETE || o->code == IMDB_OP_UPDATE ||
                         o->code == IMDB_OP_COMPACT || o->code == IMDB_OP_CREATE_INDEX || o->code == IMDB_OP_DROP_INDEX ||
                         o->code == IMDB_OP_SET_RETENTION || o->code == IMDB_OP_EXPIRE || o->code == IMDB_OP_DROP_TABLE ||
                         o->code == IMDB_OP_ALTER_TABLE || o->code == IMDB_OP_COLUMN_DEFAULTS ||
-                        o->code == IMDB_OP_TABLE_CHECKS || o->code == IMDB_OP_TABLE_FKS; /* F2b-1, F2b-2 */
+                        o->code == IMDB_OP_TABLE_CHECKS || o->code == IMDB_OP_TABLE_FKS || /* F2b-1, F2b-2 */
+                        o->code == IMDB_OP_TABLE_KEY_NAME; /* format 2 */
         vtab *t = on_table && o->table < x->nt ? &x->t[o->table] : NULL;
         if (on_table && !t) return imdb_fail(e, IMDB_ERR_VERIFY, "verify: unknown table");
         if (t && t->dropped_at && /* replay's and the auditor's rule: a dropped table's history may still expire */
@@ -987,6 +997,15 @@ static int v_ops(vctx *x, const vbatch *b, size_t fi, const uint8_t **published,
             rc = imdb_hist_create_fks(&t->hist, o->fk, o->nfk, e);
             break;
         }
+        case IMDB_OP_TABLE_KEY_NAME: { /* format 2: replay's rule: version 1's named key, never its default */
+            char dn[IMDB_MAX_IDENT + 1];
+            imdb_key_default_name(t->s.name, dn);
+            if (!t->s.npk || t->hist.nvers != 1 || t->hist.kname0[0] || !strcmp(dn, o->aname))
+                return imdb_fail(e, IMDB_ERR_VERIFY, "verify: commit %llu: TABLE_KEY_NAME of table %s: keyless, later, or its "
+                                 "default", (unsigned long long)seq, t->s.name);
+            snprintf(t->hist.kname0, sizeof t->hist.kname0, "%s", o->aname);
+            break;
+        }
         case IMDB_OP_CREATE_ROLE: /* L: replay's rules (role.c) on the model's catalog */
         case IMDB_OP_ALTER_ROLE:
         case IMDB_OP_DROP_ROLE:
@@ -997,6 +1016,12 @@ static int v_ops(vctx *x, const vbatch *b, size_t fi, const uint8_t **published,
                 return imdb_fail(e, e2.code == IMDB_ERR_NOMEM ? e2.code : IMDB_ERR_VERIFY, "verify: %s", e2.msg);
             break;
         }
+        case IMDB_OP_FORMAT_STEP: /* format 2: replay's rule, once and from format 1 */
+            if (x->format >= o->format)
+                return imdb_fail(e, IMDB_ERR_VERIFY, "verify: commit %llu: a FORMAT_STEP to format %u, the log at %u already",
+                                 (unsigned long long)seq, o->format, x->format ? x->format : 1u);
+            x->format = (uint8_t)o->format;
+            break;
         case IMDB_OP_CREATE_ENUM: /* F3g: replay's rules on the model */
         case IMDB_OP_DROP_ENUM:
         case IMDB_OP_ENUM_ADD:
@@ -1015,7 +1040,7 @@ static int v_ops(vctx *x, const vbatch *b, size_t fi, const uint8_t **published,
             d.flags = o->iflags;
             d.ncols = o->incols;
             memcpy(d.cols, o->icols, sizeof d.cols);
-            if (!imdb_index_def_ok(&d, &t->s) || t->nidx >= IMDB_MAX_INDEXES || v_index_taken(x, o->iname))
+            if (!imdb_index_def_ok(&d, &t->s, c->lver == IMDB_LOG_VERSION_F2 ? 2 : 1) || t->nidx >= IMDB_MAX_INDEXES || v_index_taken(x, o->iname))
                 return imdb_fail(e, IMDB_ERR_VERIFY, "verify: commit %llu: CREATE INDEX on a column the table lacks, "
                                  "past the limit, or with a name in use", (unsigned long long)seq);
             uint32_t p = 0;
@@ -1309,6 +1334,7 @@ static int snapshot_at_s(vctx *x, const imdb_commit_rec *c, const uint8_t *publi
     /* GC keeps the generation this manifest replaced; none after an ERASE */
     if (erase) memset(s->prev_manifest, 0, 32);
     else memcpy(s->prev_manifest, x->last_manifest, 32);
+    s->format = x->format >= 2 ? 2 : 1;
     return IMDB_OK;
 }
 
@@ -1791,6 +1817,7 @@ static bool same_hist(const imdb_schema_hist *m, const imdb_schema_hist *x, uint
             return false; /* F2b-1: an ADD or DROP CHECK, nor this */
     }
     if (m->nfk0 != x->nfk0 || (m->nfk0 && memcmp(m->fk0, x->fk0, (size_t)m->nfk0 * sizeof *m->fk0))) return false; /* F2b-2 */
+    if (strcmp(m->kname0, x->kname0)) return false; /* format 2: version 1's key name, nor this */
     if (m->nchk0 != x->nchk0) return false; /* F2b-1: version 1's CHECKs, which no version holds */
     for (uint16_t k = 0; k < m->nchk0; k++)
         if (strcmp(m->chk0[k].name, x->chk0[k].name) || m->chk0[k].len != x->chk0[k].len ||
@@ -1875,6 +1902,9 @@ static int verify_lake(imdb_db *db, const vctx *x, imdb_verify_report *rep, imdb
         rc = imdb_fail(e, IMDB_ERR_VERIFY, "lake: manifest identity mismatch");
     if (!rc && memcmp(m.state, digest, 32) != 0)
         rc = imdb_fail(e, IMDB_ERR_VERIFY, "lake: manifest digest differs from the log at commit %llu", (unsigned long long)m.seq);
+    if (!rc && m.format != at->format) /* format 2: a manifest 22 from the step on, 21 before it */
+        rc = imdb_fail(e, IMDB_ERR_VERIFY, "lake: manifest %u where the log is at format %u at commit %llu",
+                       m.format >= 2 ? 22u : 21u, (unsigned)at->format, (unsigned long long)m.seq);
     if (!rc && memcmp(m.prev_manifest, at->prev_manifest, 32) != 0)
         rc = imdb_fail(e, IMDB_ERR_VERIFY, "lake: manifest names the wrong retained generation (prev_manifest)");
     if (!rc) { /* the generation the engine's next GC keeps must be that one too */
@@ -2245,6 +2275,7 @@ static int verify_seed(imdb_db *db, vctx *x, imdb_err *e)
     imdb_manifest fm, m;
     memset(&m, 0, sizeof m);
     if (imdb_manifest_parse(db->floor_man, db->floor_manlen, &fm, e)) return e->code;
+    x->format = fm.format; /* format 2: F's manifest says the format the log reached at F */
     uint64_t F = db->log_floor;
     int rc = IMDB_OK;
     if (!(x->t = imdb_alloc_array(fm.nt ? fm.nt : 1, sizeof *x->t, e))) rc = e->code;

@@ -801,7 +801,29 @@ static void t_repl_erasure_states(void)
     imdb_signer_wipe(&c);
 }
 
+/* a replica without its key: the operator told how to make one (11-29: the read's "not found" had kept the hint out) */
+static void t_repl_key_missing(void)
+{
+    const char *dir = test_tmpdir();
+    char p[700], r[700], k[760];
+    snprintf(p, sizeof p, "%s/p", dir);
+    snprintf(r, sizeof r, "%s/r", dir);
+    OK(imdb_init(p, false, NULL, E));
+    OK(imdb_init(r, true, p, E));
+    snprintf(k, sizeof k, "%s/replica.key", r);
+    CHECK(unlink(k) == 0);
+    imdb_signer s;
+    bool created = true;
+    imdb_err_clear(E);
+    CHECK(imdb_replica_key(r, false, &s, &created, E) == IMDB_ERR_NOTFOUND && !created &&
+          strstr(g_e.msg, "has no replica key (imagedb replica-key"));
+    imdb_err_clear(E);
+    CHECK(imdb_replica_key(r, true, &s, &created, E) == 0 && created); /* made when asked */
+    imdb_signer_wipe(&s);
+}
+
 const test_case repl_tests[] = {
+    {"repl_key_missing", t_repl_key_missing},
     {"repl_ack_record", t_repl_ack_record},
     {"repl_allowlist", t_repl_allowlist},
     {"repl_receive", t_repl_receive},

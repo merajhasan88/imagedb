@@ -417,7 +417,7 @@ static bool int_fits(uint8_t w, int64_t v)
 {
     return w == 16 ? v >= -32768 && v <= 32767 : w == 32 ? v >= -2147483648ll && v <= 2147483647ll : true;
 }
-static int decode_schema(rd *r, schema *s)
+static int decode_schema(rd *r, schema *s, int format) /* format 2 (a log version 4 commit, a manifest 22): a key of 0 columns */
 {
     size_t start = r->o;
     memset(s, 0, sizeof *s);
@@ -467,10 +467,10 @@ static int decode_schema(rd *r, schema *s)
             s->subject = i;
         }
     }
-    if (!nflag) return fail("schema: no PRIMARY KEY");
+    if (!nflag && format < 2) return fail("schema: no PRIMARY KEY");
     s->npk = rd_u8(r); /* the key list, in key order: the flagged columns, each once (F4: up to MAX_KEY_COLS) */
     if (r->bad) return fail("schema: truncated");
-    if (s->npk < 1 || s->npk > (int)MAX_KEY_COLS) return fail("schema: the key list is not its PRIMARY KEY columns");
+    if (s->npk < (format < 2 ? 1 : 0) || s->npk > (int)MAX_KEY_COLS) return fail("schema: the key list is not its PRIMARY KEY columns");
     for (int k = 0; k < s->npk; k++) {
         s->key[k] = rd_u16(r);
         if (r->bad) return fail("schema: truncated");
@@ -739,6 +739,7 @@ typedef struct meta {
     uint8_t db_id[16], writer[32], root[32];
     bool replica, has_root;
     uint8_t alg; /* every commit's header names it */
+    uint8_t format; /* format 2: 1 META 5, 2 META 6 */
 } meta;
 
 /* Format 1's rule for a later version (docs/format-1.md), the auditor's own: a structure naming a version past format
@@ -768,15 +769,17 @@ static int read_meta(int dirfd, meta *m)
     uint8_t *b;
     size_t n;
     if (read_file(dirfd, "META", &b, &n, 4096)) return -1;
-    static const char a5[] = "imagedb-meta 5\ndb_id ";
+    static const char a5[] = "imagedb-meta 5\ndb_id ", a6[] = "imagedb-meta 6\ndb_id ";
     const char *s = (const char *)b;
     size_t off = sizeof a5 - 1;
     int rc = 0;
     memset(m, 0, sizeof *m);
-    unsigned long later = later_text(b, n, "imagedb-meta ", 5);
+    bool v6 = n >= off && memcmp(s, a6, off) == 0; /* format 2 (docs/format-2-step.md): META 6 */
+    m->format = v6 ? 2 : 1;
+    unsigned long later = later_text(b, n, "imagedb-meta ", 6);
     if (later) {
-        rc = fail("META: imagedb-meta %lu, made by a later imagedb, which format 1 (META 5) does not read", later);
-    } else if (n < off + 33 || memcmp(s, a5, off) != 0 || !unhex(s + off, 32, m->db_id, 16) || s[off + 32] != '\n') {
+        rc = fail("META: imagedb-meta %lu, made by a later imagedb, which format 2 (META 5 and 6) does not read", later);
+    } else if (n < off + 33 || (memcmp(s, a5, off) != 0 && !v6) || !unhex(s + off, 32, m->db_id, 16) || s[off + 32] != '\n') {
         rc = fail("META malformed (expected imagedb-meta 5)");
     } else {
         off += 33;
@@ -888,9 +891,9 @@ typedef struct aidx {
 
 /* an index definition by its own rules: known flags, 1..MAX_INDEX_COLS distinct columns, each
  * below ncols (ncols 0: the table is not known yet) */
-static bool aidx_ok(const aidx *x, int ncols)
+static bool aidx_ok(const aidx *x, int ncols, int format) /* format 2: UNIQUE with the CONSTRAINT mark (3) too */
 {
-    if ((x->flags & ~1u) || !x->ncols || x->ncols > MAX_INDEX_COLS) return false;
+    if (!(x->flags == 0 || x->flags == 1 || (format >= 2 && x->flags == 3)) || !x->ncols || x->ncols > MAX_INDEX_COLS) return false;
     for (int i = 0; i < x->ncols; i++) {
         if (ncols && x->cols[i] >= ncols) return false;
         for (int j = 0; j < i; j++)
@@ -1274,6 +1277,8 @@ typedef struct op {
     /* ALTER_TABLE (22, F1): akind; ADD: acol and its DEFAULT (has_def, def the row encoding of one value); RENAME
      * COLUMN: apos; RENAME COLUMN and TABLE: aname */
     uint8_t akind;
+    uint8_t akn;       /* format 2: ADD PRIMARY KEY (15): its columns' positions in key order, its name in aname */
+    uint16_t akp[8];
     col acol;
     bool has_def;
     const uint8_t *def;
@@ -1309,6 +1314,7 @@ typedef struct commit {
     op *ops;
     uint32_t nops;
     uint32_t epoch; /* whose key signed it */
+    uint8_t lver;   /* format 2: its log version, 3 or 4 (from the FORMAT_STEP on) */
 } commit;
 
 static void commit_free(commit *c)
@@ -1546,10 +1552,25 @@ static int fks_body(rd *hr, bool none_ok, afk **out, uint16_t *n, const char *wh
     }
     return 0;
 }
-static int alter_body(rd *hr, op *o, const char *what)
+static int alter_body(rd *hr, op *o, int format, const char *what) /* format 2: kinds 15 and 16 */
 {
     o->akind = rd_u8(hr);
-    if (!hr->bad && (o->akind < 1 || o->akind > 14)) return fail("%s: ALTER TABLE of an unknown kind", what);
+    if (!hr->bad && (o->akind < 1 || o->akind > (format >= 2 ? 16 : 14))) return fail("%s: ALTER TABLE of an unknown kind", what);
+    if (!hr->bad && o->akind == 15) { /* format 2: ADD PRIMARY KEY: n positions, distinct, and a name */
+        o->akn = rd_u8(hr);
+        if (!hr->bad && (!o->akn || o->akn > 8)) return fail("%s: a PRIMARY KEY of %u columns", what, o->akn);
+        for (uint8_t i = 0; i < o->akn && !hr->bad; i++) {
+            o->akp[i] = rd_u16(hr);
+            for (uint8_t j = 0; j < i; j++)
+                if (o->akp[j] == o->akp[i]) return fail("%s: a PRIMARY KEY naming a column twice", what);
+        }
+        uint8_t nl = rd_u8(hr);
+        const uint8_t *nm = rd_bytes(hr, nl);
+        if (!hr->bad && (!nm || !ident_ok(nm, nl))) return fail("%s: a bad PRIMARY KEY name", what);
+        if (nm) memcpy(o->aname, nm, nl);
+        return 0;
+    }
+    if (!hr->bad && o->akind == 16) return 0; /* format 2: DROP PRIMARY KEY: no body */
     if (!hr->bad && o->akind == 13) { /* F2b-2: ADD FK: one FOREIGN KEY */
         o->fk = xcalloc(1, sizeof *o->fk);
         o->nfk = 1;
@@ -1716,10 +1737,11 @@ static int decode_body(const uint8_t *b, size_t n, const meta *m, keys *ks, comm
     rd hr = {h, hlen, 0, false};
     uint8_t hver = rd_u8(&hr), halg = rd_u8(&hr);
     if (hver == 2) return fail("header: log version 2, from before the format design's version 3 (2026-11-07): not read");
-    if (hver > LOG_VERSION) /* after the signature: a later imagedb's commit, by name */
-        return fail("header: log version %u, written by a later imagedb, which format 1 (log version %u) does not read",
-                    hver, LOG_VERSION);
-    if (hver != LOG_VERSION) return fail("header: unsupported version");
+    if (hver > LOG_VERSION + 1) /* after the signature: a later imagedb's commit, by name (format 2: 3 and 4) */
+        return fail("header: log version %u, written by a later imagedb, which format 2 (log versions 3 and 4) does not read",
+                    hver);
+    if (hver != LOG_VERSION && hver != LOG_VERSION + 1) return fail("header: unsupported version");
+    c->lver = hver;
     if (halg != m->alg) /* never mixed in one log: every digest is computed by META's algorithm */
         return fail("commit %llu: digest algorithm %u, but this database's is %u", (unsigned long long)dseq, halg, m->alg);
     c->seq = rd_u64(&hr);
@@ -1737,7 +1759,7 @@ static int decode_body(const uint8_t *b, size_t n, const meta *m, keys *ks, comm
         case 1:
             o->table = rd_u32(&hr);
             o->sch = xcalloc(1, sizeof *o->sch);
-            if (decode_schema(&hr, o->sch)) return -1;
+            if (decode_schema(&hr, o->sch, c->lver == LOG_VERSION + 1 ? 2 : 1)) return -1;
             if (o->sch->id != o->table) return fail("header: schema id mismatch");
             break;
         case 2:
@@ -1811,7 +1833,7 @@ static int decode_body(const uint8_t *b, size_t n, const meta *m, keys *ks, comm
                 o->ix.flags = rd_u8(&hr);
                 o->ix.ncols = rd_u8(&hr);
                 for (int k = 0; k < o->ix.ncols && k < MAX_INDEX_COLS; k++) o->ix.cols[k] = rd_u16(&hr);
-                if (!hr.bad && !aidx_ok(&o->ix, 0)) return fail("header: bad index definition");
+                if (!hr.bad && !aidx_ok(&o->ix, 0, c->lver == LOG_VERSION + 1 ? 2 : 1)) return fail("header: bad index definition");
             }
             uint8_t nl = rd_u8(&hr);
             const uint8_t *nm = rd_bytes(&hr, nl);
@@ -1934,6 +1956,21 @@ static int decode_body(const uint8_t *b, size_t n, const meta *m, keys *ks, comm
             if (!hr.bad && checks_body(&hr, false, &o->ck, &o->nck, "header")) return -1;
             break;
         }
+        case 40: { /* format 2: TABLE_KEY_NAME, u32 table | u8 length | the name: last after its CREATE_TABLE's ops, a version-4 commit's */
+            o->table = rd_u32(&hr);
+            uint32_t at = i;
+            if (at >= 1 && c->ops[at - 1].code == 29 && c->ops[at - 1].table == o->table) at--;
+            if (at >= 1 && c->ops[at - 1].code == 28 && c->ops[at - 1].table == o->table) at--;
+            if (at >= 1 && c->ops[at - 1].code == 23 && c->ops[at - 1].table == o->table) at--;
+            if (!hr.bad && (at < 2 || c->ops[at - 2].code != 1 || c->ops[at - 2].table != o->table || c->ops[at - 1].code != 16 ||
+                            c->lver != LOG_VERSION + 1))
+                return fail("header: TABLE_KEY_NAME not last after its table's CREATE_TABLE, in a version-4 commit");
+            uint8_t nl = rd_u8(&hr);
+            const uint8_t *nm = rd_bytes(&hr, nl);
+            if (!hr.bad && (!nm || !ident_ok(nm, nl))) return fail("header: a bad PRIMARY KEY name");
+            if (nm) memcpy(o->aname, nm, nl);
+            break;
+        }
         case 29: { /* TABLE_FKS (F2b-2): u32 table, right after its CREATE_TABLE, SET_RETENTION and any COLUMN_DEFAULTS and TABLE_CHECKS */
             o->table = rd_u32(&hr);
             uint32_t at = i;
@@ -1947,7 +1984,7 @@ static int decode_body(const uint8_t *b, size_t n, const meta *m, keys *ks, comm
         case 22: /* ALTER_TABLE (F1): u32 table, its body (alter_body), alone */
             o->table = rd_u32(&hr);
             if (!hr.bad && nops != 1) return fail("header: ALTER TABLE must be the only op");
-            if (alter_body(&hr, o, "header")) return -1;
+            if (alter_body(&hr, o, c->lver == LOG_VERSION + 1 ? 2 : 1, "header")) return -1;
             break;
         case 19: /* DROP_TABLE (1f): u32 table */
             o->table = rd_u32(&hr);
@@ -1958,9 +1995,13 @@ static int decode_body(const uint8_t *b, size_t n, const meta *m, keys *ks, comm
             if (!hr.bad && (nops != 1 || o->purge_before == 0 || c->seq < 2 || o->purge_before > c->seq - 2))
                 return fail("header: RETIRE must be the only op, the commit after its boundary before it");
             break;
+        case 39: /* format 2 (docs/format-2-step.md): FORMAT_STEP, u32 the format reached, 2 alone; alone in its commit */
+            o->purge_before = rd_u32(&hr);
+            if (!hr.bad && (nops != 1 || o->purge_before != 2 || c->lver != LOG_VERSION + 1)) return fail("header: a FORMAT_STEP stands alone, to format 2, in a log version 4 commit");
+            break;
         default:
-            if (o->code > 37) /* format 1's ops are 1 to 37: past them a later imagedb's, by name */
-                return fail("header: op %u, written by a later imagedb, which format 1 (ops 1 to 37) does not read",
+            if (o->code > 40 || o->code == 38) /* format 2's ops are 1 to 37, 39 and 40: past them (and 38, reserved) a later imagedb's */
+                return fail("header: op %u, written by a later imagedb, which format 2 (ops 1 to 37, 39 and 40) does not read",
                             o->code);
             return fail("header: unknown op %u", o->code);
         }
@@ -2067,6 +2108,7 @@ typedef struct table {
     uint64_t retention, retention_at_lake; /* SET_RETENTION (16): now, and at the lake snapshot commit */
     uint64_t created_at, dropped_at, dropped_at_lake; /* CREATE (1) and DROP_TABLE (19, 0: live): now; the drop at the lake */
     aidx idx[MAX_INDEXES], idx_at_lake[MAX_INDEXES]; /* sorted by name, now and at the lake snapshot */
+    char kname0[64];     /* format 2: version 1's key name (op 40); "" the default */
     aidx pkx;            /* F4: the primary key as a unique map over the live rows' keys (never in the manifest's list) */
     uint32_t nidx, nidx_at_lake;
     struct aver *vers;   /* F1: its schema versions by since, nvers of them (the last's schema is s) */
@@ -2213,6 +2255,7 @@ typedef struct state {
     uint8_t (*pub_hash)[32];
     size_t npub, cappub;
     uint64_t boundary, boundary_at_lake; /* RETIRE (18): versions ended at or before it are gone; now, at the lake */
+    uint8_t format_at_lake; /* format 2: the log's format at the lake's commit (its manifest 21 or 22) */
     aview *v;                /* P2 S7: the views the log made, by id; nv_at_lake of them at the lake snapshot */
     uint32_t nv, nv_at_lake;
     aseq *sq;                /* F2a-2: the sequences the log made, by id; sq_lake their states at the lake snapshot */
@@ -2228,6 +2271,7 @@ typedef struct state {
     uint8_t *s5_lake, *s6_lake, *o_lake; /* o_lake: the roles object then, as this auditor makes it */
     size_t n5_lake, n6_lake, no_lake;
     char note[200];
+    uint8_t format; /* format 2: the format the log has reached (0 or 1 until a FORMAT_STEP) */
 } state;
 
 static int cmp32(const void *a, const void *b) { return memcmp(a, b, 32); }
@@ -2379,7 +2423,7 @@ static aidx pk_index(const schema *s)
     x.flags = 1;
     x.ncols = (uint8_t)s->npk;
     for (int k = 0; k < s->npk; k++) x.cols[k] = s->key[k];
-    x.uk = xcalloc(1, sizeof *x.uk);
+    x.uk = s->npk ? xcalloc(1, sizeof *x.uk) : NULL; /* format 2: a keyless table has no key, so no map */
     return x;
 }
 
@@ -2388,7 +2432,7 @@ static int uk_add(const table *t, aidx *x, const val *vals, uint64_t vid, uint64
 {
     uint8_t *k;
     size_t n;
-    if (!uk_key(&t->s, vals, x, &k, &n)) return 0;
+    if (!x->uk || !uk_key(&t->s, vals, x, &k, &n)) return 0; /* format 2: a keyless table's key, none */
     uint64_t h = uk_hash(k, n);
     if (uk_find(x->uk, k, n, h)) {
         free(k);
@@ -2516,7 +2560,8 @@ static int alter_next(const aver *cur, const op *o, aver *nv, uint64_t seq, cons
     const schema *cs = &cur->s;
     unsigned long long sq = (unsigned long long)seq;
     int c = -1;
-    if (o->akind != 1 && o->akind != 3 && o->akind != 11 && o->akind != 12 && o->akind != 13 && o->akind != 14) { /* F2b-1, F2b-2: a constraint names no position */
+    if (o->akind != 1 && o->akind != 3 && o->akind != 11 && o->akind != 12 && o->akind != 13 && o->akind != 14 && o->akind != 15 &&
+        o->akind != 16) { /* F2b-1, F2b-2: a constraint names no position */
         if (o->apos >= cur->npos || cur->at[o->apos] < 0) return fail("commit %llu: ALTER TABLE of no column", sq);
         c = cur->at[o->apos];
     }
@@ -2583,6 +2628,24 @@ static int alter_next(const aver *cur, const op *o, aver *nv, uint64_t seq, cons
         break;
     case 13: /* F2b-2: ADD FK: catalog state (its rules apply_op's, on the catalog and the rows) */
         nv->afk = *o->fk;
+        break;
+    case 15: /* format 2: ADD PRIMARY KEY: a keyless table's, its columns NOT NULL in the version (the rows' rules apply_op's) */
+        if (cs->npk) return fail("commit %llu: ADD PRIMARY KEY of table %s, which has one", sq, cs->name);
+        for (uint8_t k = 0; k < o->akn; k++) {
+            if (o->akp[k] >= cur->npos || cur->at[o->akp[k]] < 0) return fail("commit %llu: ADD PRIMARY KEY of a column not live", sq);
+            int kc = cur->at[o->akp[k]];
+            if (cs->c[kc].type == T_FLOAT64 || cs->c[kc].type == T_INTERVAL) return fail("commit %llu: a PRIMARY KEY of a %s column", sq, cs->c[kc].type == T_FLOAT64 ? "FLOAT64" : "INTERVAL");
+            ns->c[kc].flags = (uint8_t)((ns->c[kc].flags | F_PK) & ~F_NULLABLE);
+            ns->key[k] = (uint16_t)kc;
+        }
+        ns->npk = o->akn;
+        snprintf(nv->cname, sizeof nv->cname, "%s", o->aname);
+        break;
+    case 16: /* format 2: DROP PRIMARY KEY: keyless after, its columns NOT NULL still */
+        if (!cs->npk) return fail("commit %llu: DROP PRIMARY KEY of table %s, which has none", sq, cs->name);
+        for (int k = 0; k < ns->npk; k++) ns->c[ns->key[k]].flags &= (uint8_t)~F_PK;
+        memset(ns->key, 0, sizeof ns->key);
+        ns->npk = 0;
         break;
     case 14: /* F2b-2: DROP FK */
         snprintf(nv->cname, sizeof nv->cname, "%s", o->aname);
@@ -3950,6 +4013,13 @@ static void checks_free(achk *c, uint16_t n)
 static int apply_op(state *S, const op *o, uint64_t seq)
 {
     if (o->code == 13) return 0; /* WRITER_KEY: keys, not data (decode_body follows it) */
+    if (o->code == 39) { /* format 2 (docs/format-2-step.md): FORMAT_STEP, once in a log, from format 1 */
+        if (S->format >= o->purge_before)
+            return fail("commit %llu: a FORMAT_STEP to format %llu, the log at format %u already", (unsigned long long)seq,
+                        (unsigned long long)o->purge_before, S->format ? S->format : 1u);
+        S->format = (uint8_t)o->purge_before;
+        return 0;
+    }
     if (o->code == 20 || o->code == 21) return apply_view_op(S, o, seq); /* P2 S7 */
     if (o->code >= 30 && o->code <= 32) return apply_enum_op(S, o, seq); /* F3g */
     if (o->code >= 33 && o->code <= 37) return apply_role_op(S, o, seq); /* L */
@@ -4029,6 +4099,19 @@ static int apply_op(state *S, const op *o, uint64_t seq)
         t->ck0 = checks_dup(o->ck, o->nck);
         t->nck0 = o->nck;
         live_rebuild(t);
+        return 0;
+    }
+    if (o->code == 40) { /* format 2: TABLE_KEY_NAME, version 1's key named, never its default (<table>_pkey, the table's name cut
+                          * to 58 bytes: PostgreSQL's rule in its own words here) */
+        if (o->table >= S->nt || S->t[o->table].created_at != seq)
+            return fail("commit %llu: TABLE_KEY_NAME of a table not created there", (unsigned long long)seq);
+        table *t = &S->t[o->table];
+        char dn[80];
+        size_t tl = strlen(t->s.name);
+        snprintf(dn, sizeof dn, "%.*s_pkey", (int)(tl < 58 ? tl : 58), t->s.name);
+        if (!t->s.npk || t->kname0[0] || !strcmp(dn, o->aname))
+            return fail("commit %llu: TABLE_KEY_NAME of table %s: keyless, twice, or its default", (unsigned long long)seq, t->s.name);
+        snprintf(t->kname0, sizeof t->kname0, "%s", o->aname);
         return 0;
     }
     if (o->code == 29) { /* TABLE_FKS (F2b-2): its CREATE's, in its commit (the header's rule); each by the catalog's rules */
@@ -4158,6 +4241,28 @@ static int apply_op(state *S, const op *o, uint64_t seq)
                 rc = fail("commit %llu: SET NOT NULL of column %s of table %s, which a live row holds NULL", (unsigned long long)seq,
                           t->s.c[cc].name, t->s.name);
         }
+        /* format 2: ADD PRIMARY KEY, every live row's key present and unique (a map of the new key over the live rows, which
+         * becomes the table's at the install); DROP PRIMARY KEY, no live FOREIGN KEY referencing the table (PostgreSQL's 2BP01) */
+        aidx npkx;
+        memset(&npkx, 0, sizeof npkx);
+        bool new_pkx = !rc && (o->akind == 15 || o->akind == 16);
+        if (new_pkx) npkx = pk_index(&nv.s);
+        for (uint64_t vid = av_skip(t, 0); !rc && o->akind == 15 && vid < t->n; vid = av_skip(t, vid + 1)) {
+            ver *v = av(t, vid);
+            if (!v || v->end != LIVE || !v->row) continue;
+            val vals[MAX_COLS];
+            if (decode_held(t, v, vals)) {
+                rc = fail("commit %llu: a live row of table %s does not decode", (unsigned long long)seq, t->s.name);
+                break;
+            }
+            for (int k = 0; !rc && k < nv.s.npk; k++)
+                if (vals[nv.s.key[k]].null)
+                    rc = fail("commit %llu: ADD PRIMARY KEY of table %s, a live row NULL in its key", (unsigned long long)seq, t->s.name);
+            if (!rc && uk_add(t, &npkx, vals, vid, seq)) rc = -1; /* two live rows of one key */
+        }
+        if (!rc && o->akind == 16 && afk_referenced(S, o->table))
+            rc = fail("commit %llu: DROP PRIMARY KEY of table %s, which a live FOREIGN KEY references", (unsigned long long)seq, t->s.name);
+        if (rc && npkx.uk) uk_free(npkx.uk);
         if (!rc) rc = alter_state(o, cur->npos, t->missing, t->missing_text, t->has_wdef);
         if (!rc && (o->akind == 4 || o->akind == 7 || o->akind == 8 || o->akind == 10)) t->wkind[o->apos] = 0; /* F2a-2 */
         if (!rc && o->akind == 4) seq_drop_owned(S, o->table, o->apos, seq); /* an IDENTITY's sequence with its column */
@@ -4170,6 +4275,10 @@ static int apply_op(state *S, const op *o, uint64_t seq)
         for (uint32_t k = 0; k <= t->nidx; k++) { /* the indexes and the primary key, carried by position (F1 stage 4) */
             aidx *x = k < t->nidx ? &t->idx[k] : &t->pkx;
             for (int j = 0; j < x->ncols; j++) x->cols[j] = (uint16_t)nv.at[cur->pos[x->cols[j]]];
+        }
+        if (new_pkx) { /* format 2: the key the ADD made (its map over the live rows) or the DROP's none */
+            if (t->pkx.uk) uk_free(t->pkx.uk);
+            t->pkx = npkx;
         }
         t->vers = xrealloc(t->vers, t->nvers + 1, sizeof *t->vers);
         nv.since = seq;
@@ -4234,7 +4343,7 @@ static int apply_op(state *S, const op *o, uint64_t seq)
             for (uint32_t j = 0; !S->t[i].dropped_at && j < S->t[i].nidx; j++) /* a dropped table's names are free */
                 if (strcmp(S->t[i].idx[j].name, o->iname) == 0)
                     return fail("commit %llu: CREATE INDEX with a name in use", (unsigned long long)seq);
-        if (!aidx_ok(&o->ix, t->s.ncols) || !aidx_no_wide(&o->ix, &t->s) || t->nidx >= MAX_INDEXES)
+        if (!aidx_ok(&o->ix, t->s.ncols, S->format >= 2 ? 2 : 1) || !aidx_no_wide(&o->ix, &t->s) || t->nidx >= MAX_INDEXES)
             return fail("commit %llu: CREATE INDEX on a column the table lacks or a DECIMAL past 18 digits, or past the limit",
                         (unsigned long long)seq);
         while (p < t->nidx && strcmp(t->idx[p].name, o->iname) < 0) p++;
@@ -4762,6 +4871,11 @@ static int replay(state *S, int dirfd, uint64_t *commits)
                 S->start_time[S->nstart++] = c.time;
             }
             S->time = c.time;
+            /* format 2: the log versions monotone (the engine's rule): no 3 after the step, no 4 before it (past a cut S->format is F's manifest's) */
+            if (!rc && c.lver != LOG_VERSION + 1 && S->format >= 2)
+                rc = fail("commit %llu: log version %u after the FORMAT_STEP", (unsigned long long)c.seq, (unsigned)c.lver);
+            if (!rc && c.lver == LOG_VERSION + 1 && S->format < 2 && !(c.nops == 1 && c.ops[0].code == 39))
+                rc = fail("commit %llu: log version 4 before the FORMAT_STEP", (unsigned long long)c.seq);
             for (uint32_t i = 0; !rc && i < c.nops; i++) rc = apply_op(S, &c.ops[i], c.seq);
             if (!rc) rc = fk_commit_check(S, c.seq); /* F2b-2: referential integrity at the commit's end */
             else fkev_clear(S);
@@ -4785,6 +4899,7 @@ static int replay(state *S, int dirfd, uint64_t *commits)
                     S->t[ti].nvers_at_lake = S->t[ti].nvers;
                 }
                 S->boundary_at_lake = S->boundary;
+                S->format_at_lake = S->format >= 2 ? 2 : 1;
                 S->nv_at_lake = S->nv; /* P2 S7 */
                 for (uint32_t k = 0; k < S->nen_lake; k++) aenum_free(&S->en_lake[k]); /* F3g: the types then */
                 free(S->en_lake);
@@ -5432,6 +5547,7 @@ typedef struct mtable {
     uint16_t nck0;
     afk *fk0;                  /* F2b-2 (manifest 13): version 1's FOREIGN KEYs */
     uint16_t nfk0;
+    char kname0[64];           /* format 2 (manifest 22): version 1's key name (op 40); "" the default */
 } mtable;
 
 typedef struct mview { /* P2 S7: a manifest's view: a live one's definition, a dropped one's tombstone (def NULL) */
@@ -5441,6 +5557,7 @@ typedef struct mview { /* P2 S7: a manifest's view: a live one's definition, a d
 } mview;
 
 typedef struct manifest {
+    uint8_t format; /* format 2: 1 (manifest 21) or 2 (22) */
     uint8_t db_id[16], prev[32], state[32], hash[32], prev_manifest[32];
     uint64_t seq;
     uint64_t boundary; /* version 4: the commit at or below which the log is retired (0: none) */
@@ -5695,12 +5812,13 @@ static int parse_manifest(const uint8_t *b, size_t len, manifest *m)
     uint32_t mver = mg && memcmp(mg, "IMDBMAN1", 8) == 0 ? rd_u32(&r) : 0;
     if (mg && later_magic(mg, 8, "IMDBMAN1"))
         return fail("manifest: %.8s, written by a later imagedb, which format 1 does not read", (const char *)mg);
-    if (mver > 21) return fail("manifest version %u: written by a later imagedb, which format 1 (manifest 21) does not read", mver);
+    if (mver > 22) return fail("manifest version %u: written by a later imagedb, which format 2 (manifests 21 and 22) does not read", mver);
     if (mver == 20) return fail("manifest version 20: written before each table's last change was recorded (manifest 21, F5c), which this auditor does not read");
     if (mver == 19) return fail("manifest version 19: written before segments named by their tail (manifest 20, F5b), which this auditor does not read");
     if (mver == 18) return fail("manifest version 18: written before Parquet segments (manifest 19, F5), which this auditor does not read");
     if (mver == 17) return fail("manifest version 17: written before roles (manifest 18), which this auditor does not read");
-    if (mver != 21) return fail("manifest: bad header (version 21 only: each table's last change, F5c)");
+    if (mver != 21 && mver != 22) return fail("manifest: bad header (versions 21 and 22 only: each table's last change, F5c; format 2)");
+    m->format = mver == 22 ? 2 : 1;
     uint32_t nsec = rd_u32(&r); /* every section, in order: 1 tables, 2 views, 3 sequences (F2a-2), 4 ENUM types (F3g), 5 roles
                                  * and 6 grants (L), 7-11 reserved and empty */
     const uint8_t *id = rd_bytes(&r, 16);
@@ -5728,7 +5846,7 @@ static int parse_manifest(const uint8_t *b, size_t len, manifest *m)
         if (!sb) return fail("manifest: truncated");
         sp[0][1] = r.o;
         rd sr = {sb, sl, 0, false};
-        if (decode_schema(&sr, &t->s) || rd_left(&sr) || t->s.id != i) return fail("manifest: bad schema");
+        if (decode_schema(&sr, &t->s, m->format) || rd_left(&sr) || t->s.id != i) return fail("manifest: bad schema");
         t->horizon = rd_u64(&r);
         t->live = rd_u64(&r);
         sp[1][0] = r.o;
@@ -5759,7 +5877,7 @@ static int parse_manifest(const uint8_t *b, size_t len, manifest *m)
             t->idx[k].flags = rd_u8(&r);
             t->idx[k].ncols = rd_u8(&r);
             for (int c = 0; c < t->idx[k].ncols && c < MAX_INDEX_COLS; c++) t->idx[k].cols[c] = rd_u16(&r);
-            if (r.bad || !ident_ok(nm, nl) || !aidx_ok(&t->idx[k], t->s.ncols) || !aidx_no_wide(&t->idx[k], &t->s))
+            if (r.bad || !ident_ok(nm, nl) || !aidx_ok(&t->idx[k], t->s.ncols, m->format) || !aidx_no_wide(&t->idx[k], &t->s))
                 return fail("manifest: bad index");
             memcpy(t->idx[k].name, nm, nl);
             if (k && strcmp(t->idx[k - 1].name, t->idx[k].name) >= 0) return fail("manifest: indexes not sorted");
@@ -5788,7 +5906,7 @@ static int parse_manifest(const uint8_t *b, size_t len, manifest *m)
             rd r0 = {b0, l0, 0, false};
             schema s1;
             memset(&s1, 0, sizeof s1);
-            if (decode_schema(&r0, &s1) || rd_left(&r0) || s1.id != i) {
+            if (decode_schema(&r0, &s1, m->format) || rd_left(&r0) || s1.id != i) {
                 free(s1.raw);
                 return fail("manifest: bad schema history (version 1)");
             }
@@ -5829,7 +5947,7 @@ static int parse_manifest(const uint8_t *b, size_t len, manifest *m)
             uint64_t at = rd_u64(&r);
             op o;
             memset(&o, 0, sizeof o);
-            if (r.bad || alter_body(&r, &o, "manifest")) return r.bad ? fail("manifest: truncated") : -1;
+            if (r.bad || alter_body(&r, &o, m->format, "manifest")) return r.bad ? fail("manifest: truncated") : -1;
             if (r.bad || at <= last || at > m->seq || (t->dropped_at && at >= t->dropped_at))
                 return fail("manifest: an ALTER of table %u out of order", i);
             aver nv;
@@ -5854,6 +5972,16 @@ static int parse_manifest(const uint8_t *b, size_t len, manifest *m)
         a_sha256_init(&kc);
         for (int k = 0; k < 5; k++) a_sha256_update(&kc, r.p + sp[k][0], sp[k][1] - sp[k][0]);
         a_sha256_final(&kc, t->lkey);
+        if (m->format >= 2) { /* format 2: version 1's key name, after the ALTERs, outside the spans (0: the default) */
+            uint8_t kn = rd_u8(&r);
+            if (r.bad || kn > 63) return fail("manifest: table %s's key name", t->s.name);
+            if (kn) { /* op 40's: a name, never the default */
+                const uint8_t *nb = rd_bytes(&r, kn);
+                if (r.bad || !nb || !ident_ok(nb, kn)) return fail("manifest: table %s's key name", t->s.name);
+                memcpy(t->kname0, nb, kn);
+                t->kname0[kn] = 0;
+            }
+        }
         t->changed = rd_u64(&r); /* F5c: at or after its last ALTER and its drop, at or before the snapshot */
         t->changed_us = rd_u64(&r);
         if (r.bad || t->changed < last || t->changed > m->seq || (t->dropped_at && t->changed < t->dropped_at))
@@ -6239,7 +6367,7 @@ static int walk_lake_pinned(int dirfd, uint8_t alg, const uint8_t mh[32], uint64
                     for (uint32_t x = 0; x <= t->nidx; x++) {
                         ukey key;
                         const aidx *ix = x < t->nidx ? &t->idx[x] : &pkx;
-                        if (!(ix->flags & 1) || !ukey_of(&t->s, &g, i, ix, &key)) continue;
+                        if (!(ix->flags & 1) || !ix->ncols || !ukey_of(&t->s, &g, i, ix, &key)) continue; /* format 2: none for no key */
                         if (nuk[x] == capuk[x]) {
                             capuk[x] = capuk[x] ? 2 * capuk[x] : 64;
                             uk[x] = xrealloc(uk[x], capuk[x], sizeof *uk[x]);
@@ -6552,6 +6680,7 @@ static int seed_row(void *ctx, uint32_t ti, const schema *s, const seg *g, uint3
  * table's LtHash and live count F's manifest's, their sum F's signed digest); then the replay continues from F */
 static int floor_seed(int dirfd, state *S, flr *f)
 {
+    S->format = f->m.format; /* format 2: F's manifest says the format the log reached at F */
     S->t = xcalloc(f->m.nt ? f->m.nt : 1, sizeof *S->t);
     S->nt = f->m.nt;
     for (uint32_t i = 0; i < f->m.nt; i++) {
@@ -6564,6 +6693,7 @@ static int floor_seed(int dirfd, state *S, flr *f)
         t->horizon = mt->horizon;
         t->horizon_at_lake = mt->horizon;
         t->retention = mt->retention;
+        snprintf(t->kname0, sizeof t->kname0, "%s", mt->kname0); /* format 2: version 1's key name, F's */
         t->created_at = mt->created_at;
         t->dropped_at = t->dropped_at_lake = mt->dropped_at;
         memcpy(t->idx, mt->idx, sizeof t->idx);
@@ -6694,6 +6824,7 @@ static int floor_seed(int dirfd, state *S, flr *f)
                 S->t[ti].n_at_lake = S->t[ti].n;
                 S->t[ti].nvers_at_lake = S->t[ti].nvers;
             }
+            S->format_at_lake = S->format >= 2 ? 2 : 1;
             S->boundary_at_lake = S->boundary;
             memcpy(S->lake_digest, f->digest, 32);
             memcpy(S->lake_prev, f->prev, 32);
@@ -8207,6 +8338,8 @@ static int cmd_verify(const char *dir, const char *anchor)
         rc = lake ? floor_seed(dirfd, &S, &fl)
                   : fail("FLOOR without a lake snapshot: the log below commit %llu is retired", (unsigned long long)fl.seq + 1);
     if (!rc) rc = replay(&S, dirfd, &commits);
+    if (!rc && S.m.format >= 2 && S.format < 2) /* format 2: META 6 with nothing past format 1 in the log or the floor */
+        rc = fail("META says format 2, but the log has not reached it (no FORMAT_STEP, no manifest 22 at the floor)");
     if (!rc && S.anc_n) rc = anchor_final(&S, anchor);
     if (!rc) {
         char dh[65];
@@ -8254,6 +8387,8 @@ static int cmd_verify(const char *dir, const char *anchor)
             rc = fail("manifest names the wrong retained generation (prev_manifest)");
         if (!rc && m.boundary != S.boundary_at_lake)
             rc = fail("manifest's retirement boundary differs from the log's at its commit");
+        if (!rc && m.format != S.format_at_lake) /* format 2: a manifest 22 from the step on, 21 before it */
+            rc = fail("manifest %u where the log is at format %u at its commit", m.format >= 2 ? 22u : 21u, (unsigned)S.format_at_lake);
         if (!rc) rc = check_objects(dirfd, &m, &S);
         if (!rc) rc = check_changed(dirfd, &m, &S); /* F5c (manifest 21) */
         if (!rc && m.nt > S.nt) rc = fail("manifest names tables the log does not have");
@@ -8312,6 +8447,8 @@ static int cmd_verify(const char *dir, const char *anchor)
                 rc = fail("table %s: the manifest's creation or drop commit differs from the log's", t->s.name);
             else if (mt->retention != t->retention_at_lake)
                 rc = fail("table %s: the manifest's retention differs from the log's", t->s.name);
+            else if (strcmp(mt->kname0, t->kname0)) /* format 2: version 1's key name (op 40), which no hash covers */
+                rc = fail("table %s: the manifest's key name differs from the log's", t->s.name);
             else if (mt->nidx != t->nidx_at_lake)
                 rc = fail("table %s: the manifest's indexes differ from the log's", t->s.name);
             for (uint32_t k = 0; !rc && k < mt->nidx; k++)

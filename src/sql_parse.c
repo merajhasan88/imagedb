@@ -1992,6 +1992,28 @@ static int parse_alter(parser *p, sql_stmt *st)
     }
     st->kind = ST_ALTER_TABLE;
     if (kw(p, "add")) {
+        /* format 2: ADD [CONSTRAINT name] PRIMARY KEY (c, ...): the columns in conf_cols (an ALTER has no ON CONFLICT), the name
+         * in alter_old (empty: the default, <table>_pkey); the engine refuses it in a format-1 copy */
+        size_t at = p->i;
+        char kn[IMDB_MAX_IDENT + 1] = "";
+        if (tok_is_kw(p, p->i, "constraint") && p->t[p->i + 1].kind == TK_IDENT && tok_is_kw(p, p->i + 2, "primary")) {
+            p->i++;
+            if (ident(p, kn)) return p->e->code;
+        }
+        if (tok_is_kw(p, p->i, "primary") && tok_is_kw(p, p->i + 1, "key")) {
+            p->i += 2;
+            if (expect(p, TK_LP, "(")) return p->e->code;
+            do {
+                if (st->nconf >= IMDB_MAX_KEY_COLS)
+                    return imdb_fail(p->e, IMDB_ERR_LIMIT, "a PRIMARY KEY of more than %u columns", IMDB_MAX_KEY_COLS);
+                if (ident(p, st->conf_cols[st->nconf++])) return p->e->code;
+            } while (tok(p, TK_COMMA));
+            if (expect(p, TK_RP, ")")) return p->e->code;
+            st->alter_kind = IMDB_ALTER_ADD_PRIMARY_KEY;
+            snprintf(st->alter_old, sizeof st->alter_old, "%s", kn);
+            return IMDB_OK;
+        }
+        p->i = at;
         int ck = maybe_check(p, st); /* F2b-1: ADD [CONSTRAINT name] CHECK (condition); F2b-2: or FOREIGN KEY */
         if (ck < 0) return ck;
         if (ck) {
@@ -2121,7 +2143,7 @@ static int parse_create(parser *p, sql_stmt *st)
         char cname[IMDB_MAX_IDENT + 1] = ""; /* s89 (P1, P7): CONSTRAINT name before UNIQUE or PRIMARY KEY */
         if (tok_is_kw(p, p->i, "constraint") && (tok_is_kw(p, p->i + 2, "primary") || tok_is_kw(p, p->i + 2, "unique"))) {
             p->i++;
-            if (ident(p, cname)) return p->e->code; /* a PRIMARY KEY's name not kept: imagedb's key has none (D40) */
+            if (ident(p, cname)) return p->e->code; /* a PRIMARY KEY's name: kept in format 2 (op 40), not in format 1 (D40) */
         }
         if (tok_is_kw(p, p->i, "unique") && p->t[p->i + 1].kind == TK_LP) { /* s89 (P1): a table's UNIQUE (a, b, ...) */
             p->i += 2;
@@ -2139,8 +2161,9 @@ static int parse_create(parser *p, sql_stmt *st)
         if (cki < 0) return cki;
         if (cki) continue;
         if (kw(p, "primary")) { /* the table's constraint, anywhere among the columns (PRIMARY is reserved) */
+            snprintf(st->pk_cname, sizeof st->pk_cname, "%s", cname); /* format 2: op 40 (empty: none named) */
             if (expect_kw(p, "key") || expect(p, TK_LP, "(")) return p->e->code;
-            if (pk >= 0 || nkname >= 0) return imdb_fail(p->e, IMDB_ERR_INVALID, "a table has one PRIMARY KEY");
+            if (pk >= 0 || nkname >= 0) return imdb_fail_c(p->e, IMDB_ERR_INVALID, IMDB_COND_INVALID_TABLE_DEFINITION, "a table has one PRIMARY KEY");
             nkname = 0;
             do {
                 if (nkname >= (int)IMDB_MAX_KEY_COLS)
@@ -2169,7 +2192,7 @@ static int parse_create(parser *p, sql_stmt *st)
                 if (expect_kw(p, "key")) return p->e->code;
                 if (c->flags & IMDB_COL_PK) return fail_at(p, "one PRIMARY KEY per column");
                 if (pk >= 0 || nkname >= 0)
-                    return imdb_fail(p->e, IMDB_ERR_INVALID, "a table has one PRIMARY KEY (PRIMARY KEY (a, b) names several columns)");
+                    return imdb_fail_c(p->e, IMDB_ERR_INVALID, IMDB_COND_INVALID_TABLE_DEFINITION, "a table has one PRIMARY KEY (PRIMARY KEY (a, b) names several columns)");
                 c->flags |= IMDB_COL_PK;
                 pk = s->ncols;
             } else if (kw(p, "generated")) { /* F2a-2: GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(options)] */
@@ -2260,15 +2283,15 @@ static int parse_create(parser *p, sql_stmt *st)
             int ci = imdb_schema_col(s, kname[k]);
             if (ci < 0) return imdb_fail(p->e, IMDB_ERR_INVALID, "PRIMARY KEY names column %s, which the table lacks", kname[k]);
             if (s->cols[ci].flags & IMDB_COL_PK)
-                return imdb_fail(p->e, IMDB_ERR_INVALID, "PRIMARY KEY names column %s twice", kname[k]);
+                return imdb_fail_c(p->e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_COLUMN, "PRIMARY KEY names column %s twice", kname[k]);
             if (said_null[ci])
                 return imdb_fail(p->e, IMDB_ERR_INVALID, "column %s: PRIMARY KEY and SUBJECT columns are NOT NULL", kname[k]);
             s->cols[ci].flags = (uint8_t)((s->cols[ci].flags | IMDB_COL_PK) & ~IMDB_COL_NULLABLE);
             s->key[k] = (uint16_t)ci;
         }
         s->npk = (uint8_t)nkname;
-    } else {
-        return imdb_fail(p->e, IMDB_ERR_INVALID, "table needs a PRIMARY KEY column (or PRIMARY KEY (a, b, ...))");
+    } else { /* format 2, slice 2: no key; the engine takes it in a format-2 copy and refuses it by name in a format-1 one */
+        s->npk = 0;
     }
     bool with = false; /* s97: WITH (storage parameters) and RETENTION in either order, each once */
     for (;;) {

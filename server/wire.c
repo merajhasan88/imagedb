@@ -909,6 +909,9 @@ static const char *cond_state(uint8_t cond)
     case IMDB_COND_DUPLICATE_COLUMN: return "42701";
     case IMDB_COND_DATETIME_FORMAT: return "22007";
     case IMDB_COND_DATATYPE_MISMATCH: return "42804";
+    case IMDB_COND_INVALID_TABLE_DEFINITION: return "42P16";
+    case IMDB_COND_INVALID_FOREIGN_KEY: return "42830";
+    case IMDB_COND_INVALID_COLUMN_REFERENCE: return "42P10";
     default: return NULL;
     }
 }

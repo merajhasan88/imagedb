@@ -813,6 +813,7 @@ Command-line options (`imagedb` with no arguments prints the commands):
 | `--max-statement-s N` | health | a statement running longer is unhealthy (exit 1) | 60 |
 | `--silent-after MS` | health | a following replica that has not heard its primary this long is stale (exit 1; 0: never) | 10000 |
 | `--discard-tail` | recover | cuts the damaged end of the log | inspect only |
+| `--format 2` | upgrade | the step to format 2 (docs/format-2-step.md): a FORMAT_STEP committed, then META 6; a format-1 imagedb no longer opens the copy (tests only until the step is finished: IMDB_FORMAT2_TESTS=1) | none |
 | `--save FILE` | recover | the cut bytes, saved first | |
 | `--save FILE` | rewind | the commits past the fork, saved first (required; never written over) | |
 | `--demote` | rewind | an old primary becomes a replica of the history it is rewound onto | refused for a primary |
@@ -953,6 +954,7 @@ Environment variables:
 | `IMAGEDB_PASSWORD` | imagedb-client: the role's password (else asked for on the terminal, without echo) |
 | `IMDB_THREADS=N` | the worker pool's size (default: the CPUs the process may use); 1 runs every parallel loop inline |
 | `IMDB_NO_SIMD=1` | the C reference kernels and the reference Ed25519, whatever the CPU |
+| `IMDB_FORMAT2_TESTS=1` | the tests' switch for format 2 (`imagedb upgrade DIR --format 2`) while the step is built: nothing else should set it |
 | `IMDB_EVICT=eager` | a test mode: every publish evicts what it can (reads below the floor go to the lake) |
 | `IMDB_SEGCACHE=tiny` | a test mode: no segment image is kept between operations |
 

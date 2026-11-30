@@ -281,7 +281,7 @@ static void t_rows(void)
     imdb_schema s;
     schema3(&s);
     imdb_err e = {0};
-    CHECK(imdb_schema_check(&s, &e) == 0);
+    CHECK(imdb_schema_check(&s, 1, &e) == 0);
     imdb_value v[5] = {{.type = IMDB_T_TEXT, .s = (const uint8_t *)"k\xC3\xA9y", .len = 4},
                        {.type = IMDB_T_INT64, .i = -7},
                        {.type = IMDB_T_DECIMAL, .scale = 1, .i = 999},
@@ -337,37 +337,37 @@ static void t_schema_codec(void)
     imdb_rd r;
     imdb_rd_init(&r, b.p, b.len);
     imdb_err e = {0};
-    CHECK(imdb_schema_decode(&r, &d, &e) == 0 && imdb_rd_left(&r) == 0);
+    CHECK(imdb_schema_decode(&r, &d, 1, &e) == 0 && imdb_rd_left(&r) == 0);
     CHECK(d.id == 3 && d.ncols == 5 && d.npk == 1 && d.key[0] == 0 && d.subject == -1 && strcmp(d.cols[2].name, "d") == 0);
     /* every truncation is rejected */
     for (size_t cut = 0; cut < b.len; cut++) {
         imdb_rd_init(&r, b.p, cut);
         imdb_err_clear(&e);
-        CHECK(imdb_schema_decode(&r, &d, &e) != 0);
+        CHECK(imdb_schema_decode(&r, &d, 1, &e) != 0);
     }
     /* uppercase identifier on disk is rejected (one canonical spelling) */
     b.p[5] = 'T';
     imdb_rd_init(&r, b.p, b.len);
     imdb_err_clear(&e);
-    CHECK(imdb_schema_decode(&r, &d, &e) != 0);
+    CHECK(imdb_schema_decode(&r, &d, 1, &e) != 0);
     imdb_buf_free(&b);
     /* semantic checks */
     schema3(&s);
     s.cols[1].flags = IMDB_COL_PK;
     imdb_err_clear(&e);
-    CHECK(imdb_schema_check(&s, &e) != 0); /* two PKs */
+    CHECK(imdb_schema_check(&s, 1, &e) != 0); /* two PKs */
     schema3(&s);
     strcpy(s.cols[1].name, "k");
     imdb_err_clear(&e);
-    CHECK(imdb_schema_check(&s, &e) != 0); /* duplicate column */
+    CHECK(imdb_schema_check(&s, 1, &e) != 0); /* duplicate column */
     schema3(&s);
     s.cols[2].precision = 39; /* F3e: 38 digits are the most */
     imdb_err_clear(&e);
-    CHECK(imdb_schema_check(&s, &e) != 0);
+    CHECK(imdb_schema_check(&s, 1, &e) != 0);
     schema3(&s);
     strcpy(s.cols[1].name, "_vid");
     imdb_err_clear(&e);
-    CHECK(imdb_schema_check(&s, &e) != 0); /* reserved prefix */
+    CHECK(imdb_schema_check(&s, 1, &e) != 0); /* reserved prefix */
 }
 
 static void t_siphash_vectors(void)
@@ -578,7 +578,7 @@ static void t_null_rows(void)
     imdb_schema s;
     schema_null(&s);
     imdb_err e = {0};
-    CHECK(imdb_schema_check(&s, &e) == 0);
+    CHECK(imdb_schema_check(&s, 1, &e) == 0);
     imdb_value v[12];
     imdb_buf b;
     imdb_buf_init(&b);
@@ -646,20 +646,20 @@ static void t_null_rows(void)
     schema_null(&s);
     s.cols[0].flags |= IMDB_COL_NULLABLE;
     imdb_err_clear(&e);
-    CHECK(imdb_schema_check(&s, &e) == IMDB_ERR_INVALID);
+    CHECK(imdb_schema_check(&s, 1, &e) == IMDB_ERR_INVALID);
     schema_null(&s);
     s.cols[1].flags = IMDB_COL_SUBJECT | IMDB_COL_NULLABLE;
     s.subject = 1;
     imdb_err_clear(&e);
-    CHECK(imdb_schema_check(&s, &e) == IMDB_ERR_INVALID);
+    CHECK(imdb_schema_check(&s, 1, &e) == IMDB_ERR_INVALID);
     schema_null(&s);
     s.cols[0].type = IMDB_T_FLOAT64;
     imdb_err_clear(&e);
-    CHECK(imdb_schema_check(&s, &e) == IMDB_ERR_INVALID);
+    CHECK(imdb_schema_check(&s, 1, &e) == IMDB_ERR_INVALID);
     schema_null(&s);
     s.cols[2].flags = 0x08;
     imdb_err_clear(&e);
-    CHECK(imdb_schema_check(&s, &e) == IMDB_ERR_INVALID);
+    CHECK(imdb_schema_check(&s, 1, &e) == IMDB_ERR_INVALID);
     schema_null(&s);
     s.id = 9;
     imdb_buf_init(&b);
@@ -667,7 +667,7 @@ static void t_null_rows(void)
     imdb_rd r;
     imdb_rd_init(&r, b.p, b.len);
     imdb_schema d;
-    CHECK(imdb_schema_decode(&r, &d, &e) == 0 && memcmp(&d, &s, sizeof d) == 0);
+    CHECK(imdb_schema_decode(&r, &d, 1, &e) == 0 && memcmp(&d, &s, sizeof d) == 0);
     imdb_buf_free(&b);
 }
 

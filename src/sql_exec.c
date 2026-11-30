@@ -3597,7 +3597,7 @@ static int xenv_subq(void *ctx, uint16_t k, const imdb_value *row, imdb_xval *ou
  * encoding (codec.h imdb_key_write) as TEXT bytes in the statement's arena: its bytewise order is the key's */
 static int row_key(xctx *x, imdb_table *t, uint64_t vid, imdb_value *key, imdb_err *e)
 {
-    if (x->nvis && rset_of(x, t)) {
+    if (!t->s.npk || (x->nvis && rset_of(x, t))) { /* a row set's, and (format 2) a keyless table's: the vid, insertion order */
         *key = (imdb_value){.type = IMDB_T_INT64, .i = (int64_t)vid};
         return IMDB_OK;
     }
@@ -3670,7 +3670,7 @@ static int path_index(xctx *x, const qspec *q, sink *k, imdb_err *e)
 {
     imdb_table *t = q->t;
     imdb_value vals[IMDB_MAX_COLS];
-    if (q->pk_pred >= 0 && !q->all_versions) {
+    if (q->pk_pred >= 0 && !q->all_versions && q->snap >= imdb_key_since(t)) { /* format 2: below the key's ADD, no key there */
         uint64_t vid;
         imdb_value kv[IMDB_MAX_KEY_COLS];
         for (int c = 0; c < t->s.npk; c++) kv[c] = q->p[q->key_pred[c]].a;
@@ -4438,7 +4438,8 @@ static int choose_path(const imdb_session *ss, const qspec *q, const sink *k)
 {
     if (below_floor(ss->db, q)) return IMDB_PATH_SCAN; /* before SET access_path: memory cannot answer it */
     if (ss->access_path != IMDB_PATH_AUTO) return ss->access_path;
-    if (q->pk_pred >= 0 || q->subj_pred >= 0) return IMDB_PATH_INDEX;
+    if ((q->pk_pred >= 0 && q->snap >= imdb_key_since(q->t)) || q->subj_pred >= 0) return IMDB_PATH_INDEX; /* format 2: the key at
+                                                                                                    * the read point */
     if (q->ord_pred >= 0 && !q->all_versions) return scan_cheaper(q, k) ? IMDB_PATH_SCAN : IMDB_PATH_ORDERED;
     return IMDB_PATH_SCAN;
 }
@@ -5282,7 +5283,7 @@ static int walk_keys(sink *k, uint64_t vid, const imdb_value *vals)
     keyed *kv = &k->wkv[k->nvids];
     kv->vid = vid;
     kv->at = k->nvids;
-    if (x->nvis && rset_of(x, k->t)) {
+    if (!k->t->s.npk || (x->nvis && rset_of(x, k->t))) { /* format 2: a keyless table's too */
         kv->key = (imdb_value){.type = IMDB_T_INT64, .i = (int64_t)vid};
     } else {
         kv->key = vals[k->t->s.key[0]];
@@ -7759,7 +7760,7 @@ static int exec_drop_tables(xctx *x, const sql_stmt *st, imdb_result *r, imdb_er
     for (uint8_t i = 0; i < k; i++) ids[i] = t[i]->s.id;
     for (uint8_t i = 0; i < k; i++) /* every rule, a listed dependent apart: imdb_drop_table's own function */
         if (imdb_drop_table_check(db, ord[i], st->has_retention ? st->retention_us : 0, ids, k, !st->drop_cascade, e)) return e->code;
-    const char *names[IMDB_MAX_DROP_NAMES]; /* the status in the written order, made before the drops */
+    const char *names[IMDB_MAX_DROP_NAMES] = {0}; /* the status in the written order, made before the drops */
     for (uint8_t i = 0; i < k; i++) names[i] = t[i]->s.name;
     drop_status(r, "DROP TABLE", names, k);
     dlog dl = {0}; /* s89 (M4): CASCADE's dependents first, each its own commit; the last committed before the tables */
@@ -7815,7 +7816,7 @@ static int exec_drop_views(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err
         const imdb_view *dv = view_dep_outside(db, v[i]->id, v, k);
         if (dv) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "view %s names view %s: drop it first", dv->name, v[i]->name);
     }
-    const char *names[IMDB_MAX_DROP_NAMES]; /* the status in the written order, made before the drops */
+    const char *names[IMDB_MAX_DROP_NAMES] = {0}; /* the status in the written order, made before the drops */
     for (uint8_t i = 0; i < k; i++) names[i] = v[i]->name;
     drop_status(r, "DROP VIEW", names, k);
     dlog dl = {0};
@@ -8406,6 +8407,27 @@ static int fk_resolve(xctx *x, const sql_stmt *st, int k, const imdb_sver *ccur,
     out->ncols = pf->ncols;
     out->on_delete = pf->on_delete;
     out->on_update = pf->on_update;
+    if (!ps->npk) { /* format 2, slice 2: a keyless parent (keyless-design 9), PostgreSQL 14's refusals: no columns named, 42704;
+                     * columns no UNIQUE index holds, 42830. Columns a UNIQUE index holds exactly PostgreSQL takes: a later step */
+        if (!pf->npcols)
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_UNDEFINED_OBJECT, "there is no primary key for referenced table \"%s\"",
+                               ps->name);
+        const imdb_table *ip = p ? p : imdb_table_by_name(x->db, pf->parent); /* (a CREATE's own table: none yet) */
+        for (uint32_t i = 0; ip && i < ip->nidx; i++) {
+            const imdb_index_def *d = &ip->idx[i].d;
+            bool same = (d->flags & IMDB_INDEX_UNIQUE) && d->ncols == pf->npcols;
+            for (uint8_t a = 0; same && a < pf->npcols; a++) {
+                bool in = false;
+                for (uint8_t j = 0; j < d->ncols; j++) in |= imdb_schema_col(&ip->s, pf->pcols[a]) == (int)d->cols[j];
+                same = in;
+            }
+            if (same)
+                return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a FOREIGN KEY to unique index %s of table %s, which has no PRIMARY KEY: "
+                                 "a later step (a FOREIGN KEY references a PRIMARY KEY today)", d->name, ps->name);
+        }
+        return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_INVALID_FOREIGN_KEY, "there is no unique constraint matching given keys "
+                           "for referenced table \"%s\"", ps->name);
+    }
     if (pf->npcols && pf->npcols != ps->npk)
         return imdb_fail(e, IMDB_ERR_INVALID, "a FOREIGN KEY references the whole primary key of table %s (%u columns)", ps->name,
                          ps->npk);
@@ -12313,6 +12335,7 @@ static int ret_row(xctx *x, const sql_stmt *st, const imdb_table *t, const imdb_
  * values (a tree's computed per row), and the rows inserted or updated */
 typedef struct ups {
     uint64_t first, snap, pend, written;
+    bool plain; /* format 2: DO NOTHING with no target on a keyless table holding no UNIQUE index: no arbiter, an INSERT (PostgreSQL's) */
     int cols[IMDB_MAX_COLS];
     imdb_value lit[IMDB_MAX_COLS];
 } ups;
@@ -12324,6 +12347,28 @@ static int ups_prepare(xctx *x, const sql_stmt *st, imdb_table *t, ups *u, imdb_
     memset(u, 0, sizeof *u);
     u->first = t->nver;
     if (!st->upsert) return IMDB_OK;
+    if (!t->s.npk) { /* format 2, slice 2: a keyless table (keyless-design 7). A UNIQUE index PostgreSQL would arbitrate by (the
+                      * target's columns exactly, or any with no target): a later step. A target no UNIQUE index holds:
+                      * PostgreSQL's 42P10 */
+        for (uint32_t k = 0; k < t->nidx; k++) {
+            const imdb_index_def *d = &t->idx[k].d;
+            bool same = (d->flags & IMDB_INDEX_UNIQUE) && (!st->nconf || d->ncols == st->nconf);
+            for (uint8_t i = 0; same && i < st->nconf; i++) {
+                bool in = false;
+                for (uint8_t j = 0; j < d->ncols; j++) in |= imdb_schema_col(&t->s, st->conf_cols[i]) == (int)d->cols[j];
+                same = in;
+            }
+            if (same)
+                return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "ON CONFLICT on unique index %s of table %s, which has no PRIMARY KEY: a "
+                                 "later step (the primary key is a target today)", d->name, t->s.name);
+        }
+        if (st->nconf)
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_INVALID_COLUMN_REFERENCE, "there is no unique or exclusion constraint "
+                               "matching the ON CONFLICT specification (table %s has no PRIMARY KEY)", t->s.name);
+        u->plain = true; /* DO NOTHING with no target and nothing to arbitrate by: PostgreSQL inserts every row (DO UPDATE names
+                          * its target: the parser's) */
+        return IMDB_OK;
+    }
     if (st->nconf && !names_key(&t->s, st->conf_cols, st->nconf)) {
         for (uint32_t k = 0; k < t->nidx; k++) {
             const imdb_index_def *d = &t->idx[k].d;
@@ -12384,8 +12429,8 @@ static int write_row(xctx *x, const sql_stmt *st, imdb_table *t, imdb_value *val
     if (t->hist.ngen && imdb_gen_compute(x->db, t, vals, &x->arena, e)) return e->code;
     /* F2b-1: the proposed row passes the table's CHECKs before its conflict is looked for, whichever way it resolves
      * (PostgreSQL's ExecConstraints before the speculative insertion; SQLite's alike) */
-    if (st->upsert && imdb_check_row(x->db, t, vals, e)) return e->code;
-    if (st->upsert && imdb_lookup_pk_at(x->db, t, kv, u->snap, u->pend, &vid, e)) return e->code;
+    if (st->upsert && !u->plain && imdb_check_row(x->db, t, vals, e)) return e->code;
+    if (st->upsert && !u->plain && imdb_lookup_pk_at(x->db, t, kv, u->snap, u->pend, &vid, e)) return e->code;
     uint8_t salt[16];
     int rc;
     if (vid == IMDB_NONE) {
@@ -13280,6 +13325,8 @@ static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r
     if (xp && !x->dpar) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "EXPLAIN of %s: a later step", what);
     imdb_table *t = imdb_table_by_name(x->db, st->table), *u = NULL;
     if (!t) return no_table(x, st->table, e); /* P2 S7: a view says so */
+    if (!t->s.npk) /* format 2, slice 2: its pairs go by t's key (pkrow_keys); by vid, a later piece (keyless-design 6) */
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "%s of table %s, which has no PRIMARY KEY: not yet", what, t->s.name);
     const sql_stmt *src = st->src;
     for (uint8_t j = 0; j <= src->njstep; j++) { /* N (s93): FROM u, v, ...: each a table */
         const char *tn = j ? src->jstep[j - 1].table : st->table2;
@@ -14219,6 +14266,8 @@ static int exec_show(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e)
     if (st->kind == ST_SHOW_HISTORY) {
         imdb_table *t;
         if (read_table(x, st, st->table, &t, e)) return e->code;
+        if (!t->s.npk) /* format 2, slice 2: a keyless row has no key to name it by (keyless-design 8) */
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "SHOW HISTORY: table %s has no PRIMARY KEY to name a row by", t->s.name);
         if (st->nkeys != t->s.npk)
             return imdb_fail(e, IMDB_ERR_INVALID, "SHOW HISTORY: table %s's PRIMARY KEY has %u columns, %u values given",
                              t->s.name, t->s.npk, st->nkeys);
@@ -15140,6 +15189,7 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
                                         ncd, e);
         if (!rc && st->nchecks) rc = imdb_create_table_checks(db, st->schema.id, ck, st->nchecks, e);
         if (!rc && st->nfks) rc = imdb_create_table_fks(db, st->schema.id, fk, st->nfks, e);
+        if (!rc && st->pk_cname[0]) rc = imdb_create_table_key_name(db, st->schema.id, st->pk_cname, e); /* format 2: op 40 */
         if (!rc) snprintf(r->status, sizeof r->status, "CREATE TABLE %s", st->schema.name);
         if (!rc && st->nuniq) rc = create_uniques(&x, st, udef, e); /* s89 (P1): after the table's commit */
         break;
@@ -15201,6 +15251,7 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
             break;
         }
         imdb_op o;
+        char kname[IMDB_MAX_IDENT + 1] = ""; /* format 2: ADD PRIMARY KEY's name, o.aname until imdb_alter_table copies it */
         memset(&o, 0, sizeof o);
         o.akind = st->alter_kind;
         if (o.akind == IMDB_ALTER_ADD_COLUMN) {
@@ -15232,9 +15283,32 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
             rc = alter_fk_op(&x, st, t, &afk, &o, e);
         } else if (o.akind == IMDB_ALTER_ADD_CHECK) { /* F2b-1: bound against the table, named among its live CHECKs */
             rc = alter_check_op(&x, st, t, &o, e);
+        } else if (o.akind == IMDB_ALTER_ADD_PRIMARY_KEY) { /* format 2: its columns by position, its name or PostgreSQL's */
+            if (st->alter_old[0]) snprintf(kname, sizeof kname, "%s", st->alter_old);
+            else imdb_key_default_name(t->s.name, kname);
+            o.aname = kname;
+            o.akn = st->nconf;
+            for (uint8_t k = 0; !rc && k < st->nconf; k++) {
+                int c = imdb_schema_col(&t->s, st->conf_cols[k]);
+                if (c < 0) rc = imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_UNDEFINED_COLUMN, "column \"%s\" of relation \"%s\" does not exist", st->conf_cols[k], t->s.name);
+                else o.akp[k] = t->hist.vers[t->hist.nvers - 1].pos[c];
+                for (uint8_t j = 0; !rc && j < k; j++) /* PostgreSQL's 42701 (its words) */
+                    if (o.akp[j] == o.akp[k])
+                        rc = imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_COLUMN, "column \"%s\" appears twice in primary key "
+                                         "constraint", st->conf_cols[k]);
+            }
+            /* the name: an index's is a relation's (PostgreSQL's 42P07), a CHECK's or a FOREIGN KEY's of the table a
+             * constraint's (42710), each in PostgreSQL 14's words */
+            if (!rc && imdb_index_find(x.db, kname, NULL))
+                rc = imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_TABLE, "relation \"%s\" already exists", kname);
+            else if (!rc && (imdb_hist_check(&t->hist, kname) >= 0 || imdb_hist_fk(&t->hist, kname) >= 0))
+                rc = imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_OBJECT, "constraint \"%s\" for relation \"%s\" already exists",
+                                 kname, t->s.name);
         } else if (o.akind == IMDB_ALTER_DROP_CHECK) {
             o.aname = st->alter_old;
+            char kn[IMDB_MAX_IDENT + 1];
             if (imdb_hist_fk(&t->hist, st->alter_old) >= 0) o.akind = IMDB_ALTER_DROP_FK; /* F2b-2: one name space */
+            else if (t->s.npk && imdb_key_name(t, kn) && !strcmp(kn, st->alter_old)) o.akind = IMDB_ALTER_DROP_PRIMARY_KEY; /* format 2 */
         } else if (o.akind == IMDB_ALTER_RENAME_TABLE) {
             o.aname = st->alter_new;
         } else { /* a column by name, logged by its position (F1 stage 4: a position names a column for its life) */

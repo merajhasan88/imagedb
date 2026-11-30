@@ -141,7 +141,9 @@ int imdb_replica_key(const char *dir, bool create, imdb_signer *s, bool *created
         if (!rc) rc = imdb_sync_dir(dirfd, e);
         if (!rc) rc = imdb_read_file_at(dirfd, IMDB_REPLICA_KEY_NAME, &b, &n, IMDB_SEED_LEN, e);
         if (!rc) *created = true;
-    } else if (rc == IMDB_ERR_NOTFOUND) {
+    } else if (rc == IMDB_ERR_NOTFOUND) { /* the read's error cleared first: imdb_fail records nothing over a held one (the
+                                          * 11-29 sibling of s112's zone fix: the operator saw "replica.key: not found") */
+        imdb_err_clear(e);
         rc = imdb_fail(e, rc, "%s has no replica key (imagedb replica-key %s makes one)", dir, dir);
     }
     close(dirfd);

@@ -227,20 +227,20 @@ static void t_enum_codec(void)
     s.npk = 1;
     s.key[0] = 0;
     s.subject = -1;
-    CHECK(imdb_schema_check(&s, &e) == 0);
+    CHECK(imdb_schema_check(&s, 1, &e) == 0);
     imdb_buf sb;
     imdb_buf_init(&sb);
     imdb_schema_encode(&s, &sb);
     CHECK(imdb_buf_check(&sb, &e) == 0);
     imdb_schema s2;
     imdb_rd sr = {sb.p, sb.len, 0, 0};
-    CHECK(imdb_schema_decode(&sr, &s2, &e) == 0 && s2.cols[1].type == IMDB_T_ENUM && s2.cols[1].eid == 300);
+    CHECK(imdb_schema_decode(&sr, &s2, 1, &e) == 0 && s2.cols[1].type == IMDB_T_ENUM && s2.cols[1].eid == 300);
     imdb_buf_free(&sb);
     s.cols[1].eid = 0;
-    CHECK(imdb_schema_check(&s, &e) != 0);
+    CHECK(imdb_schema_check(&s, 1, &e) != 0);
     s.cols[1].eid = 300;
     s.cols[0].eid = 1; /* an INT64 naming a type */
-    CHECK(imdb_schema_check(&s, &e) != 0);
+    CHECK(imdb_schema_check(&s, 1, &e) != 0);
     s.cols[0].eid = 0;
     /* the row: an ordinal of four bytes, its id the column's; the value's id a tripwire */
     imdb_value v[2];

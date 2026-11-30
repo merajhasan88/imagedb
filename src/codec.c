@@ -174,7 +174,7 @@ int imdb_schema_col(const imdb_schema *s, const char *name)
     return -1;
 }
 
-int imdb_schema_check(const imdb_schema *s, imdb_err *e)
+int imdb_schema_check(const imdb_schema *s, int format, imdb_err *e)
 {
     size_t nl = strnlen(s->name, sizeof s->name);
     if (!imdb_ident_valid(s->name, nl)) return imdb_fail(e, IMDB_ERR_INVALID, "invalid table name");
@@ -220,8 +220,8 @@ int imdb_schema_check(const imdb_schema *s, imdb_err *e)
             subj = i;
         }
     }
-    if (!nflag) return imdb_fail(e, IMDB_ERR_INVALID, "table needs a PRIMARY KEY column (or PRIMARY KEY (a, b, ...))");
-    if (s->npk < 1 || s->npk > IMDB_MAX_KEY_COLS)
+    if (!nflag && format < 2) return imdb_fail(e, IMDB_ERR_INVALID, "table needs a PRIMARY KEY column (or PRIMARY KEY (a, b, ...))");
+    if (s->npk < (format < 2 ? 1 : 0) || s->npk > IMDB_MAX_KEY_COLS)
         return imdb_fail(e, IMDB_ERR_LIMIT, "a PRIMARY KEY of 1..%u columns", IMDB_MAX_KEY_COLS);
     /* the key list and the flags name one set: each listed column flagged, once, and as many as are flagged */
     for (int k = 0; k < s->npk; k++) {
@@ -272,7 +272,7 @@ int imdb_rd_ident(imdb_rd *r, char out[IMDB_MAX_IDENT + 1], imdb_err *e)
     return IMDB_OK;
 }
 
-int imdb_schema_decode(imdb_rd *r, imdb_schema *s, imdb_err *e)
+int imdb_schema_decode(imdb_rd *r, imdb_schema *s, int format, imdb_err *e)
 {
     memset(s, 0, sizeof *s);
     s->id = imdb_rd_u32(r);
@@ -298,12 +298,12 @@ int imdb_schema_decode(imdb_rd *r, imdb_schema *s, imdb_err *e)
         if (c->flags & IMDB_COL_SUBJECT) s->subject = (int16_t)i;
     }
     s->npk = imdb_rd_u8(r); /* the key list, in key order: the schema check wants it and the flags to agree */
-    if (!r->err && (s->npk < 1 || s->npk > IMDB_MAX_KEY_COLS))
+    if (!r->err && (s->npk < (format < 2 ? 1 : 0) || s->npk > IMDB_MAX_KEY_COLS)) /* format 2: 0, a table without a key */
         return imdb_fail(e, IMDB_ERR_CORRUPT, "schema: a key of %u columns", s->npk);
     for (int k = 0; k < s->npk && !r->err; k++) s->key[k] = imdb_rd_u16(r);
     if (r->err) return imdb_fail(e, IMDB_ERR_CORRUPT, "schema: truncated");
     imdb_err e2 = {0};
-    if (imdb_schema_check(s, &e2)) return imdb_fail(e, IMDB_ERR_CORRUPT, "schema: %s", e2.msg);
+    if (imdb_schema_check(s, format, &e2)) return imdb_fail(e, IMDB_ERR_CORRUPT, "schema: %s", e2.msg);
     return IMDB_OK;
 }
 

@@ -452,6 +452,10 @@ static int check_past(imdb_rewind *rw, uint64_t f, imdb_err *e)
             else if (c.ops[i].code == IMDB_OP_RETIRE)
                 rc = imdb_fail(e, IMDB_ERR_STATE, "commit %llu, past the fork point %llu, is a RETIRE: it cut the log "
                                "below the fork; seed this copy again", (unsigned long long)c.seq, (unsigned long long)f);
+            else if (c.ops[i].code == IMDB_OP_FORMAT_STEP) /* format 2: below the fork the copy would be format 1 again */
+                rc = imdb_fail(e, IMDB_ERR_STATE, "commit %llu, past the fork point %llu, is the FORMAT_STEP to format %u: a copy "
+                               "never goes back a format; seed this copy again", (unsigned long long)c.seq,
+                               (unsigned long long)f, (unsigned)c.ops[i].format);
         }
         imdb_commit_free(&c);
     }

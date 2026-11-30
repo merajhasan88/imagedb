@@ -65,7 +65,10 @@ enum {
     IMDB_COND_DUPLICATE_COLUMN,      /* 42701 */
     IMDB_COND_DATETIME_FORMAT,       /* 22007: a date's or time's text */
     IMDB_COND_DATATYPE_MISMATCH,     /* 42804: a value of another type for a column */
-    IMDB_COND_LAST = IMDB_COND_DATATYPE_MISMATCH
+    IMDB_COND_INVALID_TABLE_DEFINITION, /* 42P16: a second PRIMARY KEY (a CREATE's; format 2: ADD PRIMARY KEY of a keyed table) */
+    IMDB_COND_INVALID_FOREIGN_KEY,      /* 42830: no unique constraint matching a FOREIGN KEY's referenced columns */
+    IMDB_COND_INVALID_COLUMN_REFERENCE, /* 42P10: ON CONFLICT's columns no unique constraint's */
+    IMDB_COND_LAST = IMDB_COND_INVALID_COLUMN_REFERENCE
 };
 
 typedef struct imdb_err {

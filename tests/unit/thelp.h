@@ -79,5 +79,8 @@ void rm_lake(const char *dir);
 int copy_tree(const char *src, const char *dst);
 /* Rewrites dir/DURABLE as a writer that crashed before publishing later commits would have left it. */
 void durable_set(const char *dir, uint64_t seq, const uint8_t head[32], bool synced);
+/* The log's last frame with byte at of its header set to v, signed again by the writer (sign false: a signature no key made),
+ * DURABLE's head moved with it (t_format1's, shared with t_format2) */
+void restamp_last(const char *dir, size_t at, uint8_t v, bool sign);
 
 #endif

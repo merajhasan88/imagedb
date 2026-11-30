@@ -114,12 +114,12 @@ static void t_intw_types(void)
                           "SMALLINT, b INTEGER, c INTEGER, d INTEGER, e INT64, f INT64, g INT64\",0,0,0,0,\n");
     imdb_schema s = t->s; /* a width INT64 does not take, refused by the schema's check */
     s.cols[1].precision = 64;
-    CHECK(imdb_schema_check(&s, &e) != 0);
+    CHECK(imdb_schema_check(&s, 1, &e) != 0);
     s.cols[1].precision = 8;
-    CHECK(imdb_schema_check(&s, &e) != 0);
+    CHECK(imdb_schema_check(&s, 1, &e) != 0);
     s.cols[1].precision = 16;
     s.cols[1].scale = 1;
-    CHECK(imdb_schema_check(&s, &e) != 0);
+    CHECK(imdb_schema_check(&s, 1, &e) != 0);
     done(db);
 }
 

@@ -138,10 +138,10 @@ static void t_vectors_chain(void)
     imdb_err_clear(E);
     CHECK(imdb_commit_decode_header(b.p, b.len, &d, E) == IMDB_ERR_UNSUPPORTED && strstr(g_e.msg, "log version 2"));
     imdb_commit_free(&d);
-    b.p[0] = 4; /* format 1: a later log version refused by name, never taken for damage */
+    b.p[0] = 5; /* format 2 (4 its own): a later log version refused by name, never taken for damage */
     imdb_err_clear(E);
     CHECK(imdb_commit_decode_header(b.p, b.len, &d, E) == IMDB_ERR_UNSUPPORTED &&
-          strstr(g_e.msg, "log version 4, written by a later imagedb"));
+          strstr(g_e.msg, "log version 5, written by a later imagedb"));
     imdb_commit_free(&d);
     b.p[0] = 1; /* neither format 1's nor one refused by name: damage */
     imdb_err_clear(E);

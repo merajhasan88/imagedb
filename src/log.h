@@ -73,10 +73,12 @@
 #define IMDB_SIGMSG_LEN  52u
 #define IMDB_HEADER_MIN  86u          /* header with no ops */
 #define IMDB_LOG_VERSION 3 /* P2 (the format design, slice 1): 2 is refused by name, no reader kept before the freeze */
+#define IMDB_LOG_VERSION_F2 4 /* format 2 (docs/format-2-step.md): commits from the FORMAT_STEP on (3 before it); a format-1
+                                * binary refuses 4 by name; a schema is read by its commit's version */
 /* The on-disk format (docs/format-1.md): format 1 is META 5, log version 3 (tagged segments version 1, ops 1 to
  * IMDB_OP_FORMAT1_LAST), manifest version 21, segments of imagedb.format "2", digest_alg 2; a later one is refused by
  * name. db.c asserts the versions it covers: a change to one is a format step (docs/format-1.md §4). */
-#define IMDB_FORMAT 1u
+#define IMDB_FORMAT 2u /* the newest format this binary writes (format 2 once a copy is upgraded: docs/format-2-step.md) */
 #define IMDB_DIGEST_ALG_LTHASH16_TREE 2 /* elements by ChaCha20 keyed by the commitment; the digest a tree of eight leaves: format
                                          * 1's one algorithm (1, LtHash16 by MGF1-SHA256, dropped before the freeze, 2026-11-15) */
 
@@ -166,6 +168,12 @@ enum {
                                      adds; alone */
     IMDB_OP_REVOKE = 37,          /* L: the same, each exactly what it removes; alone */
     IMDB_OP_FORMAT1_LAST = 37,    /* format 1's last op: one past it a later imagedb's, refused by name (docs/format-1.md) */
+    /* 38: reserved (R1.1's records), refused by name */
+    IMDB_OP_FORMAT_STEP = 39,     /* format 2 (docs/format-2-step.md): u32 the format reached (2 alone); alone in its commit; once */
+    IMDB_OP_TABLE_KEY_NAME = 40,  /* format 2: u32 table | u8 length (1..63) | the name: a CREATE's key named other than its default
+                                   * (<table>_pkey), last after its CREATE's ops (SET_RETENTION, COLUMN_DEFAULTS, TABLE_CHECKS,
+                                   * TABLE_FKS); a log-version-4 commit's alone; its name in aname */
+    IMDB_OP_FORMAT2_LAST = 40,    /* format 2's last op: past it a later imagedb's, refused by name */
 };
 
 /* op 22's kinds (F1) */
@@ -188,6 +196,11 @@ enum {
                                     live row at the commit references a live parent key (replay and the auditor) */
     IMDB_ALTER_DROP_FK = 14,     /* F2b-2: DROP CONSTRAINT: a live FOREIGN KEY's name */
     IMDB_ALTER_LAST = IMDB_ALTER_DROP_FK,
+    /* format 2 (docs/format-2-step.md), in a format-2 container alone: */
+    IMDB_ALTER_ADD_PRIMARY_KEY = 15, /* u8 n (1..8) | u16 positions, in key order, distinct | u8 name length (1..63) | name: the
+                                      * columns NOT NULL in the same version (PostgreSQL's); a keyless table's alone */
+    IMDB_ALTER_DROP_PRIMARY_KEY = 16, /* no body: the table keyless after, its columns NOT NULL still (PostgreSQL's) */
+    IMDB_ALTER_LAST_F2 = IMDB_ALTER_DROP_PRIMARY_KEY,
 };
 
 /* F2b-1: a CHECK constraint: its name (an identifier, folded) and its text as written (strict UTF-8 without NUL, 1 to
@@ -402,6 +415,12 @@ typedef struct imdb_rewrite {
 } imdb_rewrite;
 
 #define IMDB_INDEX_UNIQUE 1u /* op 14's one flag (and manifest version 3's); the others are zero */
+#define IMDB_INDEX_CONSTRAINT 2u /* format 2: a UNIQUE constraint (CREATE TABLE's UNIQUE), told from a CREATE UNIQUE INDEX;
+                                  * with UNIQUE alone (docs/format-2-step.md) */
+static inline bool imdb_index_flags_ok(unsigned flags, int format)
+{
+    return flags == 0 || flags == IMDB_INDEX_UNIQUE || (format >= 2 && flags == (IMDB_INDEX_UNIQUE | IMDB_INDEX_CONSTRAINT));
+}
 
 struct imdb_role; /* L: role.h, the carrier of a role op's change */
 
@@ -441,6 +460,8 @@ typedef struct imdb_op {
     uint32_t n_rewrites;
     imdb_rerase *rerase;       /* L stage 2: the role entries it erases (allocated), by (role, seq, what) */
     uint32_t n_rerase;
+    /* FORMAT_STEP (format 2): the format reached */
+    uint32_t format;
     /* CREATE_INDEX / DROP_INDEX (table above) */
     uint8_t iflags, incols;
     uint16_t icols[IMDB_MAX_INDEX_COLS];
@@ -457,6 +478,8 @@ typedef struct imdb_op {
     uint16_t apos;
     char *aname;
     uint8_t aclock;            /* F2a: SET_DEFAULT_CLOCK's kind (IMDB_DEFK_*) */
+    uint8_t akn;               /* format 2: ADD PRIMARY KEY's columns, akp[] their positions in key order; its name in aname */
+    uint16_t akp[IMDB_MAX_KEY_COLS];
     /* COLUMN_DEFAULTS (F2a): its CREATE's defaults (allocated), in column order */
     imdb_coldef *defs;
     uint16_t ndefs;
@@ -486,6 +509,7 @@ typedef struct imdb_commit_rec {
     uint64_t seq;
     uint64_t time_us;
     uint8_t alg;               /* IMDB_DIGEST_ALG_*: the database's, which the digest below is computed by */
+    uint8_t lver;              /* format 2: its log version, 3 or 4 (IMDB_LOG_VERSION_F2); 0 encoded as 3 */
     uint8_t prev[32];
     uint8_t digest[32];
     uint8_t hash[32];          /* computed, equal to the descriptor's */
@@ -590,7 +614,7 @@ int imdb_commit_decode_header(const uint8_t *h, size_t hlen, imdb_commit_rec *c,
  * written then; get: strict, its messages prefixed by `what` ("commit", "manifest"), a rename's aname allocated
  * (the caller frees it), a TEXT DEFAULT pointing into r's bytes; a truncation leaves r's error for the caller */
 int imdb_alter_put(imdb_buf *b, const imdb_op *o);
-int imdb_alter_get(imdb_rd *r, imdb_op *o, const char *what, imdb_err *e);
+int imdb_alter_get(imdb_rd *r, imdb_op *o, int format, const char *what, imdb_err *e); /* format 2: kinds 15 and 16 */
 /* seq from a frame's descriptor (frame = prefix + body, at least prefix+13 bytes). */
 static inline uint64_t imdb_frame_seq(const uint8_t *frame) { return imdb_get_le64(frame + IMDB_FRAME_HDR + 5); }
 /* The commit hash from a frame's descriptor (the frame passed imdb_frame_scan). */

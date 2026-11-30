@@ -4168,6 +4168,8 @@ static void imdb_down(eng *e)
     e->idb = NULL;
 }
 
+static bool g_kl; /* format 2 (f2probe): --keyless (kl_battery): each fresh directory upgraded to format 2 */
+
 /* imagedb's directory opened (made first when fresh), its session up with cross_check on: every query answered by a
  * second plan too, a disagreement failing it */
 static void imdb_up(eng *e, bool fresh)
@@ -4178,6 +4180,10 @@ static void imdb_up(eng *e, bool fresh)
     o.sync = 0;
     if ((fresh && imdb_init(e->dir, false, NULL, &er)) || imdb_open(e->dir, &o, &e->idb, &er)) {
         fprintf(stderr, "oracle: imagedb: %s: %s\n", e->dir, er.msg);
+        exit(2);
+    }
+    if (fresh && g_kl && imdb_upgrade(e->idb, 2, &er)) { /* format 2 (f2probe): before anything is written to it */
+        fprintf(stderr, "oracle: imagedb: %s: the upgrade to format 2: %s\n", e->dir, er.msg);
         exit(2);
     }
     imdb_session_init(&e->ses, e->idb);
@@ -5217,6 +5223,7 @@ static int dec38_battery(unsigned seed)
 static bool g_iv;
 static unsigned long g_iv_compared, g_iv_unit_compared, g_iv_text_compared, g_iv_text_refused;
 static bool g_en;                  /* F3g: --enum (en_battery) */
+static int kl_battery(unsigned seed); /* format 2 (f2probe): --keyless */
 static bool g_cat;                 /* E4: --catalog (cat_battery) */
 static bool g_scram;               /* L: --scram (scram_battery) */
 static int scram_battery(unsigned seed);
@@ -5957,6 +5964,7 @@ static int run_seed(unsigned seed, int steps)
     if (g_dec38 && dec38_battery(seed)) return -1; /* F3e: after it, likewise */
     if (g_iv && iv_battery(seed)) return -1;      /* F3f: likewise */
     if (g_en && en_battery(seed)) return -1;     /* F3g: likewise */
+    if (g_kl && kl_battery(seed)) return -1;     /* format 2 (f2probe): likewise */
     if (g_cat && cat_battery(seed)) return -1;   /* E4: likewise */
     if (g_scram && scram_battery(seed)) return -1; /* L: likewise (PostgreSQL alone) */
     if (g_privs && privs_battery(seed)) return -1; /* N1e: last but the chains, so every battery's draws before it are unchanged */
@@ -6124,6 +6132,448 @@ static int en_battery(unsigned seed)
 }
 
 
+
+
+/* ---- format 2, --keyless: tables without a PRIMARY KEY, then ALTER TABLE ADD PRIMARY KEY, against every engine --------
+ * (f2probe, 2026-11-29) imagedb's directory is format 2 (--keyless: imdb_upgrade on each fresh directory, under
+ * IMDB_FORMAT2_TESTS). A table kx (a, b, c) a seed, no key in any of the six engines, its rows from small domains so that
+ * whole rows repeat (a NULL now and then in each column); drawn writes (INSERT of one to four rows, INSERT ... SELECT of
+ * its own rows, UPDATE and DELETE by visible columns), the rows compared as a multiset after every change, imagedb alone
+ * checkpointing or reopening now and then. Then ADD PRIMARY KEY (a) or (a, c) by the seed: asked first as the rows stand
+ * (each engine's verdict compared, never its words: a duplicate or a NULL refuses it in all), the rows made unique by
+ * key (each key's rows deleted and its least row by text put back, the oracle's choice from imagedb's answer, which is
+ * every engine's; a NULL key's rows deleted), the ADD asked again (taken by all), then writes against the key: INSERTs
+ * drawn to meet a key or carry a NULL in it (each verdict compared), UPDATE of the other columns, DELETE, a read by the
+ * key, the rows after each. SQLite has no ADD PRIMARY KEY: its table is made again as its ALTER TABLE documents (a new
+ * table with the key, the rows copied, the old dropped, the new renamed) in a transaction, rolled back when the copy is
+ * refused. SQL Server makes the key's columns NOT NULL first (ALTER COLUMN), as it needs */
+static unsigned long g_kl_compared, g_kl_verdicts, g_kl_refused_all, g_kl_add_tries, g_kl_add_refused, g_kl_rows_max, g_kl_upserts;
+
+static const int g_kl_ty[3] = {TY(CT_INT, 0), TY(CT_TXT, 0), TY(CT_INT, 0)};
+
+/* one statement in engine d: true when taken */
+static bool kl_try(int d, const char *sql, char *why, size_t nwhy)
+{
+    res r;
+    memset(&r, 0, sizeof r);
+    exec_eng(&g_eng[d], sql, false, NULL, 0, &r);
+    bool ok = !r.err;
+    if (!ok && why) snprintf(why, nwhy, "%s", r.msg);
+    res_clear(&r);
+    return ok;
+}
+
+/* the battery's own setup: refused anywhere, a mismatch to report */
+static int kl_must(unsigned seed, int d, const char *sql)
+{
+    char why[256];
+    if (kl_try(d, sql, why, sizeof why)) return 0;
+    g_mismatches++;
+    fprintf(stderr, "MISMATCH seed %u (--keyless, the table kx), %s refused: %s\n  %s\n", seed, DNAME[d], why, sql);
+    return -1;
+}
+
+/* a query's rows in every engine, each sorted (a multiset), against imagedb's */
+static int kl_query(unsigned seed, int step, const char *what, const char *sql, res *base_out)
+{
+    static res out[ND];
+    for (int d = 0; d < ND; d++) {
+        if (!g_eng[d].on) continue;
+        exec_eng(&g_eng[d], sql, true, g_kl_ty, 3, &out[d]);
+        if (!out[d].err && out[d].n > 1) qsort(out[d].rows, out[d].n, sizeof *out[d].rows, rows_cmp);
+    }
+    const res *base = &out[D_IMDB];
+    int rc = 0;
+    if (base->err) {
+        g_mismatches++;
+        fprintf(stderr, "MISMATCH seed %u (--keyless, step %d, %s): imagedb refused: %s\n  %s\n", seed, step, what, base->msg, sql);
+        rc = -1;
+    }
+    for (int d = 1; !rc && d < ND; d++) {
+        if (!g_eng[d].on) continue;
+        g_kl_compared++;
+        const res *o = &out[d];
+        const char *why = o->err ? "it refused" : base->n != o->n ? "another number of rows" : NULL;
+        size_t at = 0;
+        for (at = 0; !why && at < base->n; at++)
+            if (strcmp(base->rows[at], o->rows[at])) why = "another row";
+        if (!why) continue;
+        g_mismatches++;
+        fprintf(stderr, "MISMATCH seed %u (--keyless, step %d, %s), imagedb against %s: %s\n  %s\n", seed, step, what, DNAME[d], why,
+                sql);
+        fprintf(stderr, "  imagedb: %zu rows\n", base->n);
+        show_rows(base, at ? at - 1 : 0);
+        fprintf(stderr, "  %s: %s (%zu rows)\n", DNAME[d], o->err ? o->msg : "ok", o->n);
+        if (!o->err) show_rows(o, at ? at - 1 : 0);
+        rc = -1;
+    }
+    if (!rc && base->n > g_kl_rows_max) g_kl_rows_max = base->n;
+    if (base_out) { /* the caller's copy of imagedb's rows */
+        res_clear(base_out);
+        for (size_t i = 0; i < base->n; i++) {
+            sb row = {0};
+            sb_str(&row, base->rows[i]);
+            res_row(base_out, &row);
+            free(row.p);
+        }
+    }
+    return rc;
+}
+
+static int kl_rows(unsigned seed, int step, const char *what, res *keep)
+{
+    return kl_query(seed, step, what, "SELECT a, b, c FROM kx", keep);
+}
+
+/* one write in every engine: each verdict imagedb's (taken or refused, never the words), then the rows */
+static int kl_write(unsigned seed, int step, const char *sql)
+{
+    bool ok[ND] = {0};
+    char why[ND][256];
+    memset(why, 0, sizeof why);
+    for (int d = 0; d < ND; d++)
+        if (g_eng[d].on) ok[d] = kl_try(d, sql, why[d], sizeof why[d]);
+    bool all_refused = !ok[D_IMDB];
+    for (int d = 1; d < ND; d++) {
+        if (!g_eng[d].on) continue;
+        g_kl_verdicts++;
+        all_refused &= !ok[d];
+        if (ok[d] == ok[D_IMDB]) continue;
+        g_mismatches++;
+        fprintf(stderr, "MISMATCH seed %u (--keyless, step %d), imagedb %s, %s %s:\n  %s\n  imagedb: %s\n  %s: %s\n", seed, step,
+                ok[D_IMDB] ? "took it" : "refused it", DNAME[d], ok[d] ? "took it" : "refused it", sql,
+                ok[D_IMDB] ? "ok" : why[D_IMDB], DNAME[d], ok[d] ? "ok" : why[d]);
+        return -1;
+    }
+    if (all_refused) g_kl_refused_all++;
+    if (g_verbose) fprintf(stderr, "  [%u.%d] --keyless %s: %s\n", seed, step, ok[D_IMDB] ? "taken" : "refused", sql);
+    return kl_rows(seed, step, "the rows after a write", NULL);
+}
+
+/* ALTER TABLE kx ADD PRIMARY KEY in engine d, by its own means: true when taken */
+static bool kl_add_pk(int d, int nk, char *why, size_t nwhy)
+{
+    const char *cols = nk == 1 ? "a" : "a, c";
+    char q[400];
+    if (d == D_SQLITE) {
+        if (!kl_try(d, "BEGIN", why, nwhy)) return false;
+        snprintf(q, sizeof q, "CREATE TABLE kx_n (a INT NOT NULL, b TEXT, c INT%s, PRIMARY KEY (%s))", nk == 2 ? " NOT NULL" : "", cols);
+        bool ok = kl_try(d, q, why, nwhy) && kl_try(d, "INSERT INTO kx_n SELECT a, b, c FROM kx", why, nwhy) &&
+                  kl_try(d, "DROP TABLE kx", why, nwhy) && kl_try(d, "ALTER TABLE kx_n RENAME TO kx", why, nwhy);
+        if (ok) return kl_try(d, "COMMIT", why, nwhy);
+        kl_try(d, "ROLLBACK", NULL, 0);
+        return false;
+    }
+    if (d == D_MS) { /* its key's columns NOT NULL first */
+        if (!kl_try(d, "ALTER TABLE kx ALTER COLUMN a INT NOT NULL", why, nwhy)) return false;
+        if (nk == 2 && !kl_try(d, "ALTER TABLE kx ALTER COLUMN c INT NOT NULL", why, nwhy)) return false;
+    }
+    snprintf(q, sizeof q, "ALTER TABLE kx ADD PRIMARY KEY (%s)", cols);
+    return kl_try(d, q, why, nwhy);
+}
+
+/* the ADD in every engine: its verdicts compared; *taken imagedb's */
+static int kl_add(unsigned seed, int step, int nk, bool *taken)
+{
+    bool ok[ND] = {0};
+    char why[ND][256];
+    memset(why, 0, sizeof why);
+    for (int d = 0; d < ND; d++)
+        if (g_eng[d].on) ok[d] = kl_add_pk(d, nk, why[d], sizeof why[d]);
+    g_kl_add_tries++;
+    *taken = ok[D_IMDB];
+    if (!ok[D_IMDB]) g_kl_add_refused++;
+    for (int d = 1; d < ND; d++) {
+        if (!g_eng[d].on) continue;
+        g_kl_verdicts++;
+        if (ok[d] == ok[D_IMDB]) continue;
+        g_mismatches++;
+        fprintf(stderr, "MISMATCH seed %u (--keyless, step %d), ADD PRIMARY KEY (%s): imagedb %s, %s %s\n  imagedb: %s\n  %s: %s\n",
+                seed, step, nk == 1 ? "a" : "a, c", ok[D_IMDB] ? "took it" : "refused it", DNAME[d], ok[d] ? "took it" : "refused it",
+                ok[D_IMDB] ? "ok" : why[D_IMDB], DNAME[d], ok[d] ? "ok" : why[d]);
+        return -1;
+    }
+    if (g_verbose) fprintf(stderr, "  [%u.%d] --keyless ADD PRIMARY KEY (%s): %s\n", seed, step, nk == 1 ? "a" : "a, c",
+                           ok[D_IMDB] ? "taken" : why[D_IMDB]);
+    return kl_rows(seed, step, "the rows after ADD PRIMARY KEY", NULL);
+}
+
+static const char *const g_kl_b[] = {"'p'", "'q'", "'r'", "'s'"};
+
+static void kl_value_row(sb *s, bool keyed, int nk)
+{
+    bool an = !keyed ? chance(6) : chance(4); /* keyed: a NULL in the key, refused by all */
+    bool cn = !keyed || nk == 1 ? chance(6) : chance(3);
+    if (an) sb_str(s, "(NULL, ");
+    else sb_printf(s, "(%d, ", (int)rr(0, keyed ? 9 : 5));
+    if (chance(20)) sb_str(s, "NULL, ");
+    else sb_printf(s, "%s, ", g_kl_b[rr(0, 3)]);
+    if (cn) sb_str(s, "NULL)");
+    else sb_printf(s, "%d)", (int)rr(0, 3));
+}
+
+static void kl_pred(sb *s)
+{
+    switch (rr(0, 5)) {
+    case 0: sb_printf(s, "a = %d", (int)rr(0, 5)); break;
+    case 1: sb_printf(s, "b = %s", g_kl_b[rr(0, 3)]); break;
+    case 2: sb_str(s, "b IS NULL"); break;
+    case 3: sb_printf(s, "c = %d", (int)rr(0, 3)); break;
+    case 4: sb_printf(s, "a = %d AND c = %d", (int)rr(0, 5), (int)rr(0, 3)); break;
+    default: sb_printf(s, "a > %d AND b = %s", (int)rr(0, 5), g_kl_b[rr(0, 3)]); break;
+    }
+}
+
+/* a drawn write: keyed (after the ADD) never sets a key column */
+static void kl_gen(sb *s, bool keyed, int nk, size_t nrows)
+{
+    int r = (int)rr(0, 99);
+    if (r < 35) {
+        sb_str(s, "INSERT INTO kx (a, b, c) VALUES ");
+        int n = (int)rr(1, 4);
+        for (int i = 0; i < n; i++) {
+            if (i) sb_str(s, ", ");
+            kl_value_row(s, keyed, nk);
+        }
+    } else if (r < 47 && !keyed && nrows < 80) { /* its own rows again: whole duplicates */
+        sb_printf(s, "INSERT INTO kx (a, b, c) SELECT a, b, c FROM kx WHERE a = %d", (int)rr(0, 5));
+    } else if (r < 47) { /* keyed: a row whose key may be held */
+        sb_str(s, "INSERT INTO kx (a, b, c) VALUES ");
+        kl_value_row(s, true, nk);
+    } else if (r < 75) {
+        static const char *const sets_free[] = {"c = c + 1", "b = 'x'", "b = NULL", "c = 0", "b = 'p', c = 2"};
+        static const char *const sets_key2[] = {"b = 'x'", "b = NULL", "b = 'q'"};
+        sb_str(s, "UPDATE kx SET ");
+        if (keyed && nk == 2) sb_str(s, sets_key2[rr(0, 2)]);
+        else sb_str(s, sets_free[rr(0, 4)]);
+        sb_str(s, " WHERE ");
+        kl_pred(s);
+    } else {
+        sb_str(s, "DELETE FROM kx WHERE ");
+        kl_pred(s);
+    }
+}
+
+/* a write given per engine (ON CONFLICT DO NOTHING where the dialect has it, its equivalent elsewhere): each verdict
+ * imagedb's, then the rows */
+static int kl_write_each(unsigned seed, int step, char *const sql[ND])
+{
+    bool ok[ND] = {0};
+    char why[ND][256];
+    memset(why, 0, sizeof why);
+    for (int d = 0; d < ND; d++)
+        if (g_eng[d].on) ok[d] = kl_try(d, sql[d], why[d], sizeof why[d]);
+    bool all_refused = !ok[D_IMDB];
+    for (int d = 1; d < ND; d++) {
+        if (!g_eng[d].on) continue;
+        g_kl_verdicts++;
+        all_refused &= !ok[d];
+        if (ok[d] == ok[D_IMDB]) continue;
+        g_mismatches++;
+        fprintf(stderr, "MISMATCH seed %u (--keyless, step %d), imagedb %s, %s %s:\n  imagedb: %s\n    %s\n  %s: %s\n    %s\n", seed,
+                step, ok[D_IMDB] ? "took it" : "refused it", DNAME[d], ok[d] ? "took it" : "refused it", sql[D_IMDB],
+                ok[D_IMDB] ? "ok" : why[D_IMDB], DNAME[d], sql[d], ok[d] ? "ok" : why[d]);
+        return -1;
+    }
+    if (all_refused) g_kl_refused_all++;
+    if (g_verbose) fprintf(stderr, "  [%u.%d] --keyless %s: %s\n", seed, step, ok[D_IMDB] ? "taken" : "refused", sql[D_IMDB]);
+    return kl_rows(seed, step, "the rows after an ON CONFLICT DO NOTHING", NULL);
+}
+
+/* ON CONFLICT DO NOTHING (imagedb, PostgreSQL and SQLite). Keyless: one to four rows, no target (nothing to arbitrate by:
+ * every row inserted), the plain INSERT in MySQL, MariaDB and SQL Server. Keyed: one row whose key holds no NULL, with no
+ * target or the key's columns as its target by a draw; elsewhere INSERT ... SELECT of the row WHERE NOT EXISTS a row of
+ * its key (one proposed row: the same rule) */
+static int kl_upsert(unsigned seed, int step, bool keyed, int nk)
+{
+    sb vals = {0};
+    int a = (int)rr(0, keyed ? 9 : 5), c = (int)rr(0, 3);
+    const char *b = chance(20) ? "NULL" : g_kl_b[rr(0, 3)];
+    if (!keyed) {
+        int n = (int)rr(1, 4);
+        for (int i = 0; i < n; i++) {
+            if (i) sb_str(&vals, ", ");
+            kl_value_row(&vals, false, nk);
+        }
+    } else {
+        sb_printf(&vals, "(%d, %s, %d)", a, b, c);
+    }
+    bool target = keyed && chance(50);
+    char *sql[ND] = {0};
+    for (int d = 0; d < ND; d++) {
+        if (!g_eng[d].on) continue;
+        sb s = {0};
+        if (d == D_IMDB || d == D_PG || d == D_SQLITE) {
+            sb_printf(&s, "INSERT INTO kx (a, b, c) VALUES %s ON CONFLICT %sDO NOTHING", vals.p,
+                      !target ? "" : nk == 1 ? "(a) " : "(a, c) ");
+        } else if (!keyed) {
+            sb_printf(&s, "INSERT INTO kx (a, b, c) VALUES %s", vals.p);
+        } else {
+            sb_printf(&s, "INSERT INTO kx (a, b, c) SELECT %d, %s, %d FROM (SELECT 1 AS one) z WHERE NOT EXISTS (SELECT 1 FROM kx "
+                          "WHERE a = %d", a, b, c, a);
+            if (nk == 2) sb_printf(&s, " AND c = %d", c);
+            sb_str(&s, ")");
+        }
+        sql[d] = s.p;
+    }
+    free(vals.p);
+    g_kl_upserts++;
+    int rc = kl_write_each(seed, step, sql);
+    for (int d = 0; d < ND; d++) free(sql[d]);
+    return rc;
+}
+
+/* imagedb alone, now and then: its rows to the lake, or its directory reopened (the answers must not change) */
+static int kl_maybe_lake(unsigned seed, int step)
+{
+    if (!chance(12)) return 0;
+    eng *e = &g_eng[D_IMDB];
+    if (chance(50)) must(e, "CHECKPOINT"), g_checkpoints++;
+    else imdb_down(e), imdb_up(e, false), g_reopens++;
+    return kl_rows(seed, step, "the rows after imagedb's CHECKPOINT or reopen", NULL);
+}
+
+/* a row's three fields from its canonical text (a NULL as NULLMARK) */
+static void kl_fields(const char *row, char f[3][32])
+{
+    const char *p = row;
+    for (int k = 0; k < 3; k++) {
+        const char *q = strchr(p, '\x1f');
+        size_t n = q ? (size_t)(q - p) : strlen(p);
+        snprintf(f[k], sizeof f[k], "%.*s", (int)n, p);
+        p = q ? q + 1 : p + n;
+    }
+}
+
+static void kl_lit(sb *s, const char *f, bool text)
+{
+    if (!strcmp(f, NULLMARK)) sb_str(s, "NULL");
+    else if (text) sb_printf(s, "'%s'", f);
+    else sb_str(s, f);
+}
+
+static int kl_battery(unsigned seed)
+{
+    int nk = seed % 2 ? 1 : 2;
+    for (int d = 0; d < ND; d++) {
+        if (!g_eng[d].on) continue;
+        if (d != D_IMDB && d != D_SQLITE && kl_must(seed, d, "DROP TABLE IF EXISTS kx")) return -1;
+        const char *ddl = d == D_IMDB || d == D_PG ? "CREATE TABLE kx (a INTEGER, b VARCHAR(8), c INTEGER)"
+                          : d == D_MS          ? "CREATE TABLE kx (a INT, b VARCHAR(8) COLLATE Latin1_General_BIN2, c INT)"
+                          : d == D_SQLITE      ? "CREATE TABLE kx (a INT, b TEXT, c INT)"
+                                               : "CREATE TABLE kx (a INT, b VARCHAR(8), c INT)";
+        if (kl_must(seed, d, ddl)) return -1;
+    }
+    int step = 0;
+    res keep;
+    memset(&keep, 0, sizeof keep);
+    /* the first rows: every one twice or more now and then (whole duplicates) */
+    for (int i = 0, n = (int)rr(3, 6); i < n; i++) {
+        sb s = {0};
+        sb_str(&s, "INSERT INTO kx (a, b, c) VALUES ");
+        int m = (int)rr(1, 4);
+        for (int j = 0; j < m; j++) {
+            if (j) sb_str(&s, ", ");
+            kl_value_row(&s, false, nk);
+        }
+        int rc = kl_write(seed, step++, s.p);
+        free(s.p);
+        if (rc) return -1;
+    }
+    for (int i = 0, n = (int)rr(12, 24); i < n; i++, step++) { /* keyless: the writes */
+        if (kl_rows(seed, step, "the rows", &keep)) return -1;
+        sb s = {0};
+        int rc;
+        if (chance(15)) rc = kl_upsert(seed, step, false, nk); /* ON CONFLICT DO NOTHING with nothing to arbitrate by */
+        else kl_gen(&s, false, nk, keep.n), rc = kl_write(seed, step, s.p);
+        free(s.p);
+        if (rc || kl_maybe_lake(seed, step)) {
+            res_clear(&keep);
+            return -1;
+        }
+    }
+    bool taken = false;
+    if (kl_add(seed, step++, nk, &taken)) {
+        res_clear(&keep);
+        return -1;
+    }
+    if (!taken) { /* the rows made unique by key: each key's rows deleted, its least row by text put back */
+        if (kl_rows(seed, step, "the rows before the rows are made unique", &keep)) return -1;
+        for (size_t i = 0; i < keep.n;) {
+            char f[3][32], g[3][32];
+            kl_fields(keep.rows[i], f);
+            size_t dup = 0;
+            /* sorted by text, so a key's rows need not be adjacent (c sorts after b): the first row of each key held twice
+             * or holding a NULL deletes the key's rows and puts itself back, the least of them by text */
+            bool null = !strcmp(f[0], NULLMARK) || (nk == 2 && !strcmp(f[2], NULLMARK));
+            bool first = true;
+            for (size_t k = 0; k < i; k++) {
+                kl_fields(keep.rows[k], g);
+                if (!strcmp(g[0], f[0]) && (nk == 1 || !strcmp(g[2], f[2]))) first = false;
+            }
+            for (size_t k = i + 1; k < keep.n; k++) {
+                kl_fields(keep.rows[k], g);
+                if (!strcmp(g[0], f[0]) && (nk == 1 || !strcmp(g[2], f[2]))) dup++;
+            }
+            i++;
+            if (!first || (!dup && !null)) continue; /* a later row of a key done, or a key held once */
+            sb s = {0};
+            sb_str(&s, "DELETE FROM kx WHERE ");
+            if (null) {
+                sb_str(&s, !strcmp(f[0], NULLMARK) ? "a IS NULL" : "c IS NULL");
+            } else {
+                sb_printf(&s, "a = %s", f[0]);
+                if (nk == 2) sb_printf(&s, " AND c = %s", f[2]);
+            }
+            int rc = kl_write(seed, step++, s.p);
+            free(s.p);
+            if (rc) {
+                res_clear(&keep);
+                return -1;
+            }
+            if (null) continue; /* a NULL key's rows gone: none comes back */
+            sb t = {0};
+            sb_str(&t, "INSERT INTO kx (a, b, c) VALUES (");
+            kl_lit(&t, f[0], false);
+            sb_str(&t, ", ");
+            kl_lit(&t, f[1], true);
+            sb_str(&t, ", ");
+            kl_lit(&t, f[2], false);
+            sb_str(&t, ")");
+            rc = kl_write(seed, step++, t.p);
+            free(t.p);
+            if (rc) {
+                res_clear(&keep);
+                return -1;
+            }
+        }
+        if (kl_add(seed, step++, nk, &taken)) {
+            res_clear(&keep);
+            return -1;
+        }
+        if (!taken) {
+            g_mismatches++;
+            fprintf(stderr, "MISMATCH seed %u (--keyless, step %d): ADD PRIMARY KEY refused by every engine over rows made unique\n",
+                    seed, step);
+            res_clear(&keep);
+            return -1;
+        }
+    }
+    res_clear(&keep);
+    for (int i = 0, n = (int)rr(10, 20); i < n; i++, step++) { /* keyed: the writes against the key */
+        sb s = {0};
+        int rc;
+        if (chance(20)) rc = kl_upsert(seed, step, true, nk); /* ON CONFLICT DO NOTHING against the key the ADD made */
+        else kl_gen(&s, true, nk, 0), rc = kl_write(seed, step, s.p);
+        free(s.p);
+        if (rc || kl_maybe_lake(seed, step)) return -1;
+        char q[200];
+        if (nk == 1) snprintf(q, sizeof q, "SELECT a, b, c FROM kx WHERE a = %d", (int)rr(0, 9));
+        else snprintf(q, sizeof q, "SELECT a, b, c FROM kx WHERE a = %d AND c = %d", (int)rr(0, 9), (int)rr(0, 3));
+        if (kl_query(seed, step, "a read by the key", q, NULL)) return -1;
+    }
+    return 0;
+}
 
 /* ---- E4, --catalog: the catalog views against every server engine, a battery per seed ---------------------------------
  * One to three tables cat_t0... a seed, of drawn columns (each type imagedb has a spelling of in every engine, NULL or
@@ -7078,6 +7528,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--dec38")) g_dec38 = true; /* F3e */
         else if (!strcmp(argv[i], "--interval")) g_iv = true; /* F3f */
         else if (!strcmp(argv[i], "--enum")) g_en = true; /* F3g */
+        else if (!strcmp(argv[i], "--keyless")) g_kl = true; /* format 2 (f2probe) */
         else if (!strcmp(argv[i], "--catalog")) g_cat = true; /* E4 */
         else if (!strcmp(argv[i], "--scram")) g_scram = true; /* L */
         else if (!strcmp(argv[i], "--privs")) g_privs = true; /* N1e */
@@ -7089,10 +7540,11 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--ping")) ping = true; /* connect to every engine named, then stop (run.sh waits on it) */
         else if (!strcmp(argv[i], "-v")) g_verbose = true;
         else {
-            fprintf(stderr, "usage: oracle [--engines LIST] [--seeds A-B] [--steps N] [--dir DIR] [--keep-going] [--no-expr] [--no-fns] [--no-views] [--ckey] [--alter] [--defaults] [--checks] [--ping] [-v]\n");
+            fprintf(stderr, "usage: oracle [--engines LIST] [--seeds A-B] [--steps N] [--dir DIR] [--keep-going] [--no-expr] [--no-fns] [--no-views] [--ckey] [--alter] [--defaults] [--checks] [--keyless] [--ping] [-v]\n");
             return 2;
         }
     }
+    if (g_kl) setenv("IMDB_FORMAT2_TESTS", "1", 1); /* format 2 (f2probe): imdb_upgrade behind its tests' switch */
     if (g_defaults && g_alter) {
         fprintf(stderr, "oracle: --defaults gives t's CREATE TABLE DEFAULTs, --alter makes t by ALTERs: one of them\n");
         return 2;
@@ -7208,6 +7660,12 @@ int main(int argc, char **argv)
         printf("oracle: %lu comparisons of F3g's ENUM battery against all five engines (a table x3 a seed, seven queries), %lu "
                "of its order against PostgreSQL, MySQL and MariaDB, %lu of its ranges, MIN and MAX against PostgreSQL alone\n",
                g_en_all, g_en_ord, g_en_pg);
+    if (g_kl)
+        printf("oracle: format 2 (--keyless): %lu comparisons of a keyless table kx's rows (a multiset) and of reads by its key "
+               "after ADD PRIMARY KEY; %lu verdicts compared (taken or refused, never the words), %lu writes refused by every "
+               "engine; ADD PRIMARY KEY asked %lu times, refused by all %lu (a duplicate or a NULL); at most %lu rows; %lu ON CONFLICT DO "
+               "NOTHING (imagedb, PostgreSQL, SQLite; their equivalents in MySQL, MariaDB and SQL Server)\n",
+               g_kl_compared, g_kl_verdicts, g_kl_refused_all, g_kl_add_tries, g_kl_add_refused, g_kl_rows_max, g_kl_upserts);
     if (g_cat)
         printf("oracle: %lu comparisons of E4's catalog views against PostgreSQL, MySQL, MariaDB and SQL Server (one to three "
                "tables a seed: the tables, each column by place and nullability), %lu against PostgreSQL alone (types, lengths, "

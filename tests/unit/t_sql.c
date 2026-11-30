@@ -93,7 +93,7 @@ static void t_parser_rejects(void)
         "SELECT * FROM t WHERE s = 'unterminated",
         "SELECT * FROM t WHERE id = 1.2.3",
         "CREATE TABLE t (x REAL PRIMARY KEY)",
-        "CREATE TABLE t (x INT64)",                       /* no primary key */
+        /* "CREATE TABLE t (x INT64)": format 2 parses a keyless table; a format-1 copy refuses it at the engine (t_keyless) */
         "CREATE TABLE t (x INT64 PRIMARY KEY, y INT64 PRIMARY KEY)",
         "CREATE TABLE select (x INT64 PRIMARY KEY)",       /* reserved word */
         "INSERT INTO t VALUES (1, -)",                    /* a sign needs an operand (-NULL parses: refused bound) */

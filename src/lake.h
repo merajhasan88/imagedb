@@ -76,7 +76,9 @@ enum {
 #define IMDB_SEG_FIELD_VID 2147483540   /* F5b: imdb$vid, Iceberg v3's _row_id */
 #define IMDB_SEG_FIELD_BEGIN 2147483539 /* F5b: imdb$begin, Iceberg v3's _last_updated_sequence_number */
 #define IMDB_SEG_SYS_FIELD 2147483000   /* F5: the other three's, this + their index (2 to 4) */
-#define IMDB_MANIFEST_VERSION 21u /* F5c stage 2: each table's entry ends with the publication that last changed what
+#define IMDB_MANIFEST_VERSION_F2 22u /* format 2 (docs/format-2-step.md): 21's bytes, a schema of an empty key list taken, index
+                                     * flags with the CONSTRAINT mark, and each table's version 1 key name after its ALTERs */
+#define IMDB_MANIFEST_VERSION 21u/* F5c stage 2: each table's entry ends with the publication that last changed what
                                    its Iceberg layer reads, and that publication's last included commit's time; 20 before it
                                    (F5b: segments named by their tail, Iceberg's field ids and DECIMAL widths); 19
                                    before them (F5: segments in imagedb's Parquet subset); 18 before those (L: roles and grants,
@@ -307,6 +309,7 @@ typedef struct imdb_manifest_view {
     imdb_viewdef *def;
 } imdb_manifest_view;
 typedef struct imdb_manifest {
+    uint8_t format;    /* 1 (manifest 21) or 2 (22): the log's format at its commit */
     uint8_t db_id[16];
     uint64_t seq;
     uint8_t prev[32], state[32], prev_manifest[32];

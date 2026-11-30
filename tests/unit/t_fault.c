@@ -699,7 +699,7 @@ static void layer_rec(const char *dir)
 enum {
     VIOL_FAILSTOP = 3, VIOL_OPEN = 4, VIOL_PINNED = 5, VIOL_INDEX = 7, VIOL_ORDERED = 8, VIOL_JOIN = 9,
     VIOL_LEAK = 10, VIOL_FILL = 11, VIOL_PUTBACK = 12, VIOL_EXPIRE = 13, VIOL_RETIRE = 14, VIOL_VIEW = 15, VIOL_ALTER = 16,
-    VIOL_GROUP = 17, VIOL_DDL = 18
+    VIOL_GROUP = 17, VIOL_DDL = 18, VIOL_FORMAT = 19
 };
 
 typedef struct fscen {
@@ -1248,6 +1248,102 @@ static int run_view(const char *run)
  * commit, then each index's), rows both indexes take, a child table, and a DROP TABLE of a list (the child's commit, then
  * the parent's), and its CASCADE (a view and a third table's FOREIGN KEY first): every state the log's prefix (the framework's reopen, VERIFY and the auditor), an earlier commit of a
  * statement standing when a later one is lost, acknowledged at each statement's end */
+/* format 2, slice 3: a format-2 copy holding a keyless table g of unique values in a */
+static void setup_keyless(const char *base)
+{
+    char *p = dir_in(base, "p");
+    imdb_err e = {0};
+    if (imdb_init(p, false, NULL, &e)) return;
+    imdb_db *db = child_open(p, 1);
+    if (!db) return;
+    setenv("IMDB_FORMAT2_TESTS", "1", 1);
+    int urc = imdb_upgrade(db, 2, &e);
+    unsetenv("IMDB_FORMAT2_TESTS");
+    imdb_session s;
+    imdb_session_init(&s, db);
+    static const char *const q[] = {"CREATE TABLE g (a INT64, b TEXT)", "INSERT INTO g VALUES (1, 'x'), (2, 'y'), (3, NULL)",
+                                    "CHECKPOINT"};
+    for (size_t i = 0; !urc && i < sizeof q / sizeof *q; i++) {
+        imdb_result r;
+        imdb_err_clear(&e);
+        if (imdb_exec_one(&s, q[i], strlen(q[i]), NULL, 0, &r, &e)) break;
+        imdb_result_free(&r);
+    }
+    imdb_session_close(&s);
+    imdb_close(db);
+}
+
+/* format 2, slice 3: ADD PRIMARY KEY at every call, then a row and a CHECKPOINT: each state keyless whole or keyed whole */
+static int run_add_pk(const char *run)
+{
+    imdb_open_opts o = {.sync = 1};
+    imdb_db *db = NULL;
+    imdb_err e = {0};
+    if (imdb_open(dir_in(run, "p"), &o, &db, &e)) return 0;
+    db->warning[0] = 0;
+    imdb_session s;
+    imdb_session_init(&s, db);
+    static const char *const q[] = {"ALTER TABLE g ADD PRIMARY KEY (a)", "INSERT INTO g VALUES (4, 'w')", "CHECKPOINT"};
+    int v = 0;
+    size_t done = 0;
+    for (size_t i = 0; i < sizeof q / sizeof *q && !v; i++) {
+        imdb_result r;
+        imdb_err_clear(&e);
+        if (imdb_exec_one(&s, q[i], strlen(q[i]), NULL, 0, &r, &e)) {
+            v = after_error(db);
+            break;
+        }
+        imdb_result_free(&r);
+        ack(db);
+        done++;
+    }
+    imdb_table *g = imdb_table_by_name(db, "g");
+    if (!v && !g_hit_op && (done != sizeof q / sizeof *q || !g || g->s.npk != 1))
+        v = VIOL_FORMAT; /* not vacuous: a run nothing faulted makes the key (its setup failed, or a statement refused) */
+    imdb_session_close(&s);
+    imdb_close(db);
+    return v;
+}
+
+/* format 2 (docs/format-2-step.md): a CHECKPOINT, the step, rows and a CHECKPOINT after it (manifest 21, then 22) */
+static int run_format_step(const char *run)
+{
+    imdb_open_opts o = {.sync = 1};
+    imdb_db *db = NULL;
+    imdb_err e = {0};
+    if (imdb_open(dir_in(run, "p"), &o, &db, &e)) return 0;
+    db->warning[0] = 0;
+    imdb_session s;
+    imdb_session_init(&s, db);
+    static const char *const q[] = {"CHECKPOINT", "", "INSERT INTO txns VALUES (901, 7, 1, 'f2')", "CHECKPOINT",
+                                    "INSERT INTO txns VALUES (902, 7, 2, 'f2b')"};
+    int v = 0;
+    size_t done = 0;
+    setenv("IMDB_FORMAT2_TESTS", "1", 1);
+    for (size_t i = 0; i < sizeof q / sizeof *q && !v; i++) {
+        imdb_err_clear(&e);
+        int rc;
+        if (!q[i][0]) {
+            rc = imdb_upgrade(db, 2, &e); /* the step: its commit synced, then META */
+        } else {
+            imdb_result r;
+            rc = imdb_exec_one(&s, q[i], strlen(q[i]), NULL, 0, &r, &e);
+            if (!rc) imdb_result_free(&r);
+        }
+        if (rc) {
+            v = after_error(db);
+            break;
+        }
+        ack(db);
+        done++;
+    }
+    if (!v && done == sizeof q / sizeof *q && !db->warning[0] && !db->failed && (db->format != 2 || db->log_format != 2))
+        v = VIOL_FORMAT; /* not vacuous: a run nothing faulted ends at format 2 */
+    imdb_session_close(&s);
+    imdb_close(db);
+    return v;
+}
+
 static int run_ddl_multi(const char *run)
 {
     imdb_open_opts o = {.sync = 1};
@@ -2518,6 +2614,7 @@ static const char *check_promote_ledger(const char *run)
 
 static const char *check_rewind(const char *run); /* the rewind scenario's, with its setup below */
 static const char *check_erase_role(const char *run); /* L stage 2: the erase_role scenario's, with its setup below */
+static const char *check_format_step(const char *run); /* format 2: META and the log agree after the finishing open */
 static const char *check_backup_catalogue(const char *run, bool done); /* with its setup below */
 
 static const char *check_layer(const char *dir, const frun *r)
@@ -2631,6 +2728,7 @@ static const char *check_run(const fscen *s, const char *run, const frun *r)
     if (!why) why = audit_run(dir);
     if (!why && strcmp(s->name, "replica_promote_ledger") == 0) why = check_promote_ledger(run);
     if (!why && strcmp(s->name, "replica_seed") == 0) why = check_seed(run);
+    if (!why && strcmp(s->name, "format_step") == 0) why = check_format_step(run);
     if (!why && strcmp(s->name, "backup") == 0) why = check_backup(run);
     if (!why && strcmp(s->name, "restore") == 0) why = check_restore(run);
     if (!why && strcmp(s->name, "backup_incr") == 0) why = check_backup_incr(run);
@@ -3205,6 +3303,27 @@ static const char *check_erase_role(const char *run)
     return NULL;
 }
 
+/* after the generic check's writable open (which finishes a step cut short): META 6 exactly when the log reached format 2 */
+static const char *check_format_step(const char *run)
+{
+    imdb_open_opts o = {.sync = 0, .read_only = true};
+    imdb_db *db = NULL;
+    imdb_err e = {0};
+    if (imdb_open(dir_in(run, "p"), &o, &db, &e)) return "the recovered directory does not open read-only";
+    int lf = db->log_format;
+    imdb_close(db);
+    char p[1100], buf[32] = "";
+    snprintf(p, sizeof p, "%s/META", dir_in(run, "p"));
+    FILE *f = fopen(p, "r");
+    if (!f) return "no META";
+    if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
+    fclose(f);
+    bool six = !strcmp(buf, "imagedb-meta 6\n");
+    if (lf >= 2 && !six) return "the log is at format 2, but META is not 6 after a writable open";
+    if (lf < 2 && strcmp(buf, "imagedb-meta 5\n")) return "the log is at format 1, but META is not 5";
+    return NULL;
+}
+
 static const fscen kScen[] = {
     {"commits", setup_txns, run_commits, false, NULL, NULL, false, false, false},
     {"nosync", setup_txns, run_nosync, true, NULL, NULL, false, false, false},
@@ -3247,6 +3366,8 @@ static const fscen kScen[] = {
     {"group", setup_txns, run_group, false, NULL, NULL, false, false, true}, /* group commit: deferred, strict */
     {"group_anchored", setup_txns, run_group, false, NULL, NULL, true, false, true}, /* and its anchor: never past a sync */
     {"ddl_multi", setup_txns, run_ddl_multi, false, NULL, NULL, false, false, false}, /* s89 (M4, P1) */
+    {"format_step", setup_txns, run_format_step, false, NULL, NULL, false, false, false}, /* format 2: the step at every call */
+    {"add_pk", setup_keyless, run_add_pk, false, NULL, NULL, false, false, false}, /* format 2, slice 3: ADD PRIMARY KEY at every call */
 };
 
 static void t_fault_commits(void) { fault_scenario(&kScen[0]); }
@@ -3289,6 +3410,8 @@ static void t_fault_iceberg(void) { fault_scenario(&kScen[36]); }
 static void t_fault_group(void) { fault_scenario(&kScen[37]); }
 static void t_fault_group_anchored(void) { fault_scenario(&kScen[38]); }
 static void t_fault_ddl_multi(void) { fault_scenario(&kScen[39]); }
+static void t_fault_format_step(void) { fault_scenario(&kScen[40]); }
+static void t_fault_add_pk(void) { fault_scenario(&kScen[41]); }
 
 const test_case fault_tests[] = {
     {"fault_commits", t_fault_commits},     {"fault_nosync", t_fault_nosync}, {"fault_checkpoint", t_fault_checkpoint},
@@ -3326,5 +3449,7 @@ const test_case fault_tests[] = {
     {"fault_group", t_fault_group},           /* group commit */
     {"fault_group_anchored", t_fault_group_anchored}, /* group commit with the external anchor */
     {"fault_ddl_multi", t_fault_ddl_multi},     /* s89 (M4, P1): statements that commit as they go */
+    {"fault_format_step", t_fault_format_step}, /* format 2: the step at every call */
+    {"fault_add_pk", t_fault_add_pk}, /* format 2, slice 3: ADD PRIMARY KEY at every call */
 };
 const size_t fault_ntests = sizeof fault_tests / sizeof *fault_tests;

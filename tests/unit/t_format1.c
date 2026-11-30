@@ -114,7 +114,7 @@ static void later_manifest(const char *dir, bool magic)
     CHECK(man && mn > 12 && memcmp(man, "IMDBMAN1", 8) == 0);
     if (man && mn > 12) {
         if (magic) man[7] = '2';
-        else imdb_le32(man + 8, IMDB_MANIFEST_VERSION + 1);
+        else imdb_le32(man + 8, IMDB_MANIFEST_VERSION_F2 + 1);
         uint8_t h[32];
         char hex[65];
         imdb_sha256(man, mn, h);
@@ -128,87 +128,6 @@ static void later_manifest(const char *dir, bool magic)
     free(head);
 }
 
-/* The log's last frame with byte at of its header set to v, signed again by the writer (sign false: a signature no key
- * made), DURABLE's head moved with it: so that only the rule for a later version refuses it. */
-static void restamp_last(const char *dir, size_t at, uint8_t v, bool sign)
-{
-    char p[900];
-    snprintf(p, sizeof p, "%s/signing.key", dir);
-    size_t kn = 0;
-    uint8_t *seed = slurp(p, &kn);
-    CHECK(seed && kn == IMDB_SEED_LEN);
-    if (!seed || kn != IMDB_SEED_LEN) {
-        free(seed);
-        return;
-    }
-    imdb_signer sg;
-    imdb_signer_init(&sg, seed);
-    imdb_wipe(seed, kn);
-    free(seed);
-    char *sp = seg_path(dir, -1);
-    size_t n = 0, off = 0, last = 0, flen = 0;
-    uint64_t first = 0;
-    bool tg = false;
-    uint8_t *fr = seg_frames(sp, &n, &first, &tg);
-    if (fr && !n) { /* a new segment's zeros last: the log's last frame ends the one before */
-        free(fr);
-        sp = seg_path(dir, -2);
-        fr = seg_frames(sp, &n, &first, &tg);
-    }
-    CHECK(fr && tg && n);
-    while (fr && off < n) {
-        size_t fl = 0;
-        imdb_err e2 = {0};
-        if (imdb_frame_scan(fr, n, off, &fl, &e2) != IMDB_SCAN_FRAME) break;
-        last = off;
-        flen = fl;
-        off += fl;
-    }
-    CHECK(fr && off == n && flen > IMDB_FRAME_HDR + IMDB_BODY_DESC);
-    if (!fr || off != n || flen <= IMDB_FRAME_HDR + IMDB_BODY_DESC) {
-        free(fr);
-        imdb_signer_wipe(&sg);
-        return;
-    }
-    const uint8_t *d = fr + last + IMDB_FRAME_HDR;
-    uint32_t hlen = imdb_get_le32(d + 1);
-    uint64_t seq = imdb_get_le64(d + 5);
-    CHECK(d[0] == IMDB_BODY_KIND && at < hlen);
-    uint8_t *h = malloc(hlen);
-    CHECK(h != NULL);
-    if (h && at < hlen) {
-        memcpy(h, d + IMDB_BODY_DESC, hlen);
-        h[at] = v;
-        const uint8_t *pay = d + IMDB_BODY_DESC + hlen;
-        uint32_t plen = imdb_get_le32(pay);
-        uint8_t hash[32], msg[IMDB_SIGMSG_LEN], sig[IMDB_SIG_LEN];
-        imdb_commit_hash(h, hlen, hash);
-        imdb_commit_sigmsg(seq, hlen, hash, msg);
-        if (sign) imdb_sign(&sg, msg, sizeof msg, sig);
-        else memset(sig, 0x5a, sizeof sig);
-        imdb_buf out;
-        imdb_buf_init(&out);
-        imdb_buf_put(&out, fr, last);
-        imdb_frame_build(h, hlen, seq, hash, sig, pay + 4, plen, &out);
-        CHECK(imdb_buf_check(&out, E) == IMDB_OK);
-        seg_put_frames(sp, first, true, out.p, out.len);
-        imdb_buf_free(&out);
-        int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC); /* DURABLE names the last commit's hash */
-        imdb_durable w;
-        bool hw = false;
-        if (dfd >= 0 && imdb_durable_read(dfd, &w, &hw, E) == IMDB_OK && hw && w.seq == seq) {
-            uint8_t wb[IMDB_DURABLE_LEN];
-            memcpy(w.head, hash, 32);
-            imdb_durable_encode(&w, wb);
-            snprintf(p, sizeof p, "%s/%s", dir, IMDB_DURABLE_NAME);
-            spit(p, wb, sizeof wb);
-        }
-        if (dfd >= 0) close(dfd);
-    }
-    free(h);
-    free(fr);
-    imdb_signer_wipe(&sg);
-}
 
 enum {
     L_META, L_META_BARE, L_LAKE_HEAD, L_DURABLE, L_ILT2, L_TSEG_V2, L_WRITERS, L_FLOOR, L_MANIFEST, L_MANIFEST_MAGIC,
@@ -233,8 +152,8 @@ typedef struct later_case {
 #define LC(w, n, a, c, rc, rn, s, sn) {.what = w, .needle = n, .aneedle = a, .code = c, .rcode = rc, .rneedle = rn, .ship = s, .snap = sn}
 #define UNS IMDB_ERR_UNSUPPORTED
 static const later_case kLater[L_N] = {
-    [L_META] = LC("META", "META: imagedb-meta 6", "META: imagedb-meta 6", UNS, UNS, NULL, false, false),
-    [L_META_BARE] = LC("META, no LOCK or DURABLE", "META: imagedb-meta 6", "META: imagedb-meta 6", UNS, UNS, NULL, false,
+    [L_META] = LC("META", "META: imagedb-meta 7", "META: imagedb-meta 7", UNS, UNS, NULL, false, false),
+    [L_META_BARE] = LC("META, no LOCK or DURABLE", "META: imagedb-meta 7", "META: imagedb-meta 7", UNS, UNS, NULL, false,
                        false),
     [L_LAKE_HEAD] = LC("LAKE_HEAD", "LAKE_HEAD: imagedb-lake 2", "LAKE_HEAD: imagedb-lake 2", UNS, UNS, NULL, false, false),
     [L_DURABLE] = LC("DURABLE", "DURABLE: IMDBDUR2", "DURABLE: IMDBDUR2", UNS, UNS, NULL, true, false),
@@ -244,18 +163,18 @@ static const later_case kLater[L_N] = {
                      true, false),
     [L_WRITERS] = LC("WRITERS", "WRITERS: IMDBWRS2", NULL, UNS, IMDB_OK, NULL, false, false),
     [L_FLOOR] = LC("FLOOR", "FLOOR: IMDBFLR2", "FLOOR: IMDBFLR2", UNS, IMDB_OK, NULL, false, false),
-    [L_MANIFEST] = LC("the manifest's version", "manifest version 22", "manifest version 22", UNS, IMDB_OK, NULL, false,
+    [L_MANIFEST] = LC("the manifest's version", "manifest version 23", "manifest version 23", UNS, IMDB_OK, NULL, false,
                       false),
     [L_MANIFEST_MAGIC] = LC("the manifest's magic", "manifest: IMDBMAN2", "manifest: IMDBMAN2", UNS, IMDB_OK, NULL, false,
                             false),
-    [L_LOGVER] = LC("a commit's log version", "log version 4, written by a later imagedb",
-                    "log version 4, written by a later imagedb", UNS, IMDB_OK, NULL, false, false),
+    [L_LOGVER] = LC("a commit's log version", "log version 5, written by a later imagedb",
+                    "log version 5, written by a later imagedb", UNS, IMDB_OK, NULL, false, false),
     [L_OP] = LC("a commit's op", "op 38, written by a later imagedb", "op 38, written by a later imagedb", UNS, IMDB_OK,
                 NULL, false, false),
     [L_LOGVER_UNSIGNED] = LC("a log version under no signature", "signature invalid", "signature invalid", IMDB_ERR_AUTH,
                              IMDB_OK, NULL, false, false),
-    [L_SNAP_LOGVER] = LC("the snapshot's commit's log version", "log version 4, written by a later imagedb",
-                         "log version 4, written by a later imagedb", UNS, IMDB_OK, NULL, false, true),
+    [L_SNAP_LOGVER] = LC("the snapshot's commit's log version", "log version 5, written by a later imagedb",
+                         "log version 5, written by a later imagedb", UNS, IMDB_OK, NULL, false, true),
     [L_SNAP_UNSIGNED] = LC("the snapshot's commit's log version under no signature", "signature invalid",
                            "signature invalid", IMDB_ERR_AUTH, IMDB_OK, NULL, false, true),
     [L_FRAME_MAGIC] = LC("a frame's magic", "a malformed frame", "a malformed frame", IMDB_ERR_CORRUPT, IMDB_ERR_CORRUPT,
@@ -344,7 +263,7 @@ static void stamp(const char *dir, int k)
         snprintf(lp, sizeof lp, "%s/%s", dir, IMDB_DURABLE_NAME);
         unlink(lp);
         /* fall through */
-    case L_META: set_byte(dir, "META", 13, '6', 0); break;
+    case L_META: set_byte(dir, "META", 13, '7', 0); break;
     case L_LAKE_HEAD: set_byte(dir, "LAKE_HEAD", 13, '2', 0); break;
     case L_DURABLE: set_byte(dir, IMDB_DURABLE_NAME, 7, '2', 0); break;
     case L_ILT2:
@@ -360,11 +279,11 @@ static void stamp(const char *dir, int k)
     case L_FLOOR: plant(dir, "FLOOR", "IMDBFLR2", 128); break;
     case L_MANIFEST: later_manifest(dir, false); break;
     case L_MANIFEST_MAGIC: later_manifest(dir, true); break;
-    case L_LOGVER: restamp_last(dir, 0, IMDB_LOG_VERSION + 1, true); break;
+    case L_LOGVER: restamp_last(dir, 0, IMDB_LOG_VERSION_F2 + 1, true); break;
     case L_OP: restamp_last(dir, 54, IMDB_OP_FORMAT1_LAST + 1, true); break; /* the first op's code */
-    case L_LOGVER_UNSIGNED: restamp_last(dir, 0, IMDB_LOG_VERSION + 1, false); break;
-    case L_SNAP_LOGVER: restamp_last(dir, 0, IMDB_LOG_VERSION + 1, true); break;
-    case L_SNAP_UNSIGNED: restamp_last(dir, 0, IMDB_LOG_VERSION + 1, false); break;
+    case L_LOGVER_UNSIGNED: restamp_last(dir, 0, IMDB_LOG_VERSION_F2 + 1, false); break;
+    case L_SNAP_LOGVER: restamp_last(dir, 0, IMDB_LOG_VERSION_F2 + 1, true); break;
+    case L_SNAP_UNSIGNED: restamp_last(dir, 0, IMDB_LOG_VERSION_F2 + 1, false); break;
     case L_FRAME_MAGIC_STRICT: durable_strict_back(dir); /* fall through */
     case L_FRAME_MAGIC: restamp_frame(dir, false, '3'); break;
     case L_BODY_KIND: restamp_frame(dir, true, 4); break;
@@ -491,7 +410,7 @@ static void t_format1_later_stream(void)
         }
     }
     CHECK(last > 1);
-    restamp_last(p, 0, IMDB_LOG_VERSION + 1, true);
+    restamp_last(p, 0, IMDB_LOG_VERSION_F2 + 1, true);
     char rep[900], stream[900];
     snprintf(rep, sizeof rep, "%s/replica", test_tmpdir());
     snprintf(stream, sizeof stream, "%s/stream", test_tmpdir());
@@ -506,7 +425,7 @@ static void t_format1_later_stream(void)
             uint64_t applied = 0;
             imdb_err_clear(E);
             rc = apply_file(r, stream, &applied, E);
-            CHECK(rc == IMDB_ERR_UNSUPPORTED && strstr(g_e.msg, "log version 4, written by a later imagedb"));
+            CHECK(rc == IMDB_ERR_UNSUPPORTED && strstr(g_e.msg, "log version 5, written by a later imagedb"));
             if (rc != IMDB_ERR_UNSUPPORTED) fprintf(stderr, "    apply: %d %s\n", rc, g_e.msg);
             CHECK(r->seq == last - 1); /* the commit before the later one */
             imdb_close(r);
@@ -516,7 +435,7 @@ static void t_format1_later_stream(void)
         CHECK(r && r->seq == last - 1);
         if (r) imdb_close(r);
     } else { /* ship read the commit itself: refused by name there */
-        CHECK(rc == IMDB_ERR_UNSUPPORTED && strstr(g_e.msg, "log version 4, written by a later imagedb"));
+        CHECK(rc == IMDB_ERR_UNSUPPORTED && strstr(g_e.msg, "log version 5, written by a later imagedb"));
     }
     /* the seed: a stream from a fresh primary, its first frame's prefix a later imagedb's seed's */
     char q[900];
@@ -625,13 +544,13 @@ static void t_format1_later_files(void)
     snprintf(radd, sizeof radd, "%s/radd", test_tmpdir());
     snprintf(raddc, sizeof raddc, "%s/radd.copy", test_tmpdir());
     CHECK(copy_tree(dir, radd) == 0);
-    set_byte(radd, "META", 13, '6', 0);
+    set_byte(radd, "META", 13, '7', 0);
     CHECK(copy_tree(radd, raddc) == 0);
     uint8_t pub[IMDB_PUBKEY_LEN];
     memset(pub, 7, sizeof pub);
     imdb_err_clear(E);
     rc = imdb_replica_add(radd, "r1", pub, false, E);
-    CHECK(rc == IMDB_ERR_UNSUPPORTED && strstr(g_e.msg, "META: imagedb-meta 6"));
+    CHECK(rc == IMDB_ERR_UNSUPPORTED && strstr(g_e.msg, "META: imagedb-meta 7"));
     if (rc != IMDB_ERR_UNSUPPORTED) fprintf(stderr, "    replica-add: %d %s\n", rc, g_e.msg);
     char why2[400] = "";
     bool same2 = dirs_identical(radd, raddc, why2, sizeof why2);
@@ -680,7 +599,7 @@ static void t_format1_later_rewind_promote(void)
                 fails++;
                 continue;
             }
-            set_byte(d, "META", 13, '6', 0);
+            set_byte(d, "META", 13, '7', 0);
             if (bare) {
                 snprintf(lp, sizeof lp, "%s/LOCK", d);
                 unlink(lp);
@@ -703,7 +622,7 @@ static void t_format1_later_rewind_promote(void)
                 rc = imdb_promote(d, seed, &po, &pr, E);
                 if (pr.committed) fails++;
             }
-            if (rc != IMDB_ERR_UNSUPPORTED || !strstr(g_e.msg, "META: imagedb-meta 6")) {
+            if (rc != IMDB_ERR_UNSUPPORTED || !strstr(g_e.msg, "META: imagedb-meta 7")) {
                 fprintf(stderr, "    %s%s: %d %s\n", who ? "promote" : "rewind", bare ? ", no LOCK" : "", rc, g_e.msg);
                 fails++;
             }

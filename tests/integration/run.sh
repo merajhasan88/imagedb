@@ -493,19 +493,19 @@ echo "dump: six dumps beside a writer, each the primary's rows at the commit it 
 step "format 1: a later imagedb's directory (META 6) refused by name by every subcommand, nothing written into it"
 L="$WORK/later"
 cp -a "$P" "$L"
-sed -i '1s/^imagedb-meta 5$/imagedb-meta 6/' "$L/META"
-[ "$(head -1 "$L/META")" = "imagedb-meta 6" ] || fail "format 1: the stamp"
+sed -i '1s/^imagedb-meta 5$/imagedb-meta 7/' "$L/META"
+[ "$(head -1 "$L/META")" = "imagedb-meta 7" ] || fail "format 1: the stamp"
 cp -a "$L" "$WORK/later.orig"
 LF="$WORK/later-f" # a replica of the primary with its key: follow and apply reach its open
 "$BIN" init-replica "$LF" "$P" >/dev/null && "$BIN" replica-key "$LF" >/dev/null || fail "format 1: a replica to stamp"
-sed -i '1s/^imagedb-meta 5$/imagedb-meta 6/' "$LF/META"
+sed -i '1s/^imagedb-meta 5$/imagedb-meta 7/' "$LF/META"
 cp -a "$LF" "$WORK/later-f.orig"
 "$BIN" backup-key "$WORK/later.key" >/dev/null 2>&1 || fail "format 1: a backup key"
 later() { # a name, then its command: refused, in META's words, the directory as it was
   lname=$1
   shift
   if lout=$("$@" 2>&1 < /dev/null); then fail "format 1: $lname took a later imagedb's directory"; fi
-  expect "imagedb-meta 6" "$lout"
+  expect "imagedb-meta 7" "$lout"
   diff -rq "$L" "$WORK/later.orig" > /dev/null && diff -rq "$LF" "$WORK/later-f.orig" > /dev/null ||
     fail "format 1: $lname changed a later imagedb's directory"
 }
@@ -530,7 +530,7 @@ set +e
 hrc=$?
 set -e
 [ "$hrc" = 1 ] || fail "format 1: health exits $hrc for a later imagedb's directory (1: unreadable by this version)"
-expect "imagedb-meta 6" "$(cat "$WORK/later.health")"
+expect "imagedb-meta 7" "$(cat "$WORK/later.health")"
 diff -rq "$L" "$WORK/later.orig" > /dev/null || fail "format 1: health changed a later imagedb's directory"
 echo "format 1: 15 subcommands refused a later imagedb's directory by name, health 1, nothing written"
 

@@ -178,7 +178,7 @@ static void t_ub_codec(void)
     snprintf(s.cols[2].name, sizeof s.cols[2].name, "c");
     s.cols[2].type = IMDB_T_BYTEA;
     s.npk = 1;
-    OK(imdb_schema_check(&s, &e));
+    OK(imdb_schema_check(&s, 1, &e));
     imdb_value v[3] = {{.type = IMDB_T_UUID, .s = u, .len = 16}, {.type = IMDB_T_BYTEA, .null = true},
                        {.type = IMDB_T_BYTEA, .s = (const uint8_t *)"\0\0a", .len = 3}};
     imdb_buf row;
@@ -194,7 +194,7 @@ static void t_ub_codec(void)
     CHECK(imdb_value_check(&s.cols[0], &v[0], &e) == IMDB_ERR_INVALID);
     s.cols[1].flags |= IMDB_COL_SUBJECT; /* SUBJECT INT64 or TEXT alone */
     s.cols[1].flags &= (uint8_t)~IMDB_COL_NULLABLE;
-    CHECK(imdb_schema_check(&s, &e) == IMDB_ERR_INVALID);
+    CHECK(imdb_schema_check(&s, 1, &e) == IMDB_ERR_INVALID);
     /* the key encoding's order is byteacmp's: a shorter prefix first, NULs within */
     static const struct {
         const char *a;

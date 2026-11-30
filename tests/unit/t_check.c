@@ -981,7 +981,7 @@ static void t_check_codec(void)
     imdb_op g2;
     memset(&g2, 0, sizeof g2);
     imdb_err_clear(&g_e);
-    CHECK(imdb_alter_get(&r, &g2, "commit", &g_e) == 0 && !r.err && !imdb_rd_left(&r) && g2.nchk == 1 &&
+    CHECK(imdb_alter_get(&r, &g2, 1, "commit", &g_e) == 0 && !r.err && !imdb_rd_left(&r) && g2.nchk == 1 &&
           !strcmp(g2.chk[0].name, "a_check") && g2.chk[0].len == 5);
     imdb_free(g2.chk);
     a.akind = IMDB_ALTER_DROP_CHECK;
@@ -992,7 +992,7 @@ static void t_check_codec(void)
     OK(imdb_alter_put(&b, &a));
     imdb_rd_init(&r, b.p, b.len);
     memset(&g2, 0, sizeof g2);
-    CHECK(imdb_alter_get(&r, &g2, "commit", &g_e) == 0 && !r.err && !imdb_rd_left(&r) && g2.aname && !strcmp(g2.aname, "a_check"));
+    CHECK(imdb_alter_get(&r, &g2, 1, "commit", &g_e) == 0 && !r.err && !imdb_rd_left(&r) && g2.aname && !strcmp(g2.aname, "a_check"));
     imdb_free(g2.aname);
     imdb_check nul = {.name = "n", .len = 3, .text = "a\0b"};
     a.akind = IMDB_ALTER_ADD_CHECK;

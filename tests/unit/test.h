@@ -120,6 +120,8 @@ TESTS(e3) /* E3: SERIALIZABLE */
 TESTS(e4) /* E4: the catalog views */
 TESTS(trunc) /* s94: TRUNCATE */
 TESTS(pgsyn) /* s97: PostgreSQL's syntax its clients send (::, pgbench's statements) */
+TESTS(format2) /* format 2 (docs/format-2-step.md): the step and its gate */
+TESTS(keyless) /* format 2, slice 2 (docs/keyless-design.md): tables without a PRIMARY KEY against keyed twins */
 TESTS(describe) /* N2a: imdb_describe */
 TESTS(pgfe) /* N2a slice 1: PostgreSQL's protocol 3.0 (server/pgfe.c) */
 TESTS(pq) /* F5: the canonical Parquet subset's codec */

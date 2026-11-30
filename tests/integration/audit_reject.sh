@@ -905,4 +905,63 @@ PLJ=$WORK/lj; l_db "$PLJ"
 must_fail "roles or grants differ from the log" "$BIN" verify "$PLJ" # LJ: the engine's catalog took the manifest's (a snapshot open)
 must_fail "the manifest's roles or grants differ from the log's at its commit" "$AUD" verify "$PLJ"
 
+echo "== FS1-FS4: format 2's step broken (docs/format-2-step.md), each signed or in META: a log-version-4 commit in a format-1 log,"
+echo "   a version-3 commit after the FORMAT_STEP, the step's own commit of version 3, META 6 over a format-1 copy"
+f2_db() { "$BIN" init "$1" >/dev/null; "$BIN" sql "$1" --nosync -c "CREATE TABLE t (id INT64 PRIMARY KEY); INSERT INTO t VALUES (1);" >/dev/null; }
+last_commit() { "$BIN" info "$1" | awk '/^commit/ {print $2}'; }
+PF1=$WORK/fs1; f2_db "$PF1"
+"$FORGE" lver-flip "$PF1" "$(last_commit "$PF1")"
+must_fail "log version 4 before the FORMAT_STEP" "$BIN" verify "$PF1"
+must_fail "log version 4 before the FORMAT_STEP" "$AUD" verify "$PF1"
+PF2=$WORK/fs2; f2_db "$PF2"
+IMDB_FORMAT2_TESTS=1 "$BIN" upgrade "$PF2" --format 2 >/dev/null
+"$BIN" sql "$PF2" --nosync -c "INSERT INTO t VALUES (2);" >/dev/null
+"$BIN" verify "$PF2" >/dev/null && "$AUD" verify "$PF2" >/dev/null || fail "the honest format-2 directory must verify"
+"$FORGE" lver-flip "$PF2" "$(last_commit "$PF2")"
+must_fail "log version 3 after the FORMAT_STEP" "$BIN" verify "$PF2"
+must_fail "log version 3 after the FORMAT_STEP" "$AUD" verify "$PF2"
+PF3=$WORK/fs3; f2_db "$PF3"
+IMDB_FORMAT2_TESTS=1 "$BIN" upgrade "$PF3" --format 2 >/dev/null
+"$FORGE" lver-flip "$PF3" "$(last_commit "$PF3")"
+must_fail "a FORMAT_STEP stands alone, to format 2, in a commit of log version 4" "$BIN" verify "$PF3"
+must_fail "a FORMAT_STEP stands alone, to format 2, in a log version 4 commit" "$AUD" verify "$PF3"
+PF4=$WORK/fs4; f2_db "$PF4"
+sed -i '1s/^imagedb-meta 5$/imagedb-meta 6/' "$PF4/META"
+must_fail "META says format 2" "$BIN" verify "$PF4"
+must_fail "META says format 2" "$AUD" verify "$PF4"
+echo "   FS1-FS4 each refused by the engine's open and by the auditor, in their rules' words"
+echo "== FS5-FS8: format 2's keys forged, each signed: ADD PRIMARY KEY over a live duplicate and over a live NULL, a DROP of a key"
+echo "   a FOREIGN KEY references, op 40 carrying its default name"
+f2_fresh() { IMDB_FORMAT2_TESTS=1 "$BIN" init "$1" --format 2 >/dev/null; }
+PF5=$WORK/fs5; f2_fresh "$PF5"
+IMDB_FORMAT2_TESTS=1 "$BIN" sql "$PF5" --nosync -c "CREATE TABLE g (a INT64, b TEXT); INSERT INTO g VALUES (1, 'x'), (1, 'y');" >/dev/null
+"$FORGE" index-lie "$PF5" pk-add-dup
+must_fail "is duplicated" "$BIN" verify "$PF5"
+must_fail "share a key" "$AUD" verify "$PF5"
+PF6=$WORK/fs6; f2_fresh "$PF6"
+IMDB_FORMAT2_TESTS=1 "$BIN" sql "$PF6" --nosync -c "CREATE TABLE g (a INT64, b TEXT); INSERT INTO g VALUES (NULL, 'x'), (2, 'y');" >/dev/null
+"$FORGE" index-lie "$PF6" pk-add-null
+must_fail "is NULL in a row" "$BIN" verify "$PF6"
+must_fail "a live row NULL in its key" "$AUD" verify "$PF6"
+PF7=$WORK/fs7; f2_fresh "$PF7"
+IMDB_FORMAT2_TESTS=1 "$BIN" sql "$PF7" --nosync -c "CREATE TABLE par (id INT64 PRIMARY KEY); CREATE TABLE ch (id INT64 PRIMARY KEY, p INT64 REFERENCES par (id)); INSERT INTO par VALUES (1); INSERT INTO ch VALUES (1, 1);" >/dev/null
+"$FORGE" index-lie "$PF7" pk-drop-referenced
+must_fail "because FOREIGN KEY" "$BIN" verify "$PF7"
+must_fail "which a live FOREIGN KEY references" "$AUD" verify "$PF7"
+PF8=$WORK/fs8; f2_fresh "$PF8"
+IMDB_FORMAT2_TESTS=1 "$BIN" sql "$PF8" --nosync -c "CREATE TABLE k0 (a INT64 PRIMARY KEY);" >/dev/null
+"$FORGE" index-lie "$PF8" keyname-default
+must_fail "or its default name" "$BIN" verify "$PF8"
+must_fail "twice, or its default" "$AUD" verify "$PF8"
+echo "   FS5-FS8 each refused by the engine's replay and by the auditor, in their rules' words"
+echo "== FS9: format 2's manifest 22 naming version 1's key otherwise than the log's op 40 (re-hashed)"
+PF9=$WORK/fs9; f2_fresh "$PF9"
+IMDB_FORMAT2_TESTS=1 "$BIN" sql "$PF9" --nosync -c "CREATE TABLE kq (a INT64, CONSTRAINT zkey9 PRIMARY KEY (a));" -c "INSERT INTO kq VALUES (1);" \
+  -c "CHECKPOINT;" >/dev/null
+"$BIN" verify "$PF9" >/dev/null && "$AUD" verify "$PF9" >/dev/null || fail "the honest format-2 directory must verify"
+"$FORGE" manifest-lie "$PF9" keyname
+must_fail "manifest schema of table kq differs from the log" "$BIN" verify "$PF9"
+must_fail "the manifest's key name differs from the log's" "$AUD" verify "$PF9"
+echo "   FS9 refused by VERIFY and by the auditor"
+
 echo "ALL REJECTION CHECKS PASSED"

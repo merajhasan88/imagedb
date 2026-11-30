@@ -1633,10 +1633,11 @@ int imdb_manifest_parse(const uint8_t *b, size_t len, imdb_manifest *m, imdb_err
     uint32_t ver = imdb_rd_u32(&r); /* 9 (F2a; 8 F1 stage 4's, 7 before): 6's tables and views, then the format design's
                                      * sections, all present (no reader for 2-8) */
     if (ver >= 2 && ver <= IMDB_MANIFEST_VERSION - 1) return old_manifest(ver, e);
-    if (ver > IMDB_MANIFEST_VERSION)
-        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "manifest version %u: written by a later imagedb, which format 1 "
-                         "(manifest %u) does not read", ver, IMDB_MANIFEST_VERSION);
-    if (ver != IMDB_MANIFEST_VERSION) return imdb_fail(e, IMDB_ERR_CORRUPT, "manifest: unsupported version");
+    if (ver > IMDB_MANIFEST_VERSION_F2)
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "manifest version %u: written by a later imagedb, which format 2 "
+                         "(manifests 21 and 22) does not read", ver);
+    if (ver != IMDB_MANIFEST_VERSION && ver != IMDB_MANIFEST_VERSION_F2) return imdb_fail(e, IMDB_ERR_CORRUPT, "manifest: unsupported version");
+    m->format = ver == IMDB_MANIFEST_VERSION_F2 ? 2 : 1;
     uint32_t nsec = imdb_rd_u32(&r); /* manifest 7: the sections after the header, every one (lake.h) */
     imdb_rd_copy(&r, m->db_id, 16);
     m->seq = imdb_rd_u64(&r);
@@ -1664,7 +1665,7 @@ int imdb_manifest_parse(const uint8_t *b, size_t len, imdb_manifest *m, imdb_err
         imdb_rd sr;
         imdb_rd_init(&sr, sb, sl);
         imdb_err e2 = {0};
-        if (imdb_schema_decode(&sr, &t->s, &e2) || imdb_rd_left(&sr) || t->s.id != i) goto bad;
+        if (imdb_schema_decode(&sr, &t->s, m->format, &e2) || imdb_rd_left(&sr) || t->s.id != i) goto bad;
         t->horizon = imdb_rd_u64(&r);
         t->live = imdb_rd_u64(&r);
         sp[1][0] = r.off;
@@ -1694,7 +1695,7 @@ int imdb_manifest_parse(const uint8_t *b, size_t len, imdb_manifest *m, imdb_err
             d->flags = imdb_rd_u8(&r);
             d->ncols = imdb_rd_u8(&r);
             for (uint8_t c = 0; c < d->ncols && c < IMDB_MAX_INDEX_COLS; c++) d->cols[c] = imdb_rd_u16(&r);
-            if (r.err || !imdb_index_def_ok(d, &t->s)) goto bad;
+            if (r.err || !imdb_index_def_ok(d, &t->s, m->format)) goto bad;
             if (k && strcmp(t->idx[k - 1].d.name, d->name) >= 0) goto bad; /* sorted, unique */
         }
         t->retention_us = imdb_rd_u64(&r);
@@ -1718,7 +1719,7 @@ int imdb_manifest_parse(const uint8_t *b, size_t len, imdb_manifest *m, imdb_err
             if (!b0) goto bad;
             imdb_rd r0;
             imdb_rd_init(&r0, b0, l0);
-            if (imdb_schema_decode(&r0, &s0, &e2) || imdb_rd_left(&r0) || s0.id != i) goto bad;
+            if (imdb_schema_decode(&r0, &s0, m->format, &e2) || imdb_rd_left(&r0) || s0.id != i) goto bad;
         }
         int hrc = imdb_hist_first(&t->hist, &s0, e);
         if (hrc) {
@@ -1771,7 +1772,7 @@ int imdb_manifest_parse(const uint8_t *b, size_t len, imdb_manifest *m, imdb_err
             memset(&o, 0, sizeof o);
             imdb_err ea = {0};
             imdb_sver next;
-            bool ok = !r.err && !imdb_alter_get(&r, &o, "manifest", &ea) && !r.err && at > last && at <= m->seq &&
+            bool ok = !r.err && !imdb_alter_get(&r, &o, m->format, "manifest", &ea) && !r.err && at > last && at <= m->seq &&
                       (!t->dropped_at || at < t->dropped_at) &&
                       !imdb_sver_next(&t->hist, &t->hist.vers[t->hist.nvers - 1], &o, &next, &ea);
             int prc = ok ? imdb_hist_prepare(&t->hist, &o, e) : IMDB_OK;
@@ -1789,6 +1790,19 @@ int imdb_manifest_parse(const uint8_t *b, size_t len, imdb_manifest *m, imdb_err
         sp[4][1] = r.off;
         if (r.err) goto bad;
         lkey_of(r.p, (const size_t(*)[2])sp, t->lkey);
+        if (m->format >= 2) { /* format 2: version 1's key name (0 the default: <table>_pkey), outside lkey's spans */
+            uint8_t kn = imdb_rd_u8(&r);
+            if (r.err || kn > IMDB_MAX_IDENT) goto bad;
+            if (kn) { /* op 40's: a name, of a keyed version 1, never its default (one encoding) */
+                const uint8_t *nb = imdb_rd_bytes(&r, kn);
+                char dn[IMDB_MAX_IDENT + 1];
+                if (!nb || !imdb_ident_valid((const char *)nb, kn) || !t->hist.nvers || !t->hist.vers[0].s.npk) goto bad;
+                memcpy(t->hist.kname0, nb, kn);
+                t->hist.kname0[kn] = 0;
+                imdb_key_default_name(t->hist.vers[0].s.name, dn);
+                if (!strcmp(dn, t->hist.kname0)) goto bad;
+            }
+        }
         t->changed = imdb_rd_u64(&r); /* F5c stage 2: changed at or after its last ALTER and its drop, at or before its commit */
         t->changed_us = imdb_rd_u64(&r);
         if (r.err || t->changed < last || t->changed > m->seq || (t->dropped_at && t->changed < t->dropped_at)) goto bad;
@@ -2408,7 +2422,8 @@ static int plan_build(imdb_db *db, uint8_t kind, uint32_t ctable, uint64_t purge
     }
     imdb_buf *mb = &p->manifest;
     imdb_buf_put(mb, kManMagic, 8);
-    imdb_buf_put_u32(mb, IMDB_MANIFEST_VERSION); /* lake.h: 6's tables and views, then the format design's sections */
+    imdb_buf_put_u32(mb, db->log_format >= 2 ? IMDB_MANIFEST_VERSION_F2 : IMDB_MANIFEST_VERSION); /* lake.h: 6's tables and views,
+                                                                                         * then the format design's sections */
     imdb_buf_put_u32(mb, IMDB_MAN_SECTIONS);
     imdb_buf_put(mb, db->db_id, 16);
     imdb_buf_put_u64(mb, seq);
@@ -2530,12 +2545,22 @@ static int plan_build(imdb_db *db, uint8_t kind, uint32_t ctable, uint64_t purge
                 fkw = v->afk;
                 o.fk = &fkw;
                 o.nfk = 1;
+            } else if (v->akind == IMDB_ALTER_ADD_PRIMARY_KEY) { /* format 2: its columns by position in key order, its name */
+                o.akn = v->s.npk;
+                for (int kq = 0; kq < v->s.npk; kq++) o.akp[kq] = v->pos[v->s.key[kq]];
+                snprintf(nm, sizeof nm, "%s", v->cname);
+                o.aname = nm;
             } /* DROP COLUMN, SET and DROP NOT NULL, DROP DEFAULT: the position alone */
             imdb_buf_put_u64(mb, v->since);
             if (imdb_alter_put(mb, &o)) rc = imdb_fail(e, IMDB_ERR_STATE, "lake: table %s's ALTER cannot be written", t->s.name);
         }
         if (rc) break;
         sp[4][1] = mb->len;
+        if (db->log_format >= 2) { /* format 2: version 1's key name (op 40), or 0: the default */
+            size_t kl = strlen(t->hist.kname0);
+            imdb_buf_put_u8(mb, (uint8_t)kl);
+            imdb_buf_put(mb, t->hist.kname0, kl);
+        }
         uint64_t changed = seq, changed_us = db->last_time; /* the time of the commit before: this one's last */
         if (have_old && !mb->err && ti < old.nt) {
             uint8_t lk[32];
@@ -3987,7 +4012,8 @@ static int load_table(imdb_db *db, int ofd, const imdb_manifest_tab *mt, uint32_
     bool cdefs = false; /* F2a: a CREATE's DEFAULTs, which version 1 alone (the table's own first) lacks */
     for (uint16_t p = 0; p < mt->hist.ntcol && !cdefs; p++)
         cdefs = mt->hist.tcol[p].added == 1 && (mt->hist.tcol[p].cclock || !mt->hist.tcol[p].cdef.null || mt->hist.tcol[p].gtext);
-    if ((mt->hist.nvers > 1 || cdefs || mt->hist.nchk0 || mt->hist.nfk0) && /* F2b-1: version 1's CHECKs, likewise; F2b-2: FKs */
+    if ((mt->hist.nvers > 1 || cdefs || mt->hist.nchk0 || mt->hist.nfk0 || mt->hist.kname0[0]) && /* F2b-1: version 1's CHECKs,
+                                                                    * likewise; F2b-2: FKs; format 2: its key's name */
         imdb_hist_copy(&t->hist, &mt->hist, e))
         return e->code; /* F1: s is its last version */
     if (mt->nseg) {
@@ -4151,9 +4177,9 @@ int imdb_lake_format_check(imdb_db *db, imdb_err *e)
         if (mg && imdb_later_magic(mg, 8, "IMDBMAN1"))
             rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "manifest: %.8s, written by a later imagedb, which format 1 does not "
                            "read", (const char *)mg);
-        else if (mg && !r.err && memcmp(mg, kManMagic, 8) == 0 && ver > IMDB_MANIFEST_VERSION)
-            rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "manifest version %u: written by a later imagedb, which format 1 "
-                           "(manifest %u) does not read", ver, IMDB_MANIFEST_VERSION);
+        else if (mg && !r.err && memcmp(mg, kManMagic, 8) == 0 && ver > IMDB_MANIFEST_VERSION_F2)
+            rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "manifest version %u: written by a later imagedb, which format 2 "
+                           "(manifests 21 and 22) does not read", ver);
         else if (mg && !r.err && memcmp(mg, kManMagic, 8) == 0 && ver >= 2 && ver <= IMDB_MANIFEST_VERSION - 1)
             rc = old_manifest(ver, e); /* 7: before F1 stage 4; 6: before slice 1 */
     }
@@ -4203,6 +4229,14 @@ int imdb_lake_load_snapshot(imdb_db *db, uint64_t *seq, bool *moved, imdb_err *e
                        (unsigned long long)S);
     if (!rc && (memcmp(m.prev, c.prev, 32) != 0 || memcmp(m.state, c.digest, 32) != 0))
         rc = imdb_fail(e, IMDB_ERR_STATE, "snapshot: manifest disagrees with commit %llu", (unsigned long long)S);
+    if (!rc && (m.format >= 2) != (c.lver == IMDB_LOG_VERSION_F2)) /* format 2: a manifest 22 exactly when its commit is a 4 */
+        rc = imdb_fail(e, IMDB_ERR_CORRUPT, "snapshot: manifest %u recorded by a commit of log version %u",
+                       m.format >= 2 ? 22u : 21u, (unsigned)c.lver);
+    if (!rc && m.format >= 2) { /* format 2: a manifest 22 says the log reached it at or below S; taken before the tables load
+                                * (a keyless table is format 2's), put back by imdb_reset_state if the snapshot is not used */
+        db->log_format = 2;
+        if (db->format < 2) db->format = 2;
+    }
     if (!rc && !all_zero(m.prev_manifest, 32)) rc = read_obj(ofd, m.prev_manifest, ".man", &pb, &pl, e);
     db->mem_floor = imdb_window_floor(db, S); /* stage 3b: the store takes no row ended at or before it */
     db->segcache.snap_seq = S; /* a segment the open read again: its vector's ends are bounded by S (db->seq is 0) */

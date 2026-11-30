@@ -587,7 +587,7 @@ static void t_def_codec(void)
         imdb_rd_init(&rd, ab.p, ab.len);
         imdb_op g;
         memset(&g, 0, sizeof g);
-        OK(imdb_alter_get(&rd, &g, "test", E));
+        OK(imdb_alter_get(&rd, &g, 1, "test", E));
         CHECK(!rd.err && !imdb_rd_left(&rd) && g.akind == alt[k]->akind && g.aclock == alt[k]->aclock);
         if (k == 1) CHECK(!g.adef.null && g.adef.i == 20520 && g.acol.type == IMDB_T_DATE);
         imdb_free(g.aname);

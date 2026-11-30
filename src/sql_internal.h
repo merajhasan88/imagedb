@@ -313,6 +313,7 @@ typedef struct sql_stmt {
     uint8_t alter_kind;                         /* ST_ALTER_TABLE (F1): IMDB_ALTER_*; ADD: schema.cols[0] the column (SET TYPE:
                                                    its new type); the other kinds but RENAME TO: alter_old the column */
     char alter_old[IMDB_MAX_IDENT + 1], alter_new[IMDB_MAX_IDENT + 1]; /* RENAME COLUMN old TO new; RENAME TO new */
+    char pk_cname[IMDB_MAX_IDENT + 1];          /* format 2: CREATE TABLE's CONSTRAINT name PRIMARY KEY (...) (op 40); "" none */
     sql_lit alter_def;                          /* ADD and SET DEFAULT: the DEFAULT, when has_alter_def (a literal) */
     uint8_t alter_clock;                        /* F2a: ADD's or SET DEFAULT's clock kind (IMDB_DEFK_*) instead, or 0 */
     sql_lit cdef[IMDB_MAX_COLS];                /* F2a: CREATE TABLE: column c's DEFAULT, a literal when cdef_kind[c] is VALUE */

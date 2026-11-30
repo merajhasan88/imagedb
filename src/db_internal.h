@@ -60,6 +60,11 @@ const imdb_sver *imdb_sver_at(const imdb_table *t, uint64_t at);
 int imdb_alter_check(imdb_db *db, imdb_table *t, const imdb_op *o, imdb_err *e);
 int imdb_alter_prepare(imdb_table *t, imdb_op *o, imdb_err *e);
 void imdb_alter_install(imdb_table *t, const imdb_op *o, uint64_t seq);
+/* format 2: a PRIMARY KEY's name (the last ADD PRIMARY KEY's, else PostgreSQL's default <table>_pkey from version 1), and the
+ * default's rule */
+bool imdb_key_name(const imdb_table *t, char out[IMDB_MAX_IDENT + 1]);
+uint64_t imdb_key_since(const imdb_table *t); /* format 2: the key's first commit (0: the CREATE's) */
+void imdb_key_default_name(const char *table, char out[IMDB_MAX_IDENT + 1]);
 /* F1: the version op 22 makes of cur by the rules a schema and its positions decide (its since, hash and ALTER fields
  * the caller's), and with h the history's too (DROP DEFAULT wants a default to drop); VERIFY's batch passes no h. A
  * manifest's history is these rules alone: the catalog's (views, indexes, live rows) are imdb_alter_check's */

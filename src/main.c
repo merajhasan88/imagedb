@@ -762,9 +762,10 @@ static void print_info(imdb_db *db)
         printf("erasures   it holds what %zu erasures removed, through commit %llu (restored with --accept-erased)\n", nd,
                (unsigned long long)ld);
     else if (dr) printf("erasures   its ERASE_DEBT is paid: it has applied them since (remove the file)\n");
-    printf("format     %u (META 5, log version %u, manifest %u: README, Format stability)\n", IMDB_FORMAT,
-           (unsigned)IMDB_LOG_VERSION,
-           (unsigned)IMDB_MANIFEST_VERSION);
+    printf("format     %u (META %u, log version %u, manifest %u: README, Format stability)\n", (unsigned)db->format,
+           db->format == 2 ? 6u : 5u,
+           db->format == 2 ? (unsigned)IMDB_LOG_VERSION_F2 : (unsigned)IMDB_LOG_VERSION,
+           db->format == 2 ? (unsigned)IMDB_MANIFEST_VERSION_F2 : (unsigned)IMDB_MANIFEST_VERSION);
     printf("algorithm  digest_alg %u (LtHash16 by ChaCha20, the digest a tree of SHA-256)\n", (unsigned)db->meta.digest_alg);
     imdb_hex(db->writer_pk, IMDB_PUBKEY_LEN, hex);
     printf("writer     epoch %u, key %s%s\n", imdb_current_epoch(db), hex, db->meta.has_root ? " (a root key may promote)" : "");
@@ -1015,10 +1016,15 @@ int main(int argc, char **argv)
     }
     if (strcmp(cmd, "init") == 0 && argc >= 3 && argc % 2 == 1) {
         uint8_t root[IMDB_PUBKEY_LEN];
-        const char *rk = NULL;
+        const char *rk = NULL, *fmt = NULL;
         for (int i = 3; i + 1 < argc; i += 2) {
             if (strcmp(argv[i], "--root") == 0 && !rk) rk = argv[i + 1];
+            else if (strcmp(argv[i], "--format") == 0 && !fmt) fmt = argv[i + 1]; /* format 2: its step the first commit */
             else return usage();
+        }
+        if (fmt && strcmp(fmt, "1") && strcmp(fmt, "2")) {
+            fprintf(stderr, "imagedb: init: --format is 1 or 2\n");
+            return 2;
         }
         if (rk && (strlen(rk) != 2 * IMDB_PUBKEY_LEN || !imdb_unhex(rk, 2 * IMDB_PUBKEY_LEN, root, IMDB_PUBKEY_LEN))) {
             fprintf(stderr, "imagedb: init: the root key is 64 hex digits (imagedb root-key FILE prints it)\n");
@@ -1027,6 +1033,20 @@ int main(int argc, char **argv)
         if (imdb_init_primary(argv[2], rk ? root : NULL, &e)) {
             print_err("init", &e);
             return 1;
+        }
+        if (fmt && !strcmp(fmt, "2")) { /* format 2 (docs/format-2-step.md): the FORMAT_STEP as commit 1, then META 6 */
+            imdb_open_opts o = {.sync = 1};
+            imdb_db *db = NULL;
+            int rc = imdb_open(argv[2], &o, &db, &e);
+            if (!rc) rc = imdb_upgrade(db, 2, &e);
+            bool meta6 = !rc && db->meta.format == 2;
+            if (db && imdb_close(db) != IMDB_OK && !rc) rc = IMDB_ERR_IO;
+            if (rc || !meta6) {
+                print_err("init", &e);
+                fprintf(stderr, "imagedb: init: %s is initialized at format 1; the step to format 2 did not complete (open it "
+                        "writable, or imagedb upgrade %s --format 2)\n", argv[2], argv[2]);
+                return 1;
+            }
         }
         printf("initialized primary %s%s\n", argv[2], rk ? " (promotions certified by that root key)" : "");
         return 0;
@@ -1400,6 +1420,31 @@ int main(int argc, char **argv)
         }
         imdb_close(db);
         return rc ? 1 : 0;
+    }
+    if (strcmp(cmd, "upgrade") == 0 && argc == 5 && strcmp(argv[3], "--format") == 0) { /* format 2 (docs/format-2-step.md) */
+        char *end = NULL;
+        unsigned long to = strtoul(argv[4], &end, 10);
+        if (!end || *end || !to) return usage();
+        imdb_db *db = open_anchored(argv[2], false, 1, NULL, false, false);
+        if (!db) return 1;
+        if (imdb_upgrade(db, (uint32_t)to, &e)) {
+            print_err("upgrade", &e);
+            imdb_close(db);
+            return 1;
+        }
+        bool meta_left = db->meta.format != 2 || strstr(db->warning, "META could not be rewritten") != NULL;
+        if (db->warning[0]) fprintf(stderr, "warning: %s\n", db->warning);
+        if (meta_left) { /* committed, META not rewritten: never reported as done (the next writable open finishes it) */
+            imdb_close(db);
+            fprintf(stderr, "upgrade: format 2 is committed, but META is not rewritten yet: open the copy writable to finish\n");
+            return 1;
+        }
+        if (imdb_close(db) != IMDB_OK) { /* the close's syncs are what the step promised (the 11-18 review's rule) */
+            fprintf(stderr, "upgrade: the close failed: format 2 is committed; reopen to finish\n");
+            return 1;
+        }
+        printf("format     2 (META 6): this copy is format 2; a format-1 imagedb no longer opens it\n");
+        return 0;
     }
     if (strcmp(cmd, "recover") == 0 && argc >= 3) {
         bool apply = false;

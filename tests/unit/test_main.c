@@ -146,6 +146,8 @@ int main(int argc, char **argv)
         {"e4", e4_tests, &e4_ntests},          /* E4: the catalog views */
         {"trunc", trunc_tests, &trunc_ntests}, /* s94: TRUNCATE */
         {"pgsyn", pgsyn_tests, &pgsyn_ntests}, /* s97: PostgreSQL's syntax its clients send */
+        {"format2", format2_tests, &format2_ntests}, /* format 2: the step (docs/format-2-step.md) */
+        {"keyless", keyless_tests, &keyless_ntests}, /* format 2, slice 2: keyless tables */
         {"describe", describe_tests, &describe_ntests}, /* N2a: imdb_describe */
         {"pgfe", pgfe_tests, &pgfe_ntests}, /* N2a slice 1: PostgreSQL's protocol 3.0 */
         {"pq", pq_tests, &pq_ntests},          /* F5: the canonical Parquet subset's codec */

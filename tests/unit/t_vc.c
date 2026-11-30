@@ -110,12 +110,12 @@ static void t_vc_types(void)
         imdb_rd r;
         imdb_rd_init(&r, b.p, b.len);
         imdb_schema back;
-        CHECK(imdb_schema_decode(&r, &back, &e) == 0 && back.cols[2].vlen == 300 && back.cols[2].precision == 0 &&
+        CHECK(imdb_schema_decode(&r, &back, 1, &e) == 0 && back.cols[2].vlen == 300 && back.cols[2].precision == 0 &&
               back.cols[2].scale == 0 && back.cols[4].vlen == 65535);
         imdb_buf_free(&b);
         imdb_schema bad = t->s; /* in memory a TEXT's precision and scale stay 0, a non-TEXT has no length */
         bad.cols[2].scale = 1;
-        CHECK(imdb_schema_check(&bad, &e) != 0);
+        CHECK(imdb_schema_check(&bad, 1, &e) != 0);
     }
     done(db);
 }

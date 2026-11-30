@@ -729,6 +729,7 @@ int imdb_promote(const char *dir, const uint8_t root_seed[IMDB_SEED_LEN], const 
         c.time_us = imdb_now_us();
         if (c.time_us <= db->last_time) c.time_us = db->last_time + 1;
         memcpy(c.prev, db->head, 32);
+        c.lver = db->log_format >= 2 ? IMDB_LOG_VERSION_F2 : IMDB_LOG_VERSION; /* format 2: a promotion in a format-2 copy is 4 */
         c.ops = &op;
         c.nops = 1;
         imdb_state_digest(db, NULL, c.digest);

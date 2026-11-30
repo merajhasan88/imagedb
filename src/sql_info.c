@@ -247,9 +247,23 @@ static int names_make(imdb_db *db, uint64_t snap, ib *b)
  * no two rows of a view name one constraint or index alike */
 static void key_name(const ib *b, const imdb_table *t, char *out, size_t n)
 {
+    if (imdb_key_since(t) || t->hist.kname0[0]) { /* format 2: a key an ADD PRIMARY KEY made carries its name, and a CREATE's
+                                                 * named one (op 40): PostgreSQL's fixed one */
+        char kn[IMDB_MAX_IDENT + 1];
+        if (imdb_key_name(t, kn)) {
+            snprintf(out, n, "%s", kn);
+            return;
+        }
+    }
+    /* the table's name cut so that the whole holds in 63 bytes, PostgreSQL's ChooseRelationName (makeObjectName): t_pkey,
+     * then t_pkey1, ... each cut for its own label (f2probe's TASK1 b3: a 63-byte name's had shown 68 bytes) */
+    size_t tn = strlen(t->s.name);
     for (unsigned k = 0;; k++) {
-        if (k) snprintf(out, n, "%s_pkey%u", t->s.name, k);
-        else snprintf(out, n, "%s_pkey", t->s.name);
+        char label[16];
+        if (k) snprintf(label, sizeof label, "pkey%u", k);
+        else snprintf(label, sizeof label, "pkey");
+        size_t room = IMDB_MAX_IDENT - 1 - strlen(label);
+        snprintf(out, n, "%.*s_%s", (int)(tn < room ? tn : room), t->s.name, label);
         const char *key = out;
         bool taken = b->nnames && bsearch(&key, b->names, b->nnames, sizeof *b->names, name_cmp);
         for (uint16_t c = 0; !taken && c < t->hist.nchk; c++) taken = !strcmp(t->hist.chk[c].name, out);

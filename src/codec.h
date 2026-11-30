@@ -180,9 +180,11 @@ bool imdb_ident_valid(const char *s, size_t n);
 bool imdb_ident_fold(const char *s, size_t n, char out[IMDB_MAX_IDENT + 1]);
 
 /* ---- schema --------------------------------------------------------- */
-int imdb_schema_check(const imdb_schema *s, imdb_err *e);
+/* format: the container's (docs/format-2-step.md): 1 a key of 1..8 columns; 2 (a log-version-4 commit, a manifest 22, a
+ * format-2 copy's CREATE) of 0..8, an empty key list a table without a PRIMARY KEY. The encoding is the same in both. */
+int imdb_schema_check(const imdb_schema *s, int format, imdb_err *e);
 void imdb_schema_encode(const imdb_schema *s, imdb_buf *b);
-int imdb_schema_decode(imdb_rd *r, imdb_schema *s, imdb_err *e);
+int imdb_schema_decode(imdb_rd *r, imdb_schema *s, int format, imdb_err *e);
 /* F4: the primary key's one encoding (design.md §3, the format design's section 6), of its npk values kv in key order
  * (none NULL, each its column's type): INT64, DECIMAL and TIMESTAMP 8 bytes big-endian with the sign bit flipped, BOOL
  * one byte, TEXT its bytes with 0x00 written 0x00 0xFF and ended 0x00 0x00; memcmp order is the tuple's order.

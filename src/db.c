@@ -44,7 +44,8 @@ static int write_meta(int dirfd, const imdb_identity *id, bool replica, imdb_err
     if (id->has_root) imdb_hex(id->root, IMDB_PUBKEY_LEN, rhex);
     if (id->digest_alg != IMDB_DIGEST_ALG_LTHASH16_TREE)
         return imdb_fail(e, IMDB_ERR_STATE, "META: no digest algorithm to record");
-    int n = snprintf(buf, sizeof buf, "imagedb-meta 5\ndb_id %s\nrole %s\nwriter %s\n%s%s%sdigest %u\n", hex,
+    int n = snprintf(buf, sizeof buf, "imagedb-meta %u\ndb_id %s\nrole %s\nwriter %s\n%s%s%sdigest %u\n",
+                     id->format == 2 ? 6u : 5u, hex, /* format 2: META 6 (docs/format-2-step.md) */
                      replica ? "replica" : "primary", whex, id->has_root ? "root " : "", rhex, id->has_root ? "\n" : "",
                      (unsigned)id->digest_alg);
     return imdb_write_file_atomic(dirfd, META_NAME, buf, (size_t)n, 0600, e);
@@ -87,16 +88,18 @@ static int read_meta(int dirfd, imdb_identity *id, bool *replica, imdb_err *e)
     if (imdb_read_file_at(dirfd, META_NAME, &p, &n, 4096, e)) return e->code;
     /* strict, fixed layout; 5 only: versions 1 to 4 are earlier formats (5: the retention's, 2026-10-29), and no
      * reader is kept for them before the format freeze */
-    static const char old[] = "imagedb-meta ", a5[] = "imagedb-meta 5\ndb_id ";
+    static const char old[] = "imagedb-meta ", a5[] = "imagedb-meta 5\ndb_id ", a6[] = "imagedb-meta 6\ndb_id ";
     const char *s = (const char *)p;
     int rc = IMDB_OK;
     size_t idend = sizeof a5 - 1 + 32;
-    bool v5 = n >= sizeof a5 - 1 && memcmp(s, a5, sizeof a5 - 1) == 0;
+    bool v6 = n >= sizeof a6 - 1 && memcmp(s, a6, sizeof a6 - 1) == 0; /* format 2 (docs/format-2-step.md) */
+    bool v5 = v6 || (n >= sizeof a5 - 1 && memcmp(s, a5, sizeof a5 - 1) == 0);
+    id->format = v6 ? 2 : 1;
     unsigned long later = 0;
-    if (imdb_later_text(p, n, old, 5, &later)) { /* a later imagedb's (format 1 opens META 5): refused by name */
+    if (imdb_later_text(p, n, old, 6, &later)) { /* a later imagedb's (format 2 opens META 5 and 6): refused by name */
         imdb_free(p);
-        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "META: imagedb-meta %lu: made by a later imagedb, which format 1 "
-                         "(META 5) does not open", later);
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "META: imagedb-meta %lu: made by a later imagedb, which format 2 "
+                         "(META 5 and 6) does not open", later);
     }
     if (!v5 && n > sizeof old && memcmp(s, old, sizeof old - 1) == 0 && s[sizeof old - 1] >= '1' &&
         s[sizeof old - 1] <= '4' && s[sizeof old] == '\n') {
@@ -260,7 +263,10 @@ static int init_dir(const char *path, bool replica, const imdb_identity *id, con
         rc = imdb_fail(e, IMDB_ERR_IO, "mkdir pins: %s", strerror(errno));
         goto out;
     }
-    if ((rc = write_meta(dirfd, id, replica, e))) goto out;
+    imdb_identity mid = *id; /* format 2: a replica begins at format 1, whatever its primary's: it reaches 2 by the FORMAT_STEP
+                              * it applies or the manifest 22 it is seeded from (META 6 before either the open refuses) */
+    if (replica) mid.format = 1;
+    if ((rc = write_meta(dirfd, &mid, replica, e))) goto out;
     imdb_durable w = {.seq = 0, .synced = true}; /* nothing to ship, nothing acknowledged */
     imdb_genesis_hash(id->db_id, w.head);
     uint8_t wb[IMDB_DURABLE_LEN];
@@ -581,7 +587,14 @@ int imdb_table_new(imdb_db *db, const imdb_schema *s, imdb_err *e)
 {
     if (db->nt >= IMDB_MAX_TABLES) return imdb_fail(e, IMDB_ERR_LIMIT, "too many tables");
     if (s->id != db->nt) return imdb_fail(e, IMDB_ERR_CORRUPT, "table id %u out of sequence", s->id);
-    if (imdb_schema_check(s, e)) return e->code;
+    if (!s->npk && db->log_format < 2) { /* format 2, slice 2: a keyless table is format 2's (docs/format-2-step.md); the hint
+                                          * names the upgrade only once it is reachable (IMDB_FORMAT2_TESTS until slice 3) */
+        const char *t2 = getenv("IMDB_FORMAT2_TESTS");
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "table %s needs a PRIMARY KEY in format 1 (%s)", s->name,
+                         t2 && !strcmp(t2, "1") ? "a table without one is format 2's: imagedb upgrade DIR --format 2"
+                                              : "a table without one comes with format 2, not yet released");
+    }
+    if (imdb_schema_check(s, db->log_format, e)) return e->code;
     if (imdb_table_by_name(db, s->name)) return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_TABLE, "table %s already exists", s->name);
     imdb_table **nt = imdb_realloc_array(db->t, db->nt, db->nt + 1, sizeof *nt, e);
     if (!nt) return e->code;
@@ -614,6 +627,7 @@ static void ver_free(imdb_table *t);
 void imdb_table_free(imdb_table *t)
 {
     if (!t) return;
+    if (t->pk_next_on) imdb_hmap_free(&t->pk_next); /* format 2: a rolled-back ADD or DROP PRIMARY KEY's staged map */
     imdb_lake_table_free(t);
     imdb_buf_wipe_free(&t->arena);
     imdb_hmap_free(&t->pk);
@@ -1031,6 +1045,9 @@ int imdb_version_key(imdb_table *t, uint64_t vid, int col, imdb_value *out)
 int imdb_pkey_make(const imdb_schema *s, imdb_pkey *k, imdb_err *e)
 {
     k->heap = NULL;
+    if (!s->npk) /* format 2, slice 2: a keyless table has no key, so none is made (every caller skips or refuses: the
+                  * checked builds stop on an unguarded one) */
+        return imdb_fail(e, IMDB_ERR_STATE, "a table without a PRIMARY KEY has no key");
     if (s->npk == 1) {
         k->v = k->kv[0];
         return IMDB_OK;
@@ -1126,6 +1143,13 @@ static void unique_unlink_newest(imdb_table *t, imdb_index *ix, uint64_t vid);
 static int index_key_subject(imdb_table *t, uint64_t vid, imdb_undo *u, imdb_err *e)
 {
     imdb_version *v = imdb_vh(t, vid);
+    uint64_t ks = t->s.npk ? imdb_key_since(t) : 0;
+    if (!t->s.npk || (ks && v->end != IMDB_LIVE && v->end <= ks)) { /* format 2: a keyless table, no key map (its versions
+                * linked by their ops' old vids); and a version ended before the key's ADD never in it, whichever builder runs (the
+                * prepare's, a reindex, the open's load): it is never looked up, and kept out it keeps ev_pk's chain invariant */
+        v->pk_prev = IMDB_NONE;
+        if (u) u->prev_head = IMDB_NONE;
+    } else {
     imdb_pkey key;
     if (imdb_version_pkey(t, vid, &key)) return imdb_fail(e, IMDB_ERR_STATE, "index: key unavailable");
     uint64_t *head = imdb_hmap_get(&t->pk, &key.v);
@@ -1135,6 +1159,7 @@ static int index_key_subject(imdb_table *t, uint64_t vid, imdb_undo *u, imdb_err
     int prc = imdb_hmap_put(&t->pk, &key.v, vid, e);
     imdb_pkey_done(&key);
     if (prc) return e->code;
+    }
     if (u) {
         u->subj_list = UINT32_MAX;
         u->subj_created = false;
@@ -2006,6 +2031,13 @@ int imdb_lookup_pk_at(imdb_db *db, imdb_table *t, const imdb_value *kv, uint64_t
                       imdb_err *e)
 {
     *vid = IMDB_NONE;
+    if (!t->s.npk) { /* format 2, slice 2: a keyless table has no key to look up; every caller guards (keyless-design 2) */
+#ifdef IMDB_STORE_CHECKS
+        fprintf(stderr, "imagedb: imdb_lookup_pk_at on keyless table %s\n", t->s.name);
+        abort();
+#endif
+        return imdb_fail(e, IMDB_ERR_STATE, "table %s has no PRIMARY KEY to look a row up by", t->s.name);
+    }
     imdb_pkey k;
     for (int c = 0; c < t->s.npk; c++) { /* a key's columns are NOT NULL: another value names no row */
         const imdb_column *col = &t->s.cols[t->s.key[c]];
@@ -2113,9 +2145,9 @@ imdb_op *imdb_tx_push(imdb_db *db, imdb_err *e) { return tx_push(db, e); }
 
 /* Row bytes the pending commit may still take. The bound keeps every admitted commit
  * inside one frame: an UPDATE, the largest op, adds 85 header and 21 payload bytes. */
-_Static_assert(IMDB_FORMAT == 1 && IMDB_LOG_VERSION == 3 && IMDB_TSEG_VERSION == 1 && IMDB_OP_FORMAT1_LAST == 37 &&
-                   IMDB_MANIFEST_VERSION == 21 && IMDB_DIGEST_ALG_LTHASH16_TREE == 2,
-               "format 1's versions (docs/format-1.md): a change to one is a format step, with IMDB_FORMAT's");
+_Static_assert(IMDB_FORMAT == 2 && IMDB_LOG_VERSION == 3 && IMDB_TSEG_VERSION == 1 && IMDB_OP_FORMAT1_LAST == 37 &&
+                   IMDB_OP_FORMAT2_LAST == 40 && IMDB_MANIFEST_VERSION == 21 && IMDB_DIGEST_ALG_LTHASH16_TREE == 2,
+               "format 1's and 2's versions (docs/format-1.md, docs/format-2-step.md): a change to one is a format step");
 _Static_assert((uint64_t)IMDB_MAX_TXN_BYTES + (uint64_t)IMDB_MAX_OPS_PER_COMMIT * (85 + 21) + (1u << 20) <=
                    IMDB_MAX_FRAME,
                "a transaction at its limits must fit one log frame");
@@ -2405,6 +2437,33 @@ int imdb_create_table_fks(imdb_db *db, uint32_t table, const imdb_fk *f, uint16_
     return imdb_hist_create_fks(&db->t[table]->hist, own, n, e);
 }
 
+/* format 2: a CREATE's key named other than its default (op 40), last after the CREATE's ops; in a format-1 copy the name is
+ * not kept (D40 #28: format 1 has no place for it), and its default is no op (one encoding) */
+int imdb_create_table_key_name(imdb_db *db, uint32_t table, const char *name, imdb_err *e)
+{
+    imdb_table *t = table < db->nt ? db->t[table] : NULL;
+    char dn[IMDB_MAX_IDENT + 1];
+    if (!t || !t->s.npk || !name || !name[0] || db->log_format < 2) return IMDB_OK;
+    imdb_key_default_name(t->s.name, dn);
+    if (!strcmp(dn, name)) return IMDB_OK;
+    uint8_t last = db->ntx ? db->tx[db->ntx - 1].code : 0;
+    if (!db->ntx || db->tx[db->ntx - 1].table != table ||
+        (last != IMDB_OP_SET_RETENTION && last != IMDB_OP_COLUMN_DEFAULTS && last != IMDB_OP_TABLE_CHECKS && last != IMDB_OP_TABLE_FKS))
+        return imdb_fail(e, IMDB_ERR_STATE, "a CREATE's key name follows it at once");
+    char *own = imdb_alloc(IMDB_MAX_IDENT + 1, e);
+    imdb_op *op = own ? tx_push(db, e) : NULL;
+    if (!op) {
+        imdb_free(own);
+        return e->code;
+    }
+    snprintf(own, IMDB_MAX_IDENT + 1, "%s", name);
+    op->code = IMDB_OP_TABLE_KEY_NAME;
+    op->table = table;
+    op->aname = own;
+    snprintf(t->hist.kname0, sizeof t->hist.kname0, "%s", name);
+    return IMDB_OK;
+}
+
 int imdb_set_retention(imdb_db *db, imdb_table *t, uint64_t retention_us, imdb_err *e)
 {
     if (!db->in_txn) return imdb_fail(e, IMDB_ERR_STATE, "no transaction");
@@ -2455,8 +2514,9 @@ int imdb_sver_next(const imdb_schema_hist *h, const imdb_sver *cur, const imdb_o
     imdb_schema *s = &out->s;
     int c = -1; /* the column the position names: every kind but ADD and RENAME TO names one, live */
     if (o->akind != IMDB_ALTER_ADD_COLUMN && o->akind != IMDB_ALTER_RENAME_TABLE && o->akind != IMDB_ALTER_ADD_CHECK &&
-        o->akind != IMDB_ALTER_DROP_CHECK && o->akind != IMDB_ALTER_ADD_FK &&
-        o->akind != IMDB_ALTER_DROP_FK) { /* F2b-1, F2b-2: a constraint names no position */
+        o->akind != IMDB_ALTER_DROP_CHECK && o->akind != IMDB_ALTER_ADD_FK && o->akind != IMDB_ALTER_DROP_FK &&
+        o->akind != IMDB_ALTER_ADD_PRIMARY_KEY && o->akind != IMDB_ALTER_DROP_PRIMARY_KEY) { /* F2b-1, F2b-2, format 2: a
+                                                                                          * constraint names no position */
         if (o->apos >= cur->npos || cur->at[o->apos] < 0) return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_COLUMN, "no such column");
         c = cur->at[o->apos];
     }
@@ -2575,6 +2635,33 @@ int imdb_sver_next(const imdb_schema_hist *h, const imdb_sver *cur, const imdb_o
         if (!o->aname || (h && imdb_hist_fk(h, o->aname) < 0))
             return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_OBJECT, "constraint %s of table %s does not exist", o->aname ? o->aname : "?", cur->s.name);
         return IMDB_OK;
+    case IMDB_ALTER_ADD_PRIMARY_KEY: { /* format 2: a keyless table's key, its columns NOT NULL in the same version (PostgreSQL's;
+                                       * every live row's values present and unique: imdb_alter_check's, with the rows) */
+        if (cur->s.npk)
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_INVALID_TABLE_DEFINITION, "multiple primary keys for table \"%s\" are "
+                               "not allowed", cur->s.name);
+        if (!o->akn || o->akn > IMDB_MAX_KEY_COLS || !o->aname)
+            return imdb_fail(e, IMDB_ERR_INVALID, "ADD PRIMARY KEY: 1 to %u columns and a name", IMDB_MAX_KEY_COLS);
+        for (uint8_t k = 0; k < o->akn; k++) {
+            if (o->akp[k] >= cur->npos || cur->at[o->akp[k]] < 0)
+                return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_COLUMN, "ADD PRIMARY KEY of a column table %s does not "
+                                   "have", cur->s.name);
+            int kc = cur->at[o->akp[k]];
+            s->cols[kc].flags = (uint8_t)((s->cols[kc].flags | IMDB_COL_PK) & ~IMDB_COL_NULLABLE);
+            s->key[k] = (uint16_t)kc;
+        }
+        s->npk = o->akn;
+        snprintf(out->cname, sizeof out->cname, "%s", o->aname);
+        imdb_err e2 = {0};
+        if (imdb_schema_check(s, 2, &e2)) return imdb_fail_from(e, &e2, "ADD PRIMARY KEY: %s", e2.msg);
+        return IMDB_OK;
+    }
+    case IMDB_ALTER_DROP_PRIMARY_KEY: /* format 2: the table keyless after, its columns NOT NULL still (PostgreSQL's) */
+        if (!cur->s.npk) return imdb_fail(e, IMDB_ERR_INVALID, "table %s has no PRIMARY KEY", cur->s.name);
+        for (int k = 0; k < s->npk; k++) s->cols[s->key[k]].flags &= (uint8_t)~IMDB_COL_PK;
+        memset(s->key, 0, sizeof s->key);
+        s->npk = 0;
+        return IMDB_OK;
     case IMDB_ALTER_SET_TYPE:
         if (col->type == IMDB_T_DECIMAL && o->acol.type == IMDB_T_DECIMAL && o->acol.scale == col->scale &&
             o->acol.precision > col->precision && imdb_dec_wide(o->acol.precision) != imdb_dec_wide(col->precision))
@@ -2610,6 +2697,45 @@ static int alter_not_null_check(imdb_table *t, int c, imdb_err *e)
     return IMDB_OK;
 }
 
+/* format 2: ADD PRIMARY KEY's rule over every live row, in its new schema s (key columns NOT NULL, checked first): no two
+ * live rows hold one key (PostgreSQL's 23505; no value in the message, imagedb's rule). A map of the keys' encodings, as
+ * the key map makes them, its size the live rows' */
+static int alter_pk_unique_check(imdb_table *t, const imdb_schema *s, const char *kname, imdb_err *e)
+{
+    imdb_hmap m;
+    if (imdb_hmap_init(&m, IMDB_HKEY_BYTES, e)) return e->code;
+    int rc = IMDB_OK;
+    for (uint64_t vid = imdb_v_next(t, 0); vid < t->nver && !rc; vid = imdb_v_next(t, vid + 1)) {
+        const imdb_version *v = imdb_vh(t, vid);
+        if (v->end != IMDB_LIVE || (v->flags & (IMDB_V_STUB | IMDB_V_PURGED))) continue;
+        imdb_value kv[IMDB_MAX_KEY_COLS];
+        for (int k = 0; k < s->npk && !rc; k++)
+            if ((rc = imdb_version_key(t, vid, s->key[k], &kv[k])))
+                rc = imdb_fail(e, rc, "ADD PRIMARY KEY: a row of table %s could not be read", t->s.name);
+        if (rc) break;
+        size_t n = imdb_key_len(s, kv);
+        uint8_t *p = imdb_alloc(n ? n : 1, e);
+        if (!p) {
+            rc = e->code;
+            break;
+        }
+        imdb_key_write(s, kv, p);
+        imdb_value k;
+        memset(&k, 0, sizeof k);
+        k.s = p;
+        k.len = (uint32_t)n;
+        if (imdb_hmap_get(&m, &k))
+            rc = imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_UNIQUE_VIOLATION, "could not create unique index \"%s\": a key of "
+                             "table %s is duplicated", kname, t->s.name);
+        else
+            rc = imdb_hmap_put(&m, &k, vid, e);
+        imdb_wipe(p, n);
+        imdb_free(p);
+    }
+    imdb_hmap_free(&m);
+    return rc;
+}
+
 int imdb_alter_check(imdb_db *db, imdb_table *t, const imdb_op *o, imdb_err *e)
 {
     if (t->dropped_at) return imdb_fail(e, IMDB_ERR_NOTFOUND, "table %s was dropped", t->s.name);
@@ -2619,6 +2745,22 @@ int imdb_alter_check(imdb_db *db, imdb_table *t, const imdb_op *o, imdb_err *e)
     const imdb_sver *cur = &t->hist.vers[t->hist.nvers - 1];
     imdb_sver nx;
     if (imdb_sver_next(&t->hist, cur, o, &nx, e)) return e->code; /* the schema's and the history's rules */
+    if (o->akind == IMDB_ALTER_ADD_PRIMARY_KEY || o->akind == IMDB_ALTER_DROP_PRIMARY_KEY) { /* format 2: the key's rules */
+        if (db->log_format < 2)
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "ALTER TABLE %s %s PRIMARY KEY: format 2's", t->s.name,
+                             o->akind == IMDB_ALTER_ADD_PRIMARY_KEY ? "ADD" : "DROP");
+        if (o->akind == IMDB_ALTER_ADD_PRIMARY_KEY) {
+            for (int k = 0; k < nx.s.npk; k++) /* every live row's value present, then unique */
+                if (!(t->s.cols[nx.s.key[k]].flags & IMDB_COL_NULLABLE) ? 0 : alter_not_null_check(t, nx.s.key[k], e))
+                    return e->code;
+            if (alter_pk_unique_check(t, &nx.s, o->aname, e)) return e->code;
+        } else {
+            const char *which = NULL; /* PostgreSQL's 2BP01 without CASCADE (imagedb takes none here) */
+            if (imdb_fk_referenced(db, t->s.id, &which))
+                return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "cannot drop the PRIMARY KEY of table %s "
+                                   "because FOREIGN KEY %s depends on it", t->s.name, which ? which : "?");
+        }
+    }
     if (o->akind == IMDB_ALTER_ADD_COLUMN && o->acol.type == IMDB_T_ENUM && !o->adef.null && !imdb_enum_ord_ok(db, o->acol.eid, o->adef.i))
         return imdb_fail(e, IMDB_ERR_INVALID, "column %s: its DEFAULT is no label of its ENUM type", o->acol.name); /* F3g */
     if (o->akind == IMDB_ALTER_SET_DEFAULT && o->apos < cur->npos && cur->at[o->apos] >= 0 && t->s.cols[cur->at[o->apos]].type == IMDB_T_ENUM &&
@@ -2626,7 +2768,8 @@ int imdb_alter_check(imdb_db *db, imdb_table *t, const imdb_op *o, imdb_err *e)
         return imdb_fail(e, IMDB_ERR_INVALID, "column %s: its DEFAULT is no label of its ENUM type", t->s.cols[cur->at[o->apos]].name);
     const char *name = o->akind == IMDB_ALTER_ADD_COLUMN ? o->acol.name
                        : o->akind == IMDB_ALTER_RENAME_TABLE || o->akind == IMDB_ALTER_ADD_CHECK || o->akind == IMDB_ALTER_DROP_CHECK ||
-                               o->akind == IMDB_ALTER_ADD_FK || o->akind == IMDB_ALTER_DROP_FK
+                               o->akind == IMDB_ALTER_ADD_FK || o->akind == IMDB_ALTER_DROP_FK ||
+                               o->akind == IMDB_ALTER_ADD_PRIMARY_KEY || o->akind == IMDB_ALTER_DROP_PRIMARY_KEY
                            ? NULL
                            : t->s.cols[cur->at[o->apos]].name;
     if (o->akind == IMDB_ALTER_RENAME_COLUMN || o->akind == IMDB_ALTER_DROP_COLUMN) { /* F2b-1: a CHECK holds its
@@ -2843,6 +2986,8 @@ int imdb_alter_table(imdb_db *db, imdb_table *t, const imdb_op *proto, imdb_err 
     op->adef = proto->adef;
     op->apos = proto->apos;
     op->aclock = proto->aclock; /* F2a */
+    op->akn = proto->akn; /* format 2: ADD PRIMARY KEY's columns */
+    memcpy(op->akp, proto->akp, sizeof op->akp);
     if (proto->aname) {
         if (!(op->aname = imdb_alloc(IMDB_MAX_IDENT + 1, e))) {
             db->ntx--;
@@ -3664,9 +3809,9 @@ imdb_table *imdb_index_find(const imdb_db *db, const char *name, uint32_t *pos)
     return NULL;
 }
 
-bool imdb_index_def_ok(const imdb_index_def *d, const imdb_schema *s)
+bool imdb_index_def_ok(const imdb_index_def *d, const imdb_schema *s, int format)
 {
-    if (!d->name[0] || (d->flags & ~IMDB_INDEX_UNIQUE) || !d->ncols || d->ncols > IMDB_MAX_INDEX_COLS) return false;
+    if (!d->name[0] || !imdb_index_flags_ok(d->flags, format) || !d->ncols || d->ncols > IMDB_MAX_INDEX_COLS) return false;
     for (uint8_t i = 0; i < d->ncols; i++) {
         if (d->cols[i] >= s->ncols) return false;
         const imdb_column *c = &s->cols[d->cols[i]]; /* F3e, F3f: no index on a 16-byte value yet (deferred.md D25, D26) */
@@ -4392,7 +4537,7 @@ int imdb_index_check(const imdb_db *db, const imdb_schema *s, const imdb_index_d
     for (uint8_t i = 0; i < d->ncols && i < IMDB_MAX_INDEX_COLS; i++) /* F3f: an INTERVAL's order is its span (D26) */
         if (d->cols[i] < s->ncols && s->cols[d->cols[i]].type == IMDB_T_INTERVAL)
             return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "an index on %s, an INTERVAL: not yet", s->cols[d->cols[i]].name);
-    if (!imdb_index_def_ok(d, s))
+    if (!imdb_index_def_ok(d, s, db->log_format))
         return imdb_fail(e, IMDB_ERR_INVALID, "an index takes 1 to %u distinct columns of table %s", IMDB_MAX_INDEX_COLS,
                          s->name);
     if (imdb_index_find(db, d->name, NULL)) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_TABLE, "index %s exists already", d->name);
@@ -4599,6 +4744,8 @@ static int insert_row_body(imdb_db *db, imdb_table *t, const uint8_t *row, size_
     if (row_checks(db, t, row, len, e)) return e->code; /* F2b-1 */
     int rc = IMDB_OK;
     imdb_pkey key;
+    memset(&key, 0, sizeof key);
+    if (!t->s.npk) goto nokey; /* format 2, slice 2: a keyless table's rows never collide (its unique indexes still do) */
     if ((rc = imdb_pkey_of_row(&t->s, row, len, &key, e))) return rc;
     /* duplicate in the writer's own view (its snapshot and pending rows); held only by a
      * row committed after that snapshot: the concurrent insert won */
@@ -4621,6 +4768,7 @@ static int insert_row_body(imdb_db *db, imdb_table *t, const uint8_t *row, size_
                        t->s.name);
         goto out;
     }
+nokey:
     if ((rc = unique_check(db, t, row, len, e))) goto out;
     if ((rc = tx_bytes_check(db, len, e))) goto out;
     imdb_op *op = tx_push(db, e);
@@ -4827,6 +4975,37 @@ int imdb_tx_add_writer(imdb_db *db, uint32_t epoch, const uint8_t new_pk[IMDB_PU
 }
 
 int imdb_meta_write(imdb_db *db, bool replica, imdb_err *e) { return write_meta(db->dirfd, &db->meta, replica, e); }
+
+/* format 2 (docs/format-2-step.md): the step, an operator's act (imagedb upgrade), never automatic: a FORMAT_STEP to 2
+ * committed alone, its frame synced, then META 6 (temp, fsync, rename, the directory's fsync). A crash between the two leaves
+ * the op in the log and META 5: the next writable open finishes it. A primary's writable handle in format 1, no transaction
+ * open; behind IMDB_FORMAT2_TESTS=1 until every slice of the step is built (a slice-1 copy would say META 6 without slice
+ * 3's rules) */
+int imdb_upgrade(imdb_db *db, uint32_t to, imdb_err *e)
+{
+    const char *t2 = getenv("IMDB_FORMAT2_TESTS");
+    if (!t2 || strcmp(t2, "1")) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "format 2 is not finished (docs/format-2-step.md)");
+    if (to != 2) return imdb_fail(e, IMDB_ERR_INVALID, "format %u: this imagedb upgrades to format 2 alone", to);
+    if (db->replica) return imdb_fail(e, IMDB_ERR_STATE, "a replica takes its format from its primary's log");
+    if (db->read_only || db->failed) return imdb_fail(e, IMDB_ERR_STATE, "this handle cannot write");
+    if (db->format >= 2) return imdb_fail(e, IMDB_ERR_STATE, "this copy is format %u already", (unsigned)db->format);
+    if (db->in_txn) return imdb_fail(e, IMDB_ERR_STATE, "a transaction is open");
+    if (imdb_begin(db, e)) return e->code;
+    imdb_op *op = tx_push(db, e);
+    if (!op) {
+        imdb_rollback(db);
+        return e->code;
+    }
+    op->code = IMDB_OP_FORMAT_STEP;
+    op->format = 2;
+    if (imdb_commit(db, e) || imdb_log_sync(db, e)) return e->code; /* (a failed commit is rolled back by imdb_commit) */
+    db->format = 2, db->log_format = 2;
+    db->meta.format = 2;
+    imdb_err me = {0};
+    if (write_meta(db->dirfd, &db->meta, false, &me)) /* committed: a warning, the next writable open finishes it */
+        imdb_warn(db, "format 2 is committed, but META could not be rewritten (%s): the next writable open does it", me.msg);
+    return IMDB_OK;
+}
 int imdb_meta_read_at(int dirfd, imdb_identity *id, bool *replica, imdb_err *e) { return read_meta(dirfd, id, replica, e); }
 int imdb_meta_write_at(int dirfd, const imdb_identity *id, bool replica, imdb_err *e)
 {
@@ -5906,6 +6085,7 @@ static int commit_body(imdb_db *db, imdb_err *e)
     c.time_us = tx_time ? tx_time : now_us();
     if (c.time_us <= db->last_time) c.time_us = db->last_time + 1;
     memcpy(c.prev, db->head, 32);
+    c.lver = db->log_format >= 2 || (db->ntx == 1 && db->tx[0].code == IMDB_OP_FORMAT_STEP) ? IMDB_LOG_VERSION_F2 : IMDB_LOG_VERSION;
     c.ops = db->tx;
     c.nops = db->ntx;
     imdb_lthash_digest(db->meta.digest_alg, &global, c.digest);
@@ -6126,6 +6306,8 @@ int imdb_commit(imdb_db *db, imdb_err *e)
  * a full replay starts from; files and descriptors are untouched. */
 void imdb_reset_state(imdb_db *db)
 {
+    db->log_format = 1; /* format 2: a dropped snapshot's manifest 22 says nothing of the replay from commit 1 */
+    db->format = db->meta.format == 2 ? 2 : 1;
     imdb_lake_db_free(db);
     for (uint32_t i = 0; i < db->nt; i++) imdb_table_free(db->t[i]);
     views_free(db); /* P2 S7 */
@@ -6439,6 +6621,8 @@ int imdb_open(const char *path, const imdb_open_opts *o, imdb_db **out, imdb_err
         snprintf(db->warning, sizeof db->warning, "%s: ignored", ed.msg);
     }
     if ((rc = read_meta(db->dirfd, &db->meta, &db->replica, e))) goto fail;
+    db->format = db->meta.format == 2 ? 2 : 1; /* format 2: replay moves it at a FORMAT_STEP */
+    db->log_format = 1;
     memcpy(db->db_id, db->meta.db_id, 16);
     if ((rc = imdb_writers_init(db, e))) goto fail; /* epoch 0 from META, the rest from WRITERS or the replay */
     if (db->replica && !ro && (rc = imdb_seed_leftovers(db, e))) goto fail; /* a seed cut short: empty again */
@@ -6462,6 +6646,12 @@ int imdb_open(const char *path, const imdb_open_opts *o, imdb_db **out, imdb_err
     }
     db->replaying = false;
     if (rc) goto fail;
+    if (db->meta.format >= 2 && db->log_format < 2) { /* format 2: META 6 with nothing past format 1 in the log or the lake;
+                                                      * asked before the open writes anything (the review of 15:38) */
+        rc = imdb_fail(e, IMDB_ERR_CORRUPT, "META says format 2, but neither the log nor the lake has reached it (no FORMAT_STEP, "
+                       "no manifest 22)");
+        goto fail;
+    }
     if ((rc = imdb_index_build_all(db, e))) goto fail; /* once, after the replay: one sort each */
     bool anchor_new;
     if ((rc = anchor_check(db, o, &anchor_new, e))) goto fail; /* before recovery changes anything in the directory */
@@ -6559,6 +6749,12 @@ int imdb_open(const char *path, const imdb_open_opts *o, imdb_db **out, imdb_err
         imdb_err ie = {0};
         if (imdb_iceberg_refresh(db, &ie)) imdb_warn(db, "the Iceberg layer could not be written (%s); written again at the "
                                                          "next publication or open", ie.msg);
+    }
+    db->format = db->log_format;
+    if (db->format > db->meta.format && !db->read_only) { /* format 2: a step committed, META not yet rewritten (a crash between
+                                                         * them): the open finishes it, as it finishes a logged publish */
+        db->meta.format = db->format;
+        if ((rc = imdb_meta_write(db, db->replica, e))) goto fail;
     }
     *out = db;
     return IMDB_OK;
@@ -7255,7 +7451,87 @@ void imdb_sver_map(const imdb_table *t, const imdb_sver *from, const imdb_value 
     imdb_hist_map(&t->hist, from, src, dst);
 }
 
-int imdb_alter_prepare(imdb_table *t, imdb_op *o, imdb_err *e) { return imdb_hist_prepare(&t->hist, o, e); }
+/* format 2: the key map an ADD or a DROP of the PRIMARY KEY installs, made before the commit (the install allocates nothing):
+ * the versions live at the ADD alone, one a key (its uniqueness rule). A version that ended before the ADD is never looked
+ * up (no key-based read below the key's commit: imdb_key_since), and kept out it keeps the map's invariant, which eviction's
+ * prune (ev_pk) reads: each older version of a key ended at or before the newer began (pre-ADD duplicates overlap). The
+ * versions after the ADD chain as index_key_subject chains them. A DROP's an empty map */
+static int pk_next_make(imdb_table *t, const imdb_op *o, imdb_err *e)
+{
+    if (t->pk_next_on) {
+        imdb_hmap_free(&t->pk_next);
+        t->pk_next_on = false;
+    }
+    imdb_sver nx;
+    if (imdb_sver_next(&t->hist, &t->hist.vers[t->hist.nvers - 1], o, &nx, e)) return e->code;
+    if (imdb_hmap_init(&t->pk_next, imdb_pk_map_type(&nx.s), e)) return e->code;
+    t->pk_next_on = true;
+    for (uint64_t vid = imdb_v_next(t, 0); o->akind == IMDB_ALTER_ADD_PRIMARY_KEY && vid < t->nver; vid = imdb_v_next(t, vid + 1)) {
+        imdb_version *v = imdb_vh(t, vid);
+        v->pk_prev = IMDB_NONE;
+        if (v->end != IMDB_LIVE || (v->flags & (IMDB_V_STUB | IMDB_V_PURGED))) continue;
+        imdb_pkey key;
+        bool null = false;
+        for (int k = 0; k < nx.s.npk; k++) {
+            if (imdb_version_key(t, vid, nx.s.key[k], &key.kv[k])) return imdb_fail(e, IMDB_ERR_IO, "ADD PRIMARY KEY: a row of table %s could not be read", t->s.name);
+            null |= key.kv[k].null;
+        }
+        if (null) continue;
+        if (imdb_pkey_make(&nx.s, &key, e)) return e->code;
+        uint64_t *head = imdb_hmap_get(&t->pk_next, &key.v);
+        v->pk_prev = head ? *head : IMDB_NONE;
+        int prc = imdb_hmap_put(&t->pk_next, &key.v, vid, e);
+        imdb_pkey_done(&key);
+        if (prc) return e->code;
+    }
+    return IMDB_OK;
+}
+
+/* format 2: a PRIMARY KEY's default name, PostgreSQL's (ChooseRelationName with "pkey": the table's name cut so that the whole
+ * holds in 63 bytes; identifiers are ASCII here) */
+void imdb_key_default_name(const char *table, char out[IMDB_MAX_IDENT + 1])
+{
+    size_t n = strlen(table), room = IMDB_MAX_IDENT - 5;
+    snprintf(out, IMDB_MAX_IDENT + 1, "%.*s_pkey", (int)(n < room ? n : room), table);
+}
+
+/* the table's key's name: the last ADD PRIMARY KEY's, else the catalogs' choice for a CREATE's key, <table>_pkey of the name it
+ * has now (format 1 stores no name for it: sql_info.c key_name, which adds a number only past a clash); false for a keyless
+ * table */
+/* format 2: the commit the table's key began at: its last ADD PRIMARY KEY's, or 0 (the CREATE's: every read point has it). A
+ * read below it is of a keyless table there: no key-based read (the key path, a join's key probe) is made at it */
+uint64_t imdb_key_since(const imdb_table *t)
+{
+    for (uint32_t k = t->hist.nvers; k-- > 0;)
+        if (t->hist.vers[k].akind == IMDB_ALTER_ADD_PRIMARY_KEY) return t->hist.vers[k].since;
+    return 0;
+}
+
+bool imdb_key_name(const imdb_table *t, char out[IMDB_MAX_IDENT + 1])
+{
+    if (!t->s.npk) return false;
+    for (uint32_t k = t->hist.nvers; k-- > 0;)
+        if (t->hist.vers[k].akind == IMDB_ALTER_ADD_PRIMARY_KEY) {
+            snprintf(out, IMDB_MAX_IDENT + 1, "%s", t->hist.vers[k].cname);
+            return true;
+        }
+    if (t->hist.kname0[0]) { /* format 2: the CREATE's named key (op 40) */
+        snprintf(out, IMDB_MAX_IDENT + 1, "%s", t->hist.kname0);
+        return true;
+    }
+    imdb_key_default_name(t->s.name, out);
+    return true;
+}
+
+int imdb_alter_prepare(imdb_table *t, imdb_op *o, imdb_err *e)
+{
+    if ((o->akind == IMDB_ALTER_ADD_PRIMARY_KEY || o->akind == IMDB_ALTER_DROP_PRIMARY_KEY) && pk_next_make(t, o, e)) {
+        if (t->pk_next_on) imdb_hmap_free(&t->pk_next);
+        t->pk_next_on = false;
+        return e->code;
+    }
+    return imdb_hist_prepare(&t->hist, o, e);
+}
 
 void imdb_alter_install(imdb_table *t, const imdb_op *o, uint64_t seq)
 {
@@ -7263,6 +7539,12 @@ void imdb_alter_install(imdb_table *t, const imdb_op *o, uint64_t seq)
     const imdb_sver *to = &t->hist.vers[t->hist.nvers - 1], *from = to - 1;
     imdb_index_remap(t->idx, t->nidx, from, to);
     t->s = to->s;
+    if (t->pk_next_on && (o->akind == IMDB_ALTER_ADD_PRIMARY_KEY || o->akind == IMDB_ALTER_DROP_PRIMARY_KEY)) {
+        imdb_hmap_free(&t->pk); /* format 2: the key map made at the prepare (a free, no allocation) */
+        t->pk = t->pk_next;
+        memset(&t->pk_next, 0, sizeof t->pk_next);
+        t->pk_next_on = false;
+    }
 }
 
 void imdb_hist_free(imdb_schema_hist *h)
@@ -7351,6 +7633,7 @@ int imdb_hist_copy(imdb_schema_hist *dst, const imdb_schema_hist *src, imdb_err 
     dst->nvers = src->nvers;
     dst->capvers = src->capvers ? src->capvers : 1;
     dst->ntcol = src->ntcol;
+    memcpy(dst->kname0, src->kname0, sizeof dst->kname0); /* format 2: version 1's key name */
     dst->chk0 = c0; /* F2b-1: version 1's, then the live set from the versions' own texts */
     dst->fk0 = f0; /* F2b-2: likewise */
     dst->nfk0 = src->nfk0;

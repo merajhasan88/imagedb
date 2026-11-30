@@ -2,6 +2,8 @@
 #include "thelp.h"
 
 #include "../../src/logdir.h"
+#include "../../src/log.h"
+#include "../../src/sign.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -532,4 +534,85 @@ void keep_in_memory(imdb_db *db)
     db->mem_window_us = UINT64_MAX;
     db->evict_eager = false;
     db->segcache.budget = UINT64_MAX; /* every segment image kept too (IMDB_SEGCACHE=tiny would drop them) */
+}
+/* The log's last frame with byte at of its header set to v, signed again by the writer (sign false: a signature no key
+ * made), DURABLE's head moved with it: so that only the rule for a later version refuses it. */
+void restamp_last(const char *dir, size_t at, uint8_t v, bool sign)
+{
+    char p[900];
+    snprintf(p, sizeof p, "%s/signing.key", dir);
+    size_t kn = 0;
+    uint8_t *seed = slurp(p, &kn);
+    CHECK(seed && kn == IMDB_SEED_LEN);
+    if (!seed || kn != IMDB_SEED_LEN) {
+        free(seed);
+        return;
+    }
+    imdb_signer sg;
+    imdb_signer_init(&sg, seed);
+    imdb_wipe(seed, kn);
+    free(seed);
+    char *sp = seg_path(dir, -1);
+    size_t n = 0, off = 0, last = 0, flen = 0;
+    uint64_t first = 0;
+    bool tg = false;
+    uint8_t *fr = seg_frames(sp, &n, &first, &tg);
+    if (fr && !n) { /* a new segment's zeros last: the log's last frame ends the one before */
+        free(fr);
+        sp = seg_path(dir, -2);
+        fr = seg_frames(sp, &n, &first, &tg);
+    }
+    CHECK(fr && tg && n);
+    while (fr && off < n) {
+        size_t fl = 0;
+        imdb_err e2 = {0};
+        if (imdb_frame_scan(fr, n, off, &fl, &e2) != IMDB_SCAN_FRAME) break;
+        last = off;
+        flen = fl;
+        off += fl;
+    }
+    CHECK(fr && off == n && flen > IMDB_FRAME_HDR + IMDB_BODY_DESC);
+    if (!fr || off != n || flen <= IMDB_FRAME_HDR + IMDB_BODY_DESC) {
+        free(fr);
+        imdb_signer_wipe(&sg);
+        return;
+    }
+    const uint8_t *d = fr + last + IMDB_FRAME_HDR;
+    uint32_t hlen = imdb_get_le32(d + 1);
+    uint64_t seq = imdb_get_le64(d + 5);
+    CHECK(d[0] == IMDB_BODY_KIND && at < hlen);
+    uint8_t *h = malloc(hlen);
+    CHECK(h != NULL);
+    if (h && at < hlen) {
+        memcpy(h, d + IMDB_BODY_DESC, hlen);
+        h[at] = v;
+        const uint8_t *pay = d + IMDB_BODY_DESC + hlen;
+        uint32_t plen = imdb_get_le32(pay);
+        uint8_t hash[32], msg[IMDB_SIGMSG_LEN], sig[IMDB_SIG_LEN];
+        imdb_commit_hash(h, hlen, hash);
+        imdb_commit_sigmsg(seq, hlen, hash, msg);
+        if (sign) imdb_sign(&sg, msg, sizeof msg, sig);
+        else memset(sig, 0x5a, sizeof sig);
+        imdb_buf out;
+        imdb_buf_init(&out);
+        imdb_buf_put(&out, fr, last);
+        imdb_frame_build(h, hlen, seq, hash, sig, pay + 4, plen, &out);
+        CHECK(imdb_buf_check(&out, E) == IMDB_OK);
+        seg_put_frames(sp, first, true, out.p, out.len);
+        imdb_buf_free(&out);
+        int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC); /* DURABLE names the last commit's hash */
+        imdb_durable w;
+        bool hw = false;
+        if (dfd >= 0 && imdb_durable_read(dfd, &w, &hw, E) == IMDB_OK && hw && w.seq == seq) {
+            uint8_t wb[IMDB_DURABLE_LEN];
+            memcpy(w.head, hash, 32);
+            imdb_durable_encode(&w, wb);
+            snprintf(p, sizeof p, "%s/%s", dir, IMDB_DURABLE_NAME);
+            spit(p, wb, sizeof wb);
+        }
+        if (dfd >= 0) close(dfd);
+    }
+    free(h);
+    free(fr);
+    imdb_signer_wipe(&sg);
 }
