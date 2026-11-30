@@ -240,6 +240,15 @@ static bool v_seq_same(const imdb_sequence *a, const imdb_sequence *b)
            a->dropped_at == b->dropped_at && a->owner == b->owner && (a->owner == UINT32_MAX || a->owner_pos == b->owner_pos);
 }
 
+/* s117: the model's sequence (its own state is the log's, v_seq_op's) against the engine's logged state: the engine's last,
+ * called and base run ahead of the log after a rolled-back nextval, and while a transaction holds one */
+static bool v_seq_logged_same(const imdb_sequence *model, const imdb_sequence *eng)
+{
+    imdb_sequence l = *eng;
+    l.last = eng->lg_last, l.called = eng->lg_called, l.base = eng->lg_base;
+    return v_seq_same(model, &l);
+}
+
 /* ---- P2 S7: the views ------------------------------------------------------------- */
 
 static bool v_name_live(const vctx *x, const char *name)
@@ -2108,7 +2117,7 @@ static int verify_engine(imdb_db *db, const vctx *x, imdb_verify_report *rep, im
     if (!v_rcat_same(&x->rc, &db->rc, e, &rrc)) return rrc ? rrc : imdb_fail(e, IMDB_ERR_VERIFY, "verify: the roles or grants differ from the log");
     if (x->nsq != db->nseqs) return imdb_fail(e, IMDB_ERR_VERIFY, "verify: sequence count differs"); /* F2a-2 */
     for (uint32_t i = 0; i < x->nsq; i++)
-        if (!v_seq_same(&x->sq[i], &db->seqs[i]))
+        if (!v_seq_logged_same(&x->sq[i], &db->seqs[i]))
             return imdb_fail(e, IMDB_ERR_VERIFY, "verify: sequence %s differs from the log", x->sq[i].d.name);
     if (x->nv != db->nviews) return imdb_fail(e, IMDB_ERR_VERIFY, "verify: view count differs"); /* P2 S7 */
     for (uint32_t i = 0; i < x->nv; i++) {

@@ -3407,6 +3407,7 @@ int imdb_seq_install(imdb_db *db, const imdb_seqdef *d, uint64_t seq, imdb_err *
     memset(s, 0, sizeof *s);
     s->d = *d;
     s->last = s->base = d->start;
+    s->lg_last = s->lg_base = d->start; /* s117: the logged state, as the CREATE leaves it */
     s->created_at = seq;
     s->owner = UINT32_MAX;
     return IMDB_OK;
@@ -3625,12 +3626,14 @@ int imdb_seq_apply(imdb_db *db, const imdb_op *o, uint64_t seq, imdb_err *e)
                              "increment", sq, s->d.name);
         s->last = o->sval;
         s->called = true;
+        s->lg_last = o->sval, s->lg_called = true; /* s117: replayed, so logged */
         return IMDB_OK;
     default: /* SEQ_SET */
         if (o->sval < s->d.min || o->sval > s->d.max)
             return imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: setval past sequence %s's bounds", sq, s->d.name);
         s->last = s->base = o->sval;
         s->called = o->scalled;
+        s->lg_last = s->lg_base = o->sval, s->lg_called = o->scalled;
         return IMDB_OK;
     }
 }
@@ -5929,6 +5932,15 @@ static int commit_body(imdb_db *db, imdb_err *e)
         if (imdb_op_publishes_manifest(db->tx[i].code)) db->log_rotate = true; /* the commit ends its segment */
 
     /* durable: install */
+    for (uint32_t i = 0; i < db->ntx; i++) { /* s117: the marks and setvals this commit logged: the sequences' logged state */
+        const imdb_op *so = &db->tx[i];
+        if ((so->code == IMDB_OP_SEQ_ADVANCE || so->code == IMDB_OP_SEQ_SET) && so->seq < db->nseqs) {
+            imdb_sequence *ls = &db->seqs[so->seq];
+            ls->lg_last = so->sval;
+            if (so->code == IMDB_OP_SEQ_SET) ls->lg_base = so->sval, ls->lg_called = so->scalled;
+            else ls->lg_called = true;
+        }
+    }
     for (uint32_t i = 0; i < db->ntx; i++) {
         uint8_t code = db->tx[i].code;
         if (code == IMDB_OP_INSERT || code == IMDB_OP_DELETE || code == IMDB_OP_UPDATE || code == IMDB_OP_CREATE_TABLE ||

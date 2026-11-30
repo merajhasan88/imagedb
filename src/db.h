@@ -260,6 +260,10 @@ typedef struct imdb_sequence {
     int64_t last;
     bool called;
     int64_t base;                  /* the start, or the last setval's value: what a mark's alignment counts from */
+    int64_t lg_last, lg_base;      /* s117: the state the log defines (what its commits' marks and setvals say): last, base and
+                                    * called run ahead of it after a rollback (a nextval's value stays handed out), and while a
+                                    * transaction holds a nextval; the manifest and VERIFY read these alone */
+    bool lg_called;
     uint64_t created_at, dropped_at; /* dropped_at 0: live */
     uint32_t owner;                /* UINT32_MAX: none; else the table whose IDENTITY column (owner_pos) owns it */
     uint16_t owner_pos;

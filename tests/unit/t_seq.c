@@ -95,7 +95,9 @@ static int verify_db(imdb_db *db)
     imdb_verify_report vr;
     memset(&vr, 0, sizeof vr);
     imdb_err_clear(&g_e);
-    return imdb_verify(db, &vr, &g_e);
+    int rc = imdb_verify(db, &vr, &g_e);
+    if (rc) fprintf(stderr, "    verify: %s\n", g_e.msg);
+    return rc;
 }
 
 /* a dump's text, gathered (test memory, not the engine's) */
@@ -612,7 +614,74 @@ static void t_seq_states(void)
     CHECK(audit_dir(dir) == 0);
 }
 
+/* s117 (s114/SEQ-BUG.md): a nextval's advance the log has not recorded (a statement refused after it, a block rolled back, a
+ * transaction still open) never reaches a derived byte: VERIFY on the live handle, then a CHECKPOINT that a full replay and
+ * a replica re-derive byte for byte; a setval rolled back likewise; the values handed out stay handed out in the session */
+static void t_seq_unlogged(void)
+{
+    const char *dir = test_tmpdir();
+    char p[700], r[700], st[700];
+    snprintf(p, sizeof p, "%s/p", dir);
+    snprintf(r, sizeof r, "%s/r", dir);
+    snprintf(st, sizeof st, "%s/stream", dir);
+    imdb_db *db = open_fresh(p);
+    CHECK(db);
+    if (!db) return;
+    OK(run("CREATE TABLE par (id INT64 PRIMARY KEY)"));
+    OK(run("INSERT INTO par VALUES (1)"));
+    OK(run("CREATE TABLE ch (id SERIAL PRIMARY KEY, p INT64 REFERENCES par (id))"));
+    OK(run("CREATE SEQUENCE s"));
+    OK(run("INSERT INTO ch (p) VALUES (1)"));
+    CHECK(run("INSERT INTO ch (p) VALUES (3)") != 0); /* refused after its nextval: the advance unlogged */
+    CHECK(verify_db(db) == 0);                        /* the live handle: the log's state, not the engine's */
+    OK(run("BEGIN"));
+    CHECK(!strcmp(one("SELECT nextval('s')"), "1"));
+    OK(run("ROLLBACK")); /* a block rolled back: its value stays handed out */
+    CHECK(!strcmp(one("SELECT nextval('s')"), "2"));
+    CHECK(run("BEGIN") == 0 && run("SELECT setval('s', 100)") != 0); /* a setval in a block: refused (it commits alone) */
+    OK(run("ROLLBACK"));
+    imdb_session s2; /* a transaction left open with a nextval while another session publishes */
+    imdb_session_init(&s2, db);
+    imdb_result rr;
+    imdb_err e2 = {0};
+    const char *b2 = "BEGIN", *n2 = "SELECT nextval('s')";
+    CHECK(imdb_exec_one(&s2, b2, strlen(b2), NULL, 0, &rr, &e2) == 0);
+    if (!e2.code) imdb_result_free(&rr);
+    CHECK(imdb_exec_one(&s2, n2, strlen(n2), NULL, 0, &rr, &e2) == 0);
+    if (!e2.code) imdb_result_free(&rr);
+    CHECK(run("INSERT INTO ch (p) VALUES (4)") != 0); /* and another refusal on the SERIAL */
+    OK(run("CHECKPOINT")); /* its manifest: the logged state of both sequences */
+    CHECK(verify_db(db) == 0);
+    const char *rb = "ROLLBACK";
+    CHECK(imdb_exec_one(&s2, rb, strlen(rb), NULL, 0, &rr, &e2) == 0);
+    if (!e2.code) imdb_result_free(&rr);
+    imdb_session_close(&s2);
+    OK(run("INSERT INTO ch (p) VALUES (1)")); /* the session goes on: no value twice in it */
+    CHECK(!strcmp(one("SELECT COUNT(DISTINCT id) FROM ch"), "2"));
+    done(db);
+    CHECK(audit_dir(p) == 0);
+    rm_lake(p); /* a full replay publishes the CHECKPOINT again from the log alone: its manifest the one recorded */
+    db = open_at(p, false);
+    CHECK(db != NULL);
+    if (db) {
+        CHECK(verify_db(db) == 0);
+        done(db);
+    }
+    OK(imdb_init(r, true, p, E)); /* a replica re-derives it as well */
+    OK(ship_to_file(p, 0, st, E));
+    imdb_open_opts o = {.sync = 0};
+    imdb_db *rd = NULL;
+    OK(imdb_open(r, &o, &rd, E));
+    if (!rd) return;
+    uint64_t applied = 0;
+    OK(apply_file(rd, st, &applied, E));
+    CHECK(verify_db(rd) == 0);
+    imdb_close(rd);
+    CHECK(audit_dir(r) == 0);
+}
+
 const test_case seq_tests[] = {
+    {"seq_unlogged", t_seq_unlogged},
     {"seq_basic", t_seq_basic}, {"seq_txn", t_seq_txn},   {"seq_identity", t_seq_identity},
     {"seq_copies", t_seq_copies}, {"seq_codec", t_seq_codec}, {"seq_states", t_seq_states},
 };

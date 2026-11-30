@@ -1843,6 +1843,7 @@ int imdb_manifest_parse(const uint8_t *b, size_t len, imdb_manifest *m, imdb_err
         s->owner = imdb_rd_u32(&r);
         s->owner_pos = imdb_rd_u16(&r);
         s->called = called == 1;
+        s->lg_last = s->last, s->lg_called = s->called, s->lg_base = s->base; /* s117: a snapshot's state is the log's */
         __int128 d = (__int128)s->last - s->base;
         if (r.err || s->d.id != i || called > 1 || s->last < s->d.min || s->last > s->d.max || s->base < s->d.min ||
             s->base > s->d.max || (called && d % s->d.inc != 0) || (!called && s->last != s->base) ||
@@ -2563,9 +2564,10 @@ static int plan_build(imdb_db *db, uint8_t kind, uint32_t ctable, uint64_t purge
     for (uint32_t i = 0; i < db->nseqs; i++) {
         const imdb_sequence *s = &db->seqs[i];
         imdb_seqdef_encode(&s->d, mb);
-        imdb_buf_put_u64(mb, (uint64_t)s->last);
-        imdb_buf_put_u8(mb, s->called);
-        imdb_buf_put_u64(mb, (uint64_t)s->base);
+        imdb_buf_put_u64(mb, (uint64_t)s->lg_last); /* s117: the state the log defines at the snapshot, never one a rolled-back
+                                                    * or open transaction's nextval moved: what a replay re-derives */
+        imdb_buf_put_u8(mb, s->lg_called);
+        imdb_buf_put_u64(mb, (uint64_t)s->lg_base);
         imdb_buf_put_u64(mb, s->created_at);
         imdb_buf_put_u64(mb, s->dropped_at);
         imdb_buf_put_u32(mb, s->owner);
