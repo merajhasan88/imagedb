@@ -648,6 +648,7 @@ struct pgfe {
     imdbw_buf win;
     size_t win_at;
     bool in_closed;
+    uint32_t dleft; /* PGCOPY: a CopyData's bytes still to come, each piece a COPY_DATA frame as it arrives (never held whole) */
     /* outbound: an IMDBWIR1 frame arriving (head, then body), the last COLUMNS, the v3 bytes made, sent from vout_at */
     uint8_t head[IMDBW_HEAD];
     uint32_t hgot, blen, bgot;
@@ -656,6 +657,8 @@ struct pgfe {
     imdbw_msg cols;
     uint8_t *cbody;
     bool has_cols, copy_out, failed, super, skip_t;
+    bool cin_seen; /* PGCOPY: a COPY_IN since the last DONE or ERROR (a COPY FROM's: its DONE no COPY TO's) */
+    uint16_t ccols; /* integ I2: PGO_COPY's count, for the next G or H (0 when none came: none listed), to its DONE or ERROR */
     uint16_t nrf;                   /* slice 2b: the next rows' result formats (PGO_FMT), to their DONE */
     uint8_t rfmt[IMDBW_VALUES_MAX];
     int32_t *tzo;                   /* s88 (J): a PGO_TZ's offsets, pending (tz_pending) for the next ROWS frame */
@@ -754,6 +757,26 @@ static void in_query(pgfe *f, const uint8_t *body, uint32_t n)
     if (f->win.err) f->failed = true;
 }
 
+/* PGCOPY: a piece of a CopyData's body, a COPY_DATA frame of its own (the frame's bytes the piece's) */
+static void in_copy_data(pgfe *f, const uint8_t *p, uint32_t n)
+{
+    imdbw_msg d = {.type = IMDBW_COPY_DATA, .data = p, .dlen = n};
+    imdbw_msg_put(&f->win, &d, NULL);
+    if (f->win.err) f->failed = true;
+}
+
+/* PGCOPY: CopyFail: one NUL-terminated string, UTF-8 (the client's reason, PostgreSQL's words around it: the server's), a
+ * COPY_FAIL of at most IMDBW_MESSAGE_MAX bytes of it, cut at a character */
+static void in_copy_fail(pgfe *f, const uint8_t *body, uint32_t n)
+{
+    if (!n || body[n - 1] || memchr(body, 0, n - 1)) return in_fail(f, "08P01", "a CopyFail message's text not one NUL-terminated string");
+    if (!imdb_utf8_valid(body, n - 1, NULL)) return in_fail(f, "22021", "a CopyFail message's text is not UTF-8");
+    imdbw_text t = {body, (uint32_t)imdbw_utf8_fit(body, n - 1, IMDBW_MESSAGE_MAX)};
+    imdbw_msg m = {.type = IMDBW_COPY_FAIL, .texts = &t, .ntexts = 1};
+    imdbw_msg_put(&f->win, &m, NULL);
+    if (f->win.err) f->failed = true;
+}
+
 size_t pgfe_in_room(const pgfe *f)
 {
     if (f->in_closed || f->failed) return 0;
@@ -781,13 +804,28 @@ void pgfe_in_feed(pgfe *f, const uint8_t *p, size_t n)
     memcpy(f->vin + f->vin_len, p, n);
     f->vin_len += n;
     size_t at = 0;
-    while (!f->in_closed && !f->failed && f->vin_len - at >= 5) {
+    for (;;) {
+        if (f->in_closed || f->failed) break;
+        if (f->dleft) { /* PGCOPY: a CopyData's body, streamed: what has come, a COPY_DATA frame (the server's spool or its
+                         * refusal decides; outside a COPY it is dropped, PostgreSQL's rule) */
+            size_t k = f->vin_len - at < f->dleft ? f->vin_len - at : f->dleft;
+            if (!k) break;
+            in_copy_data(f, f->vin + at, (uint32_t)k);
+            at += k, f->dleft -= (uint32_t)k;
+            continue;
+        }
+        if (f->vin_len - at < 5) break;
         uint8_t type = f->vin[at];
         uint32_t len = g32(f->vin + at + 1);
-        uint32_t max = type == 'Q' || type == 'P' || type == 'B' ? PGFE_MSG_MAX : PGFE_SMALL_MAX;
+        uint32_t max = type == 'Q' || type == 'P' || type == 'B' ? PGFE_MSG_MAX : type == 'd' ? PGFE_COPY_DATA_MAX : PGFE_SMALL_MAX;
         if (len < 4 || len - 4 > max) {
             in_fail(f, "08P01", "a message's length past its bound");
             break;
+        }
+        if (type == 'd') { /* PGCOPY: its body taken as it arrives, so none of it waits whole in memory */
+            at += 5;
+            f->dleft = len - 4;
+            continue;
         }
         if (f->vin_len - at < 1 + (size_t)len) break; /* the rest still arriving */
         const uint8_t *body = f->vin + at + 5;
@@ -802,6 +840,16 @@ void pgfe_in_feed(pgfe *f, const uint8_t *p, size_t n)
         case 'S': in_internal(f, PGI_SYNC, body, bn); break;
         case 'C': in_internal(f, PGI_CLOSE, body, bn); break;
         case 'H': in_internal(f, PGI_FLUSH, body, bn); break;
+        case 'c': /* PGCOPY: CopyDone, of no body */
+            if (bn) {
+                in_fail(f, "08P01", "a CopyDone with a body");
+            } else {
+                imdbw_msg d = {.type = IMDBW_COPY_DONE};
+                imdbw_msg_put(&f->win, &d, NULL);
+                if (f->win.err) f->failed = true;
+            }
+            break;
+        case 'f': in_copy_fail(f, body, bn); break; /* PGCOPY */
         case 'X':
             if (bn) {
                 in_fail(f, "08P01", "a Terminate with a body");
@@ -867,6 +915,15 @@ static void out_session(pgfe *f)
     at = msg_begin(b, 'Z');
     p8(b, 'I');
     msg_end(b, at);
+}
+
+/* integ I2: a CopyInResponse's or CopyOutResponse's body after its type byte (PostgreSQL 14's, PGCOPY.md (a), (h)): the
+ * overall format 0 (text: CSV is textual too), its column count (PGO_COPY's: 0 when none came, as a COPY (query) TO's), and a
+ * format code 0 for each column */
+static void copy_resp_body(imdbw_buf *b, const pgfe *f)
+{
+    p8(b, 0), p16(b, f->ccols);
+    for (uint16_t i = 0; i < f->ccols; i++) p16(b, 0);
 }
 
 static void out_rows(pgfe *f, const imdbw_msg *m)
@@ -961,6 +1018,14 @@ static void out_frame(pgfe *f)
         f->skip_t = true;
         return;
     }
+    if (f->type == PGO_COPY) { /* integ I2: u16 n, the next G's or H's columns (each text, format 0), bounded as a row's */
+        if (f->blen != 2 || (uint16_t)(f->body[0] << 8 | f->body[1]) > IMDB_MAX_COLS) {
+            f->failed = true;
+            return;
+        }
+        f->ccols = (uint16_t)(f->body[0] << 8 | f->body[1]);
+        return;
+    }
     if (f->type == PGO_FMT) { /* slice 2b: u16 n, then n codes of 0 or 1 */
         uint16_t n = f->blen >= 2 ? (uint16_t)(f->body[0] << 8 | f->body[1]) : 0;
         if (f->blen < 2 || n > IMDBW_VALUES_MAX || f->blen != 2u + n) {
@@ -999,6 +1064,15 @@ static void out_frame(pgfe *f)
     case IMDBW_DONE: {
         f->skip_t = false; /* (an Execute of no rows) */
         f->nrf = 0;
+        if (!f->copy_out && !f->cin_seen && m.status.len >= 5 && !memcmp(m.status.p, "COPY ", 5)) {
+            /* PGCOPY: a COPY TO of no bytes (no COPY_OUT came): its CopyOutResponse and CopyDone all the same (PostgreSQL's);
+             * a COPY FROM's DONE follows its COPY_IN */
+            size_t at = msg_begin(b, 'H');
+            copy_resp_body(b, f); /* integ I2: its columns (PGO_COPY) */
+            msg_end(b, at);
+            f->copy_out = true;
+        }
+        f->cin_seen = false, f->ccols = 0; /* integ I2: the count used, by now */
         if (f->copy_out) { /* COPY TO's end */
             size_t at = msg_begin(b, 'c');
             msg_end(b, at);
@@ -1016,7 +1090,8 @@ static void out_frame(pgfe *f)
     }
     case IMDBW_ERROR: case IMDBW_WARNING: {
         char msg[IMDBW_MESSAGE_MAX + 1];
-        if (f->type == IMDBW_ERROR) f->skip_t = false, f->nrf = 0; /* (an Execute whose result failed before its rows) */
+        if (f->type == IMDBW_ERROR) f->skip_t = false, f->nrf = 0, f->cin_seen = false, f->ccols = 0; /* (an Execute whose result failed
+                                                                                          * before its rows; PGCOPY: a COPY) */
         uint32_t n = m.ntexts ? m.texts[0].len : 0;
         if (n > IMDBW_MESSAGE_MAX) n = IMDBW_MESSAGE_MAX;
         if (n) memcpy(msg, m.texts[0].p, n);
@@ -1046,7 +1121,7 @@ static void out_frame(pgfe *f)
     case IMDBW_COPY_OUT: {
         if (!f->copy_out) { /* text format, the statement's columns unknown here: none listed */
             size_t at = msg_begin(b, 'H');
-            p8(b, 0), p16(b, 0);
+            copy_resp_body(b, f); /* integ I2: its columns (PGO_COPY) */
             msg_end(b, at);
             f->copy_out = true;
         }
@@ -1055,11 +1130,12 @@ static void out_frame(pgfe *f)
         msg_end(b, at);
         break;
     }
-    case IMDBW_COPY_IN: { /* COPY FROM STDIN: slice 3; the statement ended by its data's failure, as a client's */
-        static const char why[] = "COPY FROM STDIN through imagedb's PostgreSQL front end: a later slice";
-        imdbw_text t = {(const uint8_t *)why, (uint32_t)(sizeof why - 1)};
-        imdbw_msg fl = {.type = IMDBW_COPY_FAIL, .texts = &t, .ntexts = 1};
-        imdbw_msg_put(&f->win, &fl, NULL);
+    case IMDBW_COPY_IN: { /* PGCOPY: COPY FROM STDIN's CopyInResponse: text format (CSV is textual: PostgreSQL's 0 too), its
+                           * columns unknown here (COPY_IN carries none): none listed, as CopyOutResponse's */
+        f->cin_seen = true;
+        size_t at = msg_begin(b, 'G');
+        copy_resp_body(b, f); /* integ I2: its columns (PGO_COPY) */
+        msg_end(b, at);
         break;
     }
     default: break; /* PONG, SESSIONS_LIST, KILL_DONE: answers to frames a v3 client never makes */
@@ -1079,7 +1155,8 @@ size_t pgfe_out_feed(pgfe *f, const uint8_t *p, size_t n)
             if (f->hgot < IMDBW_HEAD) break;
             uint32_t len = (uint32_t)f->head[0] | (uint32_t)f->head[1] << 8 | (uint32_t)f->head[2] << 16 | (uint32_t)f->head[3] << 24;
             imdb_err e = {0};
-            if (f->head[4] == PGO_RAW || f->head[4] == PGO_NOT || f->head[4] == PGO_FMT || f->head[4] == PGO_TZ) { /* N2a slice 2: the engine thread's own (never a socket's) */
+            if (f->head[4] == PGO_RAW || f->head[4] == PGO_NOT || f->head[4] == PGO_FMT || f->head[4] == PGO_TZ ||
+                f->head[4] == PGO_COPY) { /* N2a slice 2: the engine thread's own (never a socket's); integ I2: PGO_COPY */
                 if (len < 1 || len > IMDBW_FRAME_MAX) {
                     f->failed = true;
                     break;

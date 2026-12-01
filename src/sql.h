@@ -85,6 +85,9 @@ typedef struct imdb_session {
                               * --disk-headroom, so an enforced role's row writes are refused at their start (gate_write; a
                               * superuser's run: the operator acting on a full disk) */
     bool disk_refused;       /* 2b-3: set by gate_write when it refused for disk_low (the server counts it, then clears it) */
+    bool copy_text_default;  /* integ I2 (the coordinator's 16:5x decision): a COPY naming no FORMAT reads and writes PostgreSQL's
+                              * text format: set by the server for a PostgreSQL front end's session alone (PostgreSQL's
+                              * default); every other caller keeps CSV, the format an existing dump's COPY lines hold */
     bool cross_check;
     bool show_identity;      /* SET identity = on: results print their read point in full */
     uint64_t min_commit;     /* SET min_commit = N: reads refuse a database that has not reached N */
@@ -318,8 +321,11 @@ void imdb_session_copy_io(imdb_session *s, imdb_copy_read_fn rd, imdb_copy_write
 bool imdb_copy_in_stmt(const char *sql, size_t len);
 /* N1e: a COPY ... FROM STDIN this session may run (an enforced one's gates asked before its data is: the server's COPY_IN) */
 bool imdb_copy_in_open(imdb_session *ss, const char *sql, size_t len);
+/* integ I2: a COPY's direction (1 FROM STDIN, 2 TO STDOUT, 0 not a COPY) and its columns as the catalog stands (its list, else
+ * its table's but the generated ones; 0 for a COPY (query) TO): the PostgreSQL front end's CopyInResponse and CopyOutResponse */
+int imdb_copy_shape(imdb_session *ss, const char *sql, size_t len, int *dir, uint16_t *ncols);
 /* P2 S17 (deferred.md D10; src/dump.c): a logical dump of db at one commit through wr: every live table by name, its
- * CREATE TABLE, its rows as COPY ... FROM STDIN (BATCH batch; 0: IMDB_DUMP_BATCH) data ended by \., its indexes; the
+ * CREATE TABLE, its rows as COPY ... FROM STDIN (FORMAT csv, BATCH batch; 0: IMDB_DUMP_BATCH) data ended by \., its indexes; the
  * commit named first, the totals last. imagedb sql -f restores it into an empty database. A failure part way leaves
  * what was written, without the totals */
 int imdb_dump(imdb_db *db, uint32_t batch, imdb_copy_write_fn wr, void *arg, imdb_err *e);

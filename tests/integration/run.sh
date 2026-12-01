@@ -446,7 +446,7 @@ echo "COPY: a file's bytes back unchanged; a script's inline data to its \\. lin
   -c "INSERT INTO d2 VALUES (3, 30, 1.5), (1, 10, -2.25), (2, 20, 0);" -c "CREATE UNIQUE INDEX d2v ON d2 (v);" \
   -c "UPDATE d2 SET v = 7.125 WHERE k = 1;" -c "CREATE VIEW dv (k, v) AS SELECT k, v FROM d2 WHERE v > 0;" >/dev/null # P2 S7
 "$BIN" dump "$C" --batch 4 > "$WORK/d.sql" || fail "imagedb dump"
-expect "COPY c FROM STDIN (BATCH 4);" "$(cat "$WORK/d.sql")"
+expect "COPY c FROM STDIN (FORMAT csv, BATCH 4);" "$(cat "$WORK/d.sql")" # integ I2: the dump names its format
 expect "CREATE UNIQUE INDEX d2v ON d2 (v);" "$(cat "$WORK/d.sql")"
 nc=$("$BIN" sql "$C" --csv -c "SELECT COUNT(*) FROM c;" | tail -1) # 12, or 10 without script(1) above
 expect "CREATE VIEW dv (k, v) AS SELECT k, v FROM d2 WHERE v > 0;" "$(cat "$WORK/d.sql")"

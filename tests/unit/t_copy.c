@@ -471,7 +471,8 @@ static void t_copy_forms(void)
     EXPECT(csv("COPY f FROM 'data.csv'"), "ERR expected STDIN (COPY reads the client's stream; no file names)");
     EXPECT(csv("COPY f TO '/tmp/out.csv'"), "ERR expected STDOUT (COPY writes to the client's stream; no file names)");
     EXPECT(csv("COPY (SELECT 1) FROM STDIN"), "ERR expected TO STDOUT after COPY's query");
-    EXPECT(csv("COPY f FROM STDIN (FORMAT text)"), "ERR expected CSV after FORMAT (the one format)");
+    EXPECT(csv("COPY f FROM STDIN (FORMAT text)"), "COPY 0"); /* f2next task 6: PostgreSQL's text format (copy_text) */
+    EXPECT(csv("COPY f FROM STDIN (FORMAT binary)"), "ERR expected CSV or TEXT after FORMAT");
     EXPECT(csv("COPY f FROM STDIN (HEADER, HEADER)"), "ERR a COPY option given twice");
     EXPECT(csv("COPY f FROM STDIN (QUOTE '\"')"), "ERR expected a COPY option");
     EXPECT(csv("COPY f FROM STDIN (DELIMITER '\"')"), "ERR COPY's DELIMITER is one ASCII byte, not a quote, CR or LF");
@@ -751,7 +752,7 @@ static void t_copy_dump(void)
     if (!d1.p || strncmp(d1.p, head, strlen(head)) || d1.n <= strlen(tail) || strcmp(d1.p + d1.n - strlen(tail), tail))
         fprintf(stderr, "    the dump: %.160s ... %s\n", d1.p ? d1.p : "(none)", d1.p && d1.n > 120 ? d1.p + d1.n - 120 : "");
     CHECK(d1.p && !strncmp(d1.p, head, strlen(head)) && d1.n > strlen(tail) && !strcmp(d1.p + d1.n - strlen(tail), tail));
-    CHECK(!strstr(d1.p, "gone") && strstr(d1.p, "COPY big FROM STDIN (BATCH 1000);\n"));
+    CHECK(!strstr(d1.p, "gone") && strstr(d1.p, "COPY big FROM STDIN (FORMAT csv, BATCH 1000);\n"));
     CHECK(!strstr(d1.p, "line1") && !strstr(d1.p, "late") && strstr(d1.p, "jr.")); /* the erased rows' texts gone */
     imdb_session_close(&g_s);
     OK(ship_to_file(p, 0, sf, E));
@@ -804,7 +805,7 @@ static void t_copy_dump_refused(void)
     OK(imdb_commit(db, E));
     outb d = {0};
     CHECK(imdb_dump(db, 0, outb_write, &d, E) == IMDB_ERR_UNSUPPORTED && strstr(g_e.msg, "whole seconds"));
-    CHECK(d.p && strstr(d.p, "COPY a FROM STDIN (BATCH 10000);\n1\n\\.\n") && !strstr(d.p, "CREATE TABLE b") &&
+    CHECK(d.p && strstr(d.p, "COPY a FROM STDIN (FORMAT csv, BATCH 10000);\n1\n\\.\n") && !strstr(d.p, "CREATE TABLE b") &&
           !strstr(d.p, "the end of the dump"));
     CHECK(imdb_dump(db, IMDB_MAX_OPS_PER_COMMIT + 1u, outb_write, &d, E) == IMDB_ERR_INVALID);
     /* a writer failing inside a table's COPY: the dump fails there, without its totals, and leaves nothing held (the
@@ -840,7 +841,7 @@ static void t_copy_dump_ckey(void)
     outb d1 = {0}, d2 = {0};
     OK(imdb_dump(db, 0, outb_write, &d1, E));
     CHECK(d1.p && strstr(d1.p, "CREATE TABLE pair (v INT64, b TEXT, a INT64, PRIMARY KEY (a, b)) RETENTION FOREVER;\n"));
-    CHECK(d1.p && strstr(d1.p, " (BATCH 10000);\n1,y,2\n2,x,2\n3,\"\",-1\n,z,0\n\\.\n")); /* as the scan walks them, NULL empty */
+    CHECK(d1.p && strstr(d1.p, " (FORMAT csv, BATCH 10000);\n1,y,2\n2,x,2\n3,\"\",-1\n,z,0\n\\.\n")); /* as the scan walks them, NULL empty */
     imdb_session_close(&g_s);
     imdb_close(db);
     OK(imdb_init_primary(q, NULL, E));
@@ -1015,7 +1016,285 @@ static void t_copy_tz(void)
     done(db);
 }
 
+/* f2next task 6: COPY in PostgreSQL's text format (FORMAT text), both ways. Every type's round trip (the CSV edge rows
+ * loaded, written as text, read back in pieces of every size: the same table); PostgreSQL 14's bytes for the escapes,
+ * NULL and the empty string, both ways (f2next/copy/pg_text.out); NULL and DELIMITER; the line \. that ends the data; a
+ * query's rows; BATCH; every refusal by line and field, no value in it, the table unchanged; the options' rules */
+static const refusal g_text_refusals[] = {
+    {"1\tSECRET\\q\n", "COPY line 1, field 2: an escape the text format does not define"},
+    {"1\tSECRET\\xg\n", "COPY line 1, field 2: \\x without a hex digit"},
+    {"1\tSECRET\\400\n", "COPY line 1, field 2: an octal escape past \\377"},
+    {"1\tSECRET\\\n2\tb\n", "COPY line 1, field 2: a backslash before a line end"},
+    {"1\tSECRET\\", "COPY line 1, field 2: a backslash the data ends with"},
+    {"\\", "COPY line 1, field 1: a backslash the data ends with"}, /* fuzz_csv's find: a record's first byte, the data's last */
+    {"1\tSECRET\n\\", "COPY line 2, field 1: a backslash the data ends with"},
+    {"1\tSE\\.CRET\n", "COPY line 1, field 2: \\. inside a line"},
+    {"1\tSECRET\n\\.\n2\tb\n", "COPY line 3: data after the line \\. that ends it"},
+    {"\\.SECRET\n", "COPY line 1: \\. then more on its line"},
+    {"1\tSECRET\r2\tb\n", "COPY line 1, field 2: a CR not followed by LF"},
+    {"1\tSECRET\n2\tb\r\n", "COPY line 2, field 2: line ends mixed"},
+    {"1\tSECRET\tmore\n", "COPY line 1: 3 fields, the columns are 2"},
+    {"1\tSECRET\\0\n", "COPY line 1, column s: TEXT that is not UTF-8, or holds a NUL"},
+    {"1\tSECRET\\377\n", "COPY line 1, column s: TEXT that is not UTF-8, or holds a NUL"},
+    {"\\N\tSECRET\n", "COPY line 1, column id: NULL (the NULL string) in a NOT NULL column"},
+    {"x1\tSECRET\n", "COPY line 1, column id: invalid integer literal"},
+    {"\xEF\xBB\xBF" "1\tSECRET\n", "COPY line 1, field 1: the data begins with a byte-order mark"},
+};
+
+static void t_copy_text(void)
+{
+    imdb_db *db = open_fresh();
+    CHECK(db);
+    if (!db) return;
+    CHECK(run("CREATE TABLE t " SCHEMA) == 0 && run("CREATE TABLE t2 " SCHEMA) == 0);
+    /* every type: the edge rows (NULLs, '', a newline and a CR LF in TEXT, delimiters, quotes, \., UTF-8) as text */
+    size_t n = edge_data(g_d1, sizeof g_d1, 1, true);
+    EXPECT(copy_in("COPY t FROM STDIN (HEADER)", g_d1, n, 0), "COPY 8");
+    snprintf(g_t1, sizeof g_t1, "%s", copy_out("COPY t TO STDOUT (HEADER)")); /* the CSV form to compare by */
+    snprintf(g_d2, sizeof g_d2, "%s", copy_out("COPY t TO STDOUT (FORMAT text)"));
+    CHECK(strstr(g_d2, "line one\\nline two\\r\\nline three") != NULL && strstr(g_d2, "\t\\N\t") != NULL);
+    static const size_t pieces[] = {0, 1, 2, 3, 5, 7, 64, 4096};
+    for (size_t k = 0; k < sizeof pieces / sizeof *pieces; k++) {
+        CHECK(run("DELETE FROM t2") == 0);
+        EXPECT(copy_in("COPY t2 FROM STDIN (FORMAT text)", g_d2, strlen(g_d2), pieces[k]), "COPY 8");
+        EXPECT(copy_out("COPY t2 TO STDOUT (HEADER)"), g_t1);
+        EXPECT(copy_out("COPY t2 TO STDOUT (FORMAT text)"), g_d2);
+    }
+    char a[1 << 16];
+    snprintf(a, sizeof a, "%s", csv("SELECT * FROM t ORDER BY id"));
+    EXPECT(csv("SELECT * FROM t2 ORDER BY id"), a);
+    EXPECT(csv("SELECT COUNT(*) FROM t2 WHERE s IS NULL"), "count\n1\n");
+    EXPECT(csv("SELECT COUNT(*) FROM t2 WHERE s = ''"), "count\n1\n");
+    /* the other types: TIMESTAMPTZ, UUID, BYTEA (its text begins with a backslash, written \\x...), INTERVAL, an ENUM, a
+     * wide DECIMAL, a TEXT of backslashes and a TEXT \N (written \\N: never NULL); a NULL of each */
+    CHECK(run("CREATE TYPE mood AS ENUM ('sad', 'ok')") == 0);
+    static const char oschema[] = "(id INT64 PRIMARY KEY, tz TIMESTAMPTZ NULL, u UUID NULL, b BYTEA NULL, iv INTERVAL NULL, m mood "
+                                  "NULL, w DECIMAL(38,10) NULL, s TEXT NULL)";
+    char oq[400];
+    snprintf(oq, sizeof oq, "CREATE TABLE o %s", oschema);
+    CHECK(run(oq) == 0);
+    snprintf(oq, sizeof oq, "CREATE TABLE o2 %s", oschema);
+    CHECK(run(oq) == 0);
+    CHECK(run("INSERT INTO o VALUES (1, '2026-03-08 07:30:00+00', '00000000-0000-0000-0000-000000000000', '\\x', "
+              "'1 year 2 mons 3 days 04:05:06.789', 'sad', 1234567890123456789012345678.0123456789, 'a\\b\\\\c'), "
+              "(2, '9999-12-31 23:59:59.999999+00', 'ffffffff-ffff-ffff-ffff-ffffffffffff', '\\x00ff10', '-1 days', 'ok', "
+              "-9999999999999999999999999999.9999999999, '\\N'), (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL)") == 0);
+    snprintf(g_d2, sizeof g_d2, "%s", copy_out("COPY o TO STDOUT (FORMAT text)"));
+    CHECK(strstr(g_d2, "\t\\\\x00ff10\t") != NULL && strstr(g_d2, "\ta\\\\b\\\\\\\\c\n") != NULL && strstr(g_d2, "\t\\\\N\n") != NULL);
+    char orows[4096];
+    snprintf(orows, sizeof orows, "%s", csv("SELECT * FROM o ORDER BY id"));
+    for (size_t k = 0; k < sizeof pieces / sizeof *pieces; k++) {
+        CHECK(run("DELETE FROM o2") == 0);
+        EXPECT(copy_in("COPY o2 FROM STDIN (FORMAT text)", g_d2, strlen(g_d2), pieces[k]), "COPY 3");
+        EXPECT(copy_out("COPY o2 TO STDOUT (FORMAT text)"), g_d2);
+        EXPECT(csv("SELECT * FROM o2 ORDER BY id"), orows);
+    }
+    EXPECT(csv("SELECT s IS NULL AS n, LENGTH(s) AS l FROM o2 WHERE id = 2"), "n,l\nfalse,2\n");
+    /* a delimiter that is a hex digit: \x4A reads A as a digit (PostgreSQL 14: id 3, J, r) */
+    CHECK(run("CREATE TABLE ca (id INT64 PRIMARY KEY, t TEXT NULL, u TEXT NULL)") == 0);
+    EXPECT(copy_in("COPY ca FROM STDIN (FORMAT text, DELIMITER 'A')", "3A\\x4AAr\n", 9, 0), "COPY 1");
+    EXPECT(csv("SELECT t, u FROM ca"), "t,u\n\"J\",\"r\"\n");
+    /* PostgreSQL 14's bytes: the escapes written, NULL as \N, the empty string empty */
+    CHECK(run("CREATE TABLE x (id INT64 PRIMARY KEY, s TEXT NULL)") == 0);
+    static const char in[] = "1\tplain\n2\t\\N\n3\t\n4\ttab\\there\n5\tnl\\nback\\\\slash\n6\toct\\101\\x42\\x4z\n"
+                             "7\tesc \\b\\f\\r\\v\n8\tdelim\\\tx\n";
+    static const char out[] = "1\tplain\n2\t\\N\n3\t\n4\ttab\\there\n5\tnl\\nback\\\\slash\n6\toctAB\x04z\n"
+                              "7\tesc \\b\\f\\r\\v\n8\tdelim\\tx\n";
+    for (size_t k = 0; k < sizeof pieces / sizeof *pieces; k++) {
+        CHECK(run("DELETE FROM x") == 0);
+        EXPECT(copy_in("COPY x FROM STDIN (FORMAT text)", in, sizeof in - 1, pieces[k]), "COPY 8");
+        EXPECT(copy_out("COPY x TO STDOUT (FORMAT text)"), out);
+    }
+    EXPECT(csv("SELECT id, LENGTH(s) AS n FROM x WHERE id IN (2, 3, 4, 5, 6, 7, 8) ORDER BY id"),
+           "id,n\n2,\n3,0\n4,8\n5,13\n6,7\n7,8\n8,7\n");
+    /* the end of the data: \. on its own line (LF or CR LF), or the stream's end; an empty stream */
+    CHECK(run("DELETE FROM x") == 0);
+    EXPECT(copy_in("COPY x FROM STDIN (FORMAT text)", "1\ta\n\\.\n", 7, 1), "COPY 1");
+    EXPECT(copy_in("COPY x FROM STDIN (FORMAT text)", "2\tb\r\n\\.\r\n", 9, 2), "COPY 1");
+    EXPECT(copy_in("COPY x FROM STDIN (FORMAT text)", "3\tc\n\\.", 6, 0), "COPY 1");
+    EXPECT(copy_in("COPY x FROM STDIN (FORMAT text)", "\\.\n", 3, 0), "COPY 0");
+    EXPECT(copy_in("COPY x FROM STDIN (FORMAT text)", "", 0, 0), "COPY 0");
+    EXPECT(copy_in("COPY x FROM STDIN (FORMAT text)", "4\tlast", 6, 1), "COPY 1"); /* no line end */
+    EXPECT(copy_in("COPY x FROM STDIN (FORMAT text)", "5\t", 2, 0), "COPY 1");     /* a delimiter, then the end: '' */
+    EXPECT(csv("SELECT id, s FROM x ORDER BY id"), "id,s\n1,\"a\"\n2,\"b\"\n3,\"c\"\n4,\"last\"\n5,\"\"\n");
+    /* NULL 'x' and DELIMITER '|', both ways; a value written as the NULL string refused, never lost */
+    CHECK(run("DELETE FROM x") == 0);
+    EXPECT(copy_in("COPY x FROM STDIN (FORMAT text, DELIMITER '|', NULL 'NULL')", "1|NULL\n2|a\\|b\n3|\n", 17, 1), "COPY 3");
+    EXPECT(csv("SELECT id, s IS NULL AS n, s FROM x ORDER BY id"), "id,n,s\n1,true,\n2,false,\"a|b\"\n3,false,\"\"\n");
+    EXPECT(copy_out("COPY x TO STDOUT (FORMAT text, DELIMITER '|', NULL 'NULL')"), "1|NULL\n2|a\\|b\n3|\n");
+    EXPECT(copy_in("COPY x FROM STDIN (FORMAT text, NULL 'NULL')", "4\t\\N\n", 5, 0), "ERR an escape the text format does not define");
+    EXPECT(copy_out("COPY x TO STDOUT (FORMAT text, NULL '')"), "ERR a value is written as the NULL string");
+    CHECK(run("INSERT INTO x VALUES (9, 'NULL')") == 0);
+    EXPECT(copy_out("COPY x TO STDOUT (FORMAT text, NULL 'NULL')"), "ERR a value is written as the NULL string");
+    EXPECT(copy_out("COPY x TO STDOUT (FORMAT text)"), "1\t\\N\n2\ta|b\n3\t\n9\tNULL\n");
+    CHECK(run("DELETE FROM x") == 0);
+    EXPECT(copy_in("COPY x FROM STDIN (FORMAT text, NULL '')", "1\t\n2\t\\N\n", 8, 0), "ERR an escape the text format does not define");
+    EXPECT(copy_in("COPY x FROM STDIN (FORMAT text, NULL '')", "1\t\n", 3, 0), "COPY 1");
+    EXPECT(csv("SELECT COUNT(*) FROM x WHERE s IS NULL"), "count\n1\n");
+    /* a query's rows; BATCH */
+    EXPECT(copy_out("COPY (SELECT 1 AS a, 'x\ty' AS b, NULL AS c) TO STDOUT (FORMAT text)"), "1\tx\\ty\t\\N\n");
+    CHECK(run("DELETE FROM x") == 0);
+    EXPECT(copy_in("COPY x FROM STDIN (FORMAT text, BATCH 2)", "1\ta\n2\tb\n3\tc\n", 12, 1), "COPY 3");
+    /* every refusal by line and field, never a value, the table as it was */
+    CHECK(run("DELETE FROM x") == 0 && run("INSERT INTO x VALUES (100, 'kept')") == 0);
+    CHECK(run("CREATE TABLE r (id INT64 PRIMARY KEY, s TEXT NULL)") == 0 && run("INSERT INTO r VALUES (100, 'kept')") == 0);
+    char before[4096];
+    snprintf(before, sizeof before, "%s", csv("SELECT * FROM r ORDER BY id"));
+    for (size_t i = 0; i < sizeof g_text_refusals / sizeof g_text_refusals[0]; i++) {
+        for (size_t piece = 0; piece <= 3; piece += 3) {
+            const char *got = copy_in("COPY r FROM STDIN (FORMAT text)", g_text_refusals[i].data, strlen(g_text_refusals[i].data), piece);
+            char want[300];
+            snprintf(want, sizeof want, "ERR %s", g_text_refusals[i].msg);
+            EXPECT(got, want);
+            CHECK(strstr(got, "SECRET") == NULL);
+            EXPECT(csv("SELECT * FROM r ORDER BY id"), before);
+        }
+    }
+    char *big = malloc(70000);
+    CHECK(big);
+    if (big) {
+        size_t m = (size_t)snprintf(big, 70000, "1\t");
+        memset(big + m, 'y', IMDB_MAX_TEXT + 1);
+        m += IMDB_MAX_TEXT + 1;
+        EXPECT(copy_in("COPY r FROM STDIN (FORMAT text)", big, m, 0), "ERR COPY line 1, field 2: a field longer than 65535 bytes");
+        free(big);
+    }
+    /* the options: PostgreSQL 14's rules for text (HEADER CSV's alone; the delimiter's bytes; NULL's), NULL text's alone */
+    EXPECT(csv("COPY r FROM STDIN (FORMAT text, HEADER)"), "ERR HEADER is FORMAT csv's");
+    EXPECT(csv("COPY r FROM STDIN (FORMAT text, DELIMITER '\\')"), "ERR not a backslash, a period, a lowercase letter, a digit");
+    EXPECT(csv("COPY r FROM STDIN (DELIMITER 'a', FORMAT text)"), "ERR not a backslash, a period, a lowercase letter, a digit");
+    EXPECT(csv("COPY r FROM STDIN (FORMAT text, DELIMITER '.')"), "ERR not a backslash, a period");
+    EXPECT(csv("COPY r FROM STDIN (FORMAT text, DELIMITER '1')"), "ERR not a backslash, a period");
+    EXPECT(csv("COPY r FROM STDIN (FORMAT text, DELIMITER '|', NULL 'a|b')"), "ERR COPY's NULL string holds no delimiter");
+    EXPECT(csv("COPY r FROM STDIN (FORMAT text, NULL 'a\nb')"), "ERR COPY's NULL string holds no CR or LF");
+    EXPECT(csv("COPY r FROM STDIN (NULL 'x')"), "ERR NULL is FORMAT text's");
+    EXPECT(csv("COPY r FROM STDIN (FORMAT binary)"), "ERR expected CSV or TEXT after FORMAT");
+    EXPECT(csv("COPY r FROM STDIN (FORMAT text, FORMAT csv)"), "ERR a COPY option given twice");
+    EXPECT(copy_in("COPY r FROM STDIN (FORMAT text, DELIMITER 'Z')", "7Zz\n", 4, 0), "COPY 1");
+    EXPECT(copy_in("COPY r FROM STDIN (FORMAT text, DELIMITER '\"')", "8\"q\n", 4, 0), "COPY 1");
+    EXPECT(copy_in("COPY r FROM STDIN (FORMAT csv)", "9,c\n", 4, 0), "COPY 1");
+    CHECK(run("VERIFY") == 0);
+    done(db);
+}
+
+/* integ (I1): the text format both ways on a format-2 keyless table (IMDB_FORMAT2_TESTS=1, as t_keyless makes one): rows
+ * repeated whole and NULLs kept, written back in the order they came (a keyless row's default order its version's), read in
+ * pieces into a second keyless table and written again the same, in memory, after a CHECKPOINT and after a full replay; a
+ * query's rows; a refusal leaving the table as it was; a value written as the NULL string refused; VERIFY and the auditor */
+/* integ I2 (the coordinator's 16:5x decision): a session whose bare COPY is text (copy_text_default: the PostgreSQL front
+ * end's) reads and writes PostgreSQL's text format for a COPY naming no FORMAT, held to text's rules; FORMAT csv written
+ * stays CSV; every other session's bare COPY stays CSV, so a dump written before the dump named its format (a bare COPY of
+ * CSV lines: a NULL the empty field, '' quoted) restores to the same rows */
+static void t_copy_session_text(void)
+{
+    imdb_db *db = open_fresh();
+    CHECK(db);
+    if (!db) return;
+    CHECK(run("CREATE TABLE k (a INT64 PRIMARY KEY, s TEXT NULL)") == 0);
+    static const char old[] = "1,\n2,\"\"\n3,x\n"; /* an old dump's lines: NULL, '', x */
+    EXPECT(copy_in("COPY k FROM STDIN (BATCH 10000)", old, sizeof old - 1, 0), "COPY 3");
+    EXPECT(csv("SELECT a, s IS NULL AS n, s FROM k ORDER BY a"), "a,n,s\n1,true,\n2,false,\"\"\n3,false,\"x\"\n");
+    EXPECT(copy_out("COPY k TO STDOUT"), old);
+    g_s.copy_text_default = true; /* the PostgreSQL front end's session */
+    CHECK(run("DELETE FROM k") == 0);
+    static const char txt[] = "1\t\\N\n2\t\n3\tx\n"; /* pgbench -i's form: tab-separated, \N a NULL */
+    EXPECT(copy_in("COPY k FROM STDIN", txt, sizeof txt - 1, 1), "COPY 3");
+    EXPECT(csv("SELECT a, s IS NULL AS n, s FROM k ORDER BY a"), "a,n,s\n1,true,\n2,false,\"\"\n3,false,\"x\"\n");
+    EXPECT(copy_out("COPY k TO STDOUT"), txt);
+    EXPECT(copy_out("COPY (SELECT a, s FROM k WHERE a > 1) TO STDOUT"), "2\t\n3\tx\n");
+    EXPECT(copy_out("COPY k TO STDOUT (DELIMITER '|')"), "1|\\N\n2|\n3|x\n");
+    EXPECT(copy_out("COPY k TO STDOUT (FORMAT csv)"), old); /* written: CSV */
+    CHECK(run("DELETE FROM k") == 0);
+    EXPECT(copy_in("COPY k FROM STDIN (FORMAT csv)", old, sizeof old - 1, 0), "COPY 3");
+    EXPECT(csv("SELECT a, s IS NULL AS n, s FROM k ORDER BY a"), "a,n,s\n1,true,\n2,false,\"\"\n3,false,\"x\"\n");
+    EXPECT(copy_out("COPY k TO STDOUT (HEADER)"), "ERR COPY's HEADER is FORMAT csv's (PostgreSQL's rule)");
+    EXPECT(copy_out("COPY k TO STDOUT (DELIMITER 'a')"), "ERR COPY's DELIMITER in FORMAT text is one ASCII byte, not a "
+                                                       "backslash, a period, a lowercase letter, a digit, CR or LF");
+    /* the difference kept narrow on purpose: the parser holds a bare COPY to CSV's rules, so a NULL string needs FORMAT text */
+    EXPECT(copy_out("COPY k TO STDOUT (NULL 'x')"), "ERR COPY's NULL is FORMAT text's (CSV's NULL is the unquoted empty field)");
+    EXPECT(copy_out("COPY k TO STDOUT (FORMAT text, NULL 'nil')"), "1\tnil\n2\t\n3\tx\n");
+    g_s.copy_text_default = false; /* every other session: CSV again */
+    EXPECT(copy_out("COPY k TO STDOUT"), old);
+    done(db);
+}
+
+static void t_copy_text_keyless(void)
+{
+    imdb_db *db = open_fresh();
+    CHECK(db);
+    if (!db) return;
+    char dir[600]; /* open_fresh's (test_tmpdir gives a new directory at each call) */
+    snprintf(dir, sizeof dir, "%s", db->path);
+    imdb_err e = {0};
+    setenv("IMDB_FORMAT2_TESTS", "1", 1);
+    int rc = imdb_upgrade(db, 2, &e);
+    unsetenv("IMDB_FORMAT2_TESTS");
+    CHECK(rc == 0);
+    if (rc) {
+        fprintf(stderr, "    upgrade: %s\n", e.msg);
+        done(db);
+        return;
+    }
+    CHECK(run("CREATE TABLE k (a INT64 NULL, s TEXT NULL, ts TIMESTAMP NULL)") == 0);
+    CHECK(run("CREATE TABLE k2 (a INT64 NULL, s TEXT NULL, ts TIMESTAMP NULL)") == 0);
+    static const char in[] = "1\tdup\t2026-01-01 00:00:00\n1\tdup\t2026-01-01 00:00:00\n\\N\t\\N\t\\N\n"
+                             "2\ttab\\there\\\\x\\nnl\t\\N\n1\tdup\t2026-01-01 00:00:00\n3\t\t1999-12-31 23:59:59\n";
+    static const size_t pieces[] = {0, 1, 2, 7};
+    EXPECT(copy_in("COPY k FROM STDIN (FORMAT text)", in, sizeof in - 1, 1), "COPY 6");
+    EXPECT(copy_out("COPY k TO STDOUT (FORMAT text)"), in);
+    EXPECT(csv("SELECT COUNT(*) AS n, COUNT(a) AS na, COUNT(s) AS ns FROM k"), "n,na,ns\n6,5,5\n");
+    EXPECT(csv("SELECT LENGTH(s) AS l FROM k WHERE a = 2"), "l\n13\n");
+    for (size_t i = 0; i < sizeof pieces / sizeof *pieces; i++) {
+        CHECK(run("DELETE FROM k2") == 0);
+        snprintf(g_d2, sizeof g_d2, "%s", copy_out("COPY k TO STDOUT (FORMAT text)"));
+        EXPECT(copy_in("COPY k2 FROM STDIN (FORMAT text)", g_d2, strlen(g_d2), pieces[i]), "COPY 6");
+        EXPECT(copy_out("COPY k2 TO STDOUT (FORMAT text)"), in);
+    }
+    EXPECT(copy_out("COPY (SELECT a, s FROM k WHERE a = 1) TO STDOUT (FORMAT text)"), "1\tdup\n1\tdup\n1\tdup\n");
+    EXPECT(copy_out("COPY k (s, a) TO STDOUT (FORMAT text, DELIMITER '|', NULL 'nil')"),
+           "dup|1\ndup|1\nnil|nil\ntab\\there\\\\x\\nnl|2\ndup|1\n|3\n");
+    EXPECT(copy_out("COPY k TO STDOUT (FORMAT text, NULL '')"), "ERR a value is written as the NULL string");
+    EXPECT(copy_in("COPY k FROM STDIN (FORMAT text)", "4\tok\t\\N\n5\tbad\\q\t\\N\n", 19, 0),
+           "ERR COPY line 2, field 2: an escape the text format does not define");
+    EXPECT(csv("SELECT COUNT(*) AS n FROM k"), "n\n6\n");
+    CHECK(run("CHECKPOINT") == 0);
+    EXPECT(copy_out("COPY k TO STDOUT (FORMAT text)"), in);
+    EXPECT(copy_in("COPY k FROM STDIN (FORMAT text, NULL 'x')", "1\tdup\tx\n", 8, 3), "COPY 1"); /* past the CHECKPOINT: the log's */
+    char want[512];
+    snprintf(want, sizeof want, "%s1\tdup\t\\N\n", in);
+    EXPECT(copy_out("COPY k TO STDOUT (FORMAT text)"), want);
+    CHECK(run("VERIFY") == 0);
+    char dig[512];
+    snprintf(dig, sizeof dig, "%s", csv("SHOW DIGEST"));
+    imdb_session_close(&g_s);
+    imdb_close(db);
+    imdb_open_opts o = {.sync = 0, .full_replay = true}; /* the log alone: COPY's rows as the writer took them */
+    db = NULL;
+    CHECK(imdb_open(dir, &o, &db, &e) == 0);
+    if (!db) {
+        free(g_io.out);
+        g_io.out = NULL;
+        return;
+    }
+    imdb_session_init(&g_s, db);
+    imdb_session_copy_io(&g_s, mem_read, mem_write, &g_io);
+    CHECK(db->format == 2);
+    EXPECT(copy_out("COPY k TO STDOUT (FORMAT text)"), want);
+    EXPECT(csv("SHOW DIGEST"), dig);
+    CHECK(run("VERIFY") == 0);
+    done(db);
+    const char *bin = getenv("IMDB_AUDIT_BIN");
+    if (bin && *bin) {
+        char cmd[1600];
+        snprintf(cmd, sizeof cmd, "'%s' verify '%s' >/dev/null 2>&1", bin, dir);
+        CHECK(system(cmd) == 0);
+    }
+}
+
 const test_case copy_tests[] = {
+    {"copy_text_keyless", t_copy_text_keyless}, /* integ (I1) */
+    {"copy_session_text", t_copy_session_text}, /* integ (I2) */
+    {"copy_text", t_copy_text},
     {"copy_round_trip", t_copy_round_trip},
     {"copy_refusals", t_copy_refusals},
     {"copy_batch", t_copy_batch},

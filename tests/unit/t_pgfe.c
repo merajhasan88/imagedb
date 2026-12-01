@@ -1,6 +1,7 @@
 /* N2a slice 1: server/pgfe.c, the PostgreSQL protocol's pieces apart from the server: each type's text output against
  * PostgreSQL 14's (the libpq smoke in build/oracle holds them to a running PostgreSQL), the OIDs and tags, the startup's
  * every rule, SCRAM against RFC 7677's exchange, and both streams fed in pieces of every size. */
+#include <stdlib.h>
 #include <string.h>
 
 #include <openssl/evp.h>
@@ -499,6 +500,303 @@ static void t_pgfe_streams(void)
 }
 
 
+/* PGCOPY: copy-in's messages. v3 bytes fed in pieces of piece bytes (pull's turn between: its frames taken whenever the
+ * room is none), the IMDBWIR1 frames made: the COPY_DATA bytes joined in data (each frame's bytes at most dmax), the other
+ * frames' types in kinds (D for a run of COPY_DATA, E COPY_DONE, F COPY_FAIL with its text in why, X TERMINATE, ? any
+ * other); false when a frame failed to decode (never: every frame pgfe makes is the codec's) */
+typedef struct cin_out {
+    imdbw_buf data;
+    char kinds[64];
+    char why[IMDBW_MESSAGE_MAX + 1];
+    uint32_t dmax;
+    bool closed, failed;
+    imdbw_buf out; /* the v3 bytes pgfe wrote back (a FATAL) */
+} cin_out;
+
+static bool cin_run(const uint8_t *in, size_t n, size_t piece, cin_out *o)
+{
+    memset(o, 0, sizeof *o);
+    imdbw_buf_init(&o->data);
+    imdbw_buf_init(&o->out);
+    pgfe *f = pgfe_new(7, 9, "alice", "t", false);
+    if (!f) return false;
+    imdbw_buf got;
+    imdbw_buf_init(&got);
+    uint8_t tmp[65536];
+    for (size_t at = 0; at < n; at += piece) {
+        size_t k = piece < n - at ? piece : n - at;
+        while (k && !pgfe_in_room(f) && pgfe_in_pending(f)) {
+            size_t t = pgfe_in_take(f, tmp, sizeof tmp);
+            imdbw_put(&got, tmp, t);
+        }
+        if (!pgfe_in_room(f)) break; /* closed, failed */
+        /* the room bounds a read: a piece past it fed in parts */
+        for (size_t d = 0; d < k;) {
+            size_t r = pgfe_in_room(f);
+            while (!r && pgfe_in_pending(f)) {
+                size_t t = pgfe_in_take(f, tmp, sizeof tmp);
+                imdbw_put(&got, tmp, t);
+                r = pgfe_in_room(f);
+            }
+            if (!r) break;
+            size_t e = k - d < r ? k - d : r;
+            pgfe_in_feed(f, in + at + d, e);
+            d += e;
+        }
+    }
+    while (pgfe_in_pending(f)) {
+        size_t t = pgfe_in_take(f, tmp, sizeof tmp);
+        imdbw_put(&got, tmp, t);
+    }
+    o->closed = pgfe_in_closed(f), o->failed = pgfe_failed(f);
+    size_t on;
+    const uint8_t *op = pgfe_out_peek(f, &on);
+    imdbw_put(&o->out, op, on);
+    pgfe_free(f);
+    bool ok = !got.err;
+    size_t at = 0, nk = 0;
+    while (ok && at + IMDBW_HEAD <= got.len) {
+        uint32_t len;
+        uint8_t type;
+        imdb_err e = {0};
+        imdbw_msg m;
+        memset(&m, 0, sizeof m);
+        if (got.p[at + 4] >= PGI_PARSE && got.p[at + 4] <= PGI_LAST) { /* the extended protocol's own, its body whole */
+            len = (uint32_t)got.p[at] | (uint32_t)got.p[at + 1] << 8 | (uint32_t)got.p[at + 2] << 16 | (uint32_t)got.p[at + 3] << 24;
+            if (len < 1 || at + IMDBW_HEAD + len - 1 > got.len) {
+                ok = false;
+                break;
+            }
+            if (nk + 1 < sizeof o->kinds) o->kinds[nk++] = '?';
+            at += IMDBW_HEAD + len - 1;
+            continue;
+        }
+        if (imdbw_head_get(got.p + at, false, &len, &type, &e) || at + IMDBW_HEAD + len - 1 > got.len ||
+            imdbw_msg_get(type, got.p + at + IMDBW_HEAD, len - 1, NULL, &m, &e)) {
+            ok = false;
+            break;
+        }
+        char k = type == IMDBW_COPY_DATA ? 'D' : type == IMDBW_COPY_DONE ? 'E' : type == IMDBW_COPY_FAIL ? 'F' : type == IMDBW_TERMINATE ? 'X' : '?';
+        if (type == IMDBW_COPY_DATA) {
+            imdbw_put(&o->data, m.data, m.dlen);
+            if (m.dlen > o->dmax) o->dmax = m.dlen;
+        }
+        if (type == IMDBW_COPY_FAIL && m.ntexts) snprintf(o->why, sizeof o->why, "%.*s", (int)m.texts[0].len, (const char *)m.texts[0].p);
+        if ((k != 'D' || !nk || o->kinds[nk - 1] != 'D') && nk + 1 < sizeof o->kinds) o->kinds[nk++] = k;
+        imdbw_msg_free(&m);
+        at += IMDBW_HEAD + len - 1;
+    }
+    ok = ok && at == got.len;
+    imdbw_buf_free(&got);
+    return ok;
+}
+
+static void cin_free(cin_out *o)
+{
+    imdbw_buf_free(&o->data);
+    imdbw_buf_free(&o->out);
+}
+
+/* an ErrorResponse among v3 bytes: its severity and SQLSTATE */
+static bool v3_err(const imdbw_buf *b, const char *sev, const char *code)
+{
+    char s[32], c[16];
+    snprintf(s, sizeof s, "S%s", sev), snprintf(c, sizeof c, "C%s", code);
+    return b->len > 5 && b->p[0] == 'E' && memmem(b->p, b->len, s, strlen(s) + 1) && memmem(b->p, b->len, c, strlen(c) + 1);
+}
+
+static void t_pgfe_copy(void)
+{
+    /* the stream: CopyData cutting a row, an empty one, one of 40,000 bytes (past a read's room), CopyDone, CopyFail with a
+     * reason past ASCII, Terminate; the COPY_DATA bytes the CopyData bodies joined, in every cut */
+    uint8_t *big = malloc(40000), *in = malloc(41000);
+    CHECK(big && in);
+    if (!big || !in) {
+        free(big), free(in);
+        return;
+    }
+    for (int i = 0; i < 40000; i++) big[i] = (uint8_t)("0123456789,\n"[i % 12]);
+    size_t n = v3_msg(in, 'd', "1,one\n2,tw", 10);
+    n += v3_msg(in + n, 'd', "", 0);
+    n += v3_msg(in + n, 'd', big, 40000);
+    n += v3_msg(in + n, 'c', "", 0);
+    static const char why[] = "the client gave up \xc3\xa9";
+    n += v3_msg(in + n, 'f', why, sizeof why);
+    n += v3_msg(in + n, 'X', "", 0);
+    static const size_t pieces[] = {1, 2, 3, 4, 5, 6, 7, 9, 13, 64, 4095, 4096, 16383, 16384, 16385, 40000, 1u << 20};
+    for (size_t pi = 0; pi < sizeof pieces / sizeof *pieces; pi++) {
+        cin_out o;
+        bool ok = cin_run(in, n, pieces[pi], &o);
+        CHECK(ok && o.closed && !o.failed && !o.out.len);
+        CHECK(!strcmp(o.kinds, "DEFX"));
+        CHECK(o.data.len == 40010 && !memcmp(o.data.p, "1,one\n2,tw", 10) && !memcmp(o.data.p + 10, big, 40000));
+        CHECK(!strcmp(o.why, why));
+        CHECK(o.dmax <= 16384); /* never a CopyData held whole: each piece a read's room at most */
+        cin_free(&o);
+    }
+    /* every cut of a small stream (each byte a feed of its own up to the whole): the same frames */
+    {
+        uint8_t sm[128];
+        size_t sn = v3_msg(sm, 'd', "a,b\n", 4);
+        sn += v3_msg(sm + sn, 'H', "", 0);
+        sn += v3_msg(sm + sn, 'S', "", 0);
+        sn += v3_msg(sm + sn, 'd', "c,d\n", 4);
+        sn += v3_msg(sm + sn, 'c', "", 0);
+        for (size_t piece = 1; piece <= sn; piece++) {
+            cin_out o;
+            CHECK(cin_run(sm, sn, piece, &o) && !o.closed && !o.failed);
+            CHECK(!strcmp(o.kinds, "D??DE")); /* Flush and Sync the extended protocol's frames: the server ignores them in a COPY */
+            CHECK(o.data.len == 8 && !memcmp(o.data.p, "a,b\nc,d\n", 8));
+            cin_free(&o);
+        }
+    }
+    /* the refusals: each a FATAL and the stream's end, nothing after it made */
+    {
+        struct {
+            char type;
+            const char *body;
+            uint32_t len;
+            const char *code;
+        } bad[] = {
+            {'c', "xy", 2, "08P01"},          /* CopyDone with a body (PostgreSQL ignores it: the codec's strictness) */
+            {'f', "no nul", 6, "08P01"},      /* CopyFail's text not NUL-terminated */
+            {'f', "a\0b", 4, "08P01"},        /* a NUL inside it */
+            {'f', "", 0, "08P01"},            /* none at all */
+            {'f', "\xff\xfe", 3, "22021"},    /* not UTF-8 */
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+            uint8_t b[64];
+            size_t bn = v3_msg(b, bad[i].type, bad[i].body, bad[i].len);
+            bn += v3_msg(b + bn, 'd', "late", 4); /* never framed: the stream ended */
+            cin_out o;
+            CHECK(cin_run(b, bn, bn, &o) && o.closed && !o.failed);
+            CHECK(!strcmp(o.kinds, "X") && !o.data.len && v3_err(&o.out, "FATAL", bad[i].code));
+            cin_free(&o);
+        }
+        /* a CopyData's length past PostgreSQL's limit: refused at its header; at the limit: taken, its body awaited (a header
+         * alone allocates nothing in proportion) */
+        uint8_t h[10] = {'d'};
+        uint32_t len = PGFE_COPY_DATA_MAX + 5;
+        h[1] = (uint8_t)(len >> 24), h[2] = (uint8_t)(len >> 16), h[3] = (uint8_t)(len >> 8), h[4] = (uint8_t)len;
+        cin_out o;
+        CHECK(cin_run(h, 5, 5, &o) && o.closed && v3_err(&o.out, "FATAL", "08P01"));
+        cin_free(&o);
+        len = PGFE_COPY_DATA_MAX + 4;
+        h[1] = (uint8_t)(len >> 24), h[2] = (uint8_t)(len >> 16), h[3] = (uint8_t)(len >> 8), h[4] = (uint8_t)len;
+        memcpy(h + 5, "12345", 5);
+        CHECK(cin_run(h, 10, 10, &o) && !o.closed && !o.failed && !strcmp(o.kinds, "D") && o.data.len == 5);
+        cin_free(&o);
+        /* a CopyFail's reason past IMDBW_MESSAGE_MAX: cut at a character */
+        uint8_t *lf = malloc(2 * IMDBW_MESSAGE_MAX + 16);
+        if (lf) {
+            char *r = malloc(IMDBW_MESSAGE_MAX + 8);
+            if (r) {
+                memset(r, 'a', IMDBW_MESSAGE_MAX - 1);
+                memcpy(r + IMDBW_MESSAGE_MAX - 1, "\xc3\xa9\xc3\xa9", 5); /* the é straddles the bound */
+                size_t ln = v3_msg(lf, 'f', r, IMDBW_MESSAGE_MAX + 4);
+                CHECK(cin_run(lf, ln, ln, &o) && !o.closed && !strcmp(o.kinds, "F") && strlen(o.why) == IMDBW_MESSAGE_MAX - 1);
+                cin_free(&o);
+                free(r);
+            }
+            free(lf);
+        }
+    }
+    /* every byte of the small stream flipped three ways: whatever is taken is well-formed frames, nothing fails */
+    {
+        uint8_t sm[128], fl[128];
+        size_t sn = v3_msg(sm, 'd', "a,b\n", 4);
+        sn += v3_msg(sm + sn, 'd', "", 0);
+        sn += v3_msg(sm + sn, 'c', "", 0);
+        sn += v3_msg(sm + sn, 'f', "why", 4);
+        static const uint8_t x[] = {0x01, 0x80, 0xff};
+        for (size_t i = 0; i < sn; i++)
+            for (size_t j = 0; j < sizeof x; j++) {
+                memcpy(fl, sm, sn);
+                fl[i] ^= x[j];
+                for (size_t piece = 1; piece <= sn; piece += sn - 1) {
+                    cin_out o;
+                    CHECK(cin_run(fl, sn, piece, &o) && !o.failed);
+                    cin_free(&o);
+                }
+            }
+    }
+    /* outbound: COPY_IN a CopyInResponse (text, no columns listed: COPY_IN carries none), in every cut */
+    {
+        imdbw_buf w;
+        imdbw_buf_init(&w);
+        imdbw_msg ci = {.type = IMDBW_COPY_IN};
+        imdbw_msg_put(&w, &ci, NULL);
+        imdbw_msg rd = {.type = IMDBW_READY, .state = IMDBW_IDLE};
+        imdbw_msg dn = {.type = IMDBW_DONE, .status = {(const uint8_t *)"COPY 3", 6}, .count = 3};
+        imdbw_msg_put(&w, &dn, NULL);
+        imdbw_msg_put(&w, &rd, NULL);
+        static const uint8_t want[] = {'G', 0, 0, 0, 7, 0, 0, 0, 'C', 0, 0, 0, 11, 'C', 'O', 'P', 'Y', ' ', '3', 0, 'Z', 0, 0, 0, 5, 'I'};
+        for (size_t piece = 1; piece <= w.len; piece++) {
+            pgfe *f = pgfe_new(7, 9, "alice", "t", false);
+            if (!f) break;
+            imdbw_buf out;
+            imdbw_buf_init(&out);
+            for (size_t at = 0; at < w.len;) {
+                at += pgfe_out_feed(f, w.p + at, piece < w.len - at ? piece : w.len - at);
+                size_t on;
+                const uint8_t *op = pgfe_out_peek(f, &on);
+                imdbw_put(&out, op, on);
+                pgfe_out_drop(f, on);
+            }
+            CHECK(!pgfe_failed(f) && out.len == sizeof want && !memcmp(out.p, want, sizeof want));
+            imdbw_buf_free(&out);
+            pgfe_free(f);
+        }
+        imdbw_buf_free(&w);
+    }
+    /* integ I2: PGO_COPY's count in the next CopyInResponse (two columns, each format 0), used once: the COPY_IN after the
+     * DONE lists none again; a PGO_COPY of another length, or past a row's columns, fails the translation */
+    {
+        imdbw_buf w;
+        imdbw_buf_init(&w);
+        static const uint8_t two[2] = {0, 2};
+        pgfe_put_frame(&w, PGO_COPY, two, 2);
+        imdbw_msg ci = {.type = IMDBW_COPY_IN};
+        imdbw_msg dn = {.type = IMDBW_DONE, .status = {(const uint8_t *)"COPY 3", 6}, .count = 3};
+        imdbw_msg_put(&w, &ci, NULL);
+        imdbw_msg_put(&w, &dn, NULL);
+        imdbw_msg_put(&w, &ci, NULL);
+        static const uint8_t want[] = {'G', 0, 0, 0, 11, 0, 0, 2, 0, 0, 0, 0, 'C', 0, 0, 0, 11, 'C', 'O', 'P', 'Y', ' ', '3', 0,
+                                       'G', 0, 0, 0, 7, 0, 0, 0};
+        for (size_t piece = 1; piece <= w.len; piece++) {
+            pgfe *f = pgfe_new(7, 9, "alice", "t", false);
+            if (!f) break;
+            imdbw_buf out;
+            imdbw_buf_init(&out);
+            for (size_t at = 0; at < w.len;) {
+                at += pgfe_out_feed(f, w.p + at, piece < w.len - at ? piece : w.len - at);
+                size_t on;
+                const uint8_t *op = pgfe_out_peek(f, &on);
+                imdbw_put(&out, op, on);
+                pgfe_out_drop(f, on);
+            }
+            CHECK(!pgfe_failed(f) && out.len == sizeof want && !memcmp(out.p, want, sizeof want));
+            imdbw_buf_free(&out);
+            pgfe_free(f);
+        }
+        imdbw_buf_free(&w);
+        static const uint8_t bad3[3] = {0, 2, 0}, past[2] = {0xff, 0xff};
+        const uint8_t *bads[2] = {bad3, past};
+        const uint32_t badn[2] = {3, 2};
+        for (int k = 0; k < 2; k++) {
+            imdbw_buf_init(&w);
+            pgfe_put_frame(&w, PGO_COPY, bads[k], badn[k]);
+            pgfe *f = pgfe_new(7, 9, "alice", "t", false);
+            if (!f) break;
+            size_t took = pgfe_out_feed(f, w.p, w.len);
+            CHECK(took <= w.len && pgfe_failed(f));
+            pgfe_free(f);
+            imdbw_buf_free(&w);
+        }
+    }
+    free(big), free(in);
+}
+
 /* slice 2b: the binary forms. PostgreSQL 14's own send bytes (pgx/pqbin's reference run: numeric_send, timestamp_send,
  * date_send, time_send, interval_send, float8send, int2/4/8send, uuid_send, bytea and text) decoded to their values, and
  * those values encoded back to the same bytes; every DECIMAL edge round-tripped; every refusal by its rule */
@@ -955,6 +1253,7 @@ const test_case pgfe_tests[] = {
     {"pgfe_startup", t_pgfe_startup},
     {"pgfe_scram", t_pgfe_scram}, {"pgfe_scram_plus", t_pgfe_scram_plus},
     {"pgfe_streams", t_pgfe_streams},
+    {"pgfe_copy", t_pgfe_copy}, /* PGCOPY */
     {"pgfe_binary", t_pgfe_binary},
     {"pgfe_tz", t_pgfe_tz},
     {"pgfe_sqlstate", t_pgfe_sqlstate},

@@ -499,9 +499,14 @@ static void t_tzsql_refusals(void)
     EXPECT("SELECT tz = w FROM t", "ERR TIMESTAMPTZ with TIMESTAMP");
     EXPECT("SELECT count(*) FROM t WHERE tz > w", "ERR values are not converted");
     EXPECT("SELECT COALESCE(tz, w) FROM t", "ERR values are not converted");
-    EXPECT("INSERT INTO t (id, tz) VALUES (3, TIMESTAMP '2026-01-01 00:00:00')", "ERR expects TIMESTAMPTZ");
-    EXPECT("INSERT INTO t (id, w) VALUES (3, TIMESTAMPTZ '2026-01-01 00:00:00+00')", "ERR expects TIMESTAMP");
-    EXPECT("UPDATE t SET tz = w WHERE id = 1", "ERR expects a TIMESTAMPTZ");
+    /* f2next task 5: an assignment converts (PostgreSQL's assignment cast, the session's zone: tzsql_assign), a comparison
+     * never; the row after is the cast's */
+    CHECK(run("INSERT INTO t (id, tz) VALUES (4, TIMESTAMP '2026-01-01 00:00:00')") == 0);
+    CHECK(run("INSERT INTO t (id, w) VALUES (5, TIMESTAMPTZ '2026-01-01 00:00:00+00')") == 0);
+    CHECK(run("UPDATE t SET tz = w WHERE id = 1") == 0);
+    EXPECT("SELECT id, tz, w FROM t WHERE id IN (1, 4, 5) ORDER BY id",
+           "id,tz,w\n1,2026-01-01 00:00:00+00,2026-01-01 00:00:00\n4,2026-01-01 00:00:00+00,\n5,,2026-01-01 00:00:00\n");
+    CHECK(run("DELETE FROM t WHERE id IN (4, 5)") == 0);
     EXPECT("SELECT tz + 1 FROM t", "ERR arithmetic takes");
     EXPECT("SELECT sum(tz) FROM t", "ERR SUM needs");
     EXPECT("SELECT avg(tz) FROM t", "ERR AVG needs");
@@ -647,7 +652,372 @@ static void t_tzsql_views(void)
     CHECK(audit_dir(p) == 0 && audit_dir(rp) == 0);
 }
 
+/* a statement's one TIMESTAMP or TIMESTAMPTZ cell's microseconds (a parameter's value made from a literal) */
+static int64_t micros_of(const char *sql)
+{
+    imdb_result r;
+    imdb_err_clear(&g_e);
+    int64_t v = INT64_MIN;
+    if (imdb_exec_one(&g_s, sql, strlen(sql), NULL, 0, &r, &g_e)) return v;
+    if (r.nrows == 1 && r.ncols == 1 && !r.cells[0].null) v = r.cells[0].v.i;
+    imdb_result_free(&r);
+    return v;
+}
+
+/* PostgreSQL's assignment cast between TIMESTAMP and TIMESTAMPTZ (f2next task 5): the writing session's zone converts, on
+ * every row write path, both ways, against PostgreSQL 14's answers (f2next/tz/pg.out, pg5.out): America/New_York across
+ * 2026's gap and overlap, Asia/Kathmandu, Australia/Lord_Howe's half-hour change and its gap and overlap, UTC. The log
+ * holds the converted values: a full replay and a replica, each read in another zone, give the same rows, the same digest;
+ * VERIFY and the auditor. What stays refused: a predicate's (a comparison is not an assignment), a CHECK's and a generated
+ * column's (nothing a replica recomputes takes a zone), a DEFAULT's (fixed at its CREATE, where PostgreSQL converts at each
+ * insert), a value past TIMESTAMP's range */
+static void t_tzsql_assign(void)
+{
+    char p[600], rp[600], sf[600];
+    snprintf(p, sizeof p, "%s/primary", test_tmpdir());
+    snprintf(rp, sizeof rp, "%s/replica", test_tmpdir());
+    snprintf(sf, sizeof sf, "%s/stream", test_tmpdir());
+    imdb_err e = {0};
+    CHECK(imdb_init(p, false, NULL, &e) == 0 && imdb_init(rp, true, p, &e) == 0);
+    imdb_db *db = open_at(p);
+    CHECK(db);
+    if (!db) return;
+    CHECK(run("CREATE TABLE a (id INT64 PRIMARY KEY, ts TIMESTAMP, tz TIMESTAMPTZ, stz TIMESTAMPTZ, sts TIMESTAMP)") == 0);
+    CHECK(run("CREATE TABLE s (id INT64 PRIMARY KEY, stz TIMESTAMPTZ, sts TIMESTAMP)") == 0);
+    static const struct {
+        const char *zone, *tz_in, *ts_out; /* a TIMESTAMPTZ into a TIMESTAMP column: the zone's wall clock */
+        const char *ts_in, *tz_out;        /* a TIMESTAMP into a TIMESTAMPTZ column: the wall clock's instant, shown in UTC */
+    } k[] = {
+        {"America/New_York", "2026-03-08 06:59:59+00", "2026-03-08 01:59:59", "2026-03-08 01:59:59", "2026-03-08 06:59:59+00"},
+        {"America/New_York", "2026-03-08 07:00:00+00", "2026-03-08 03:00:00", "2026-03-08 02:00:00", "2026-03-08 07:00:00+00"},
+        {"America/New_York", "2026-11-01 05:30:00+00", "2026-11-01 01:30:00", "2026-03-08 02:30:00", "2026-03-08 07:30:00+00"},
+        {"America/New_York", "2026-11-01 06:30:00+00", "2026-11-01 01:30:00", "2026-11-01 01:30:00", "2026-11-01 06:30:00+00"},
+        {"America/New_York", "2026-07-01 12:00:00+00", "2026-07-01 08:00:00", "2026-11-01 00:59:59", "2026-11-01 04:59:59+00"},
+        {"America/New_York", "2026-07-01 12:00:00+00", "2026-07-01 08:00:00", "2026-11-01 01:00:00", "2026-11-01 06:00:00+00"},
+        {"America/New_York", "2026-07-01 12:00:00+00", "2026-07-01 08:00:00", "2026-11-01 02:00:00", "2026-11-01 07:00:00+00"},
+        {"America/New_York", "2026-07-01 12:00:00+00", "2026-07-01 08:00:00", "2026-03-08 03:00:00", "2026-03-08 07:00:00+00"},
+        {"Asia/Kathmandu", "2026-07-01 12:00:00+00", "2026-07-01 17:45:00", "2026-07-01 12:00:00", "2026-07-01 06:15:00+00"},
+        {"Australia/Lord_Howe", "2026-07-01 12:00:00+00", "2026-07-01 22:30:00", "2026-07-01 12:00:00", "2026-07-01 01:30:00+00"},
+        {"Australia/Lord_Howe", "2026-10-03 15:45:00+00", "2026-10-04 02:45:00", "2026-10-04 02:15:00", "2026-10-03 15:45:00+00"},
+        {"Australia/Lord_Howe", "2026-10-03 15:29:59+00", "2026-10-04 01:59:59", "2026-04-05 01:45:00", "2026-04-04 15:15:00+00"},
+        {"Australia/Lord_Howe", "2026-04-04 14:45:00+00", "2026-04-05 01:45:00", "2026-07-01 12:00:00", "2026-07-01 01:30:00+00"},
+        {"UTC", "2026-07-01 12:00:00+00", "2026-07-01 12:00:00", "2026-07-01 12:00:00", "2026-07-01 12:00:00+00"},
+    };
+    enum { NK = sizeof k / sizeof *k, NP = 9 }; /* nine paths a case, ids 100 * case + path */
+    char q[600];
+    for (int i = 0; i < NK; i++) {
+        snprintf(q, sizeof q, "SET TIME ZONE '%s'", k[i].zone);
+        CHECK(run(q) == 0);
+        int b = 100 * (i + 1);
+        snprintf(q, sizeof q, "INSERT INTO s VALUES (%d, TIMESTAMPTZ '%s', TIMESTAMP '%s')", b, k[i].tz_in, k[i].ts_in);
+        CHECK(run(q) == 0);
+        /* 1 INSERT, typed literals */
+        snprintf(q, sizeof q, "INSERT INTO a (id, ts, tz) VALUES (%d, TIMESTAMPTZ '%s', TIMESTAMP '%s')", b + 1, k[i].tz_in, k[i].ts_in);
+        CHECK(run(q) == 0);
+        /* 2 INSERT, trees of constants */
+        snprintf(q, sizeof q, "INSERT INTO a (id, ts, tz) VALUES (%d, CAST('%s' AS TIMESTAMPTZ), CAST('%s' AS TIMESTAMP))", b + 2,
+                 k[i].tz_in, k[i].ts_in);
+        CHECK(run(q) == 0);
+        /* 3 INSERT, parameters of the other type (the API's; a front end's Bind) */
+        snprintf(q, sizeof q, "SELECT TIMESTAMPTZ '%s'", k[i].tz_in);
+        imdb_value pv[3] = {{.type = IMDB_T_INT64, .i = b + 3}, {.type = IMDB_T_TIMESTAMPTZ, .i = micros_of(q)}};
+        snprintf(q, sizeof q, "SELECT TIMESTAMP '%s'", k[i].ts_in);
+        pv[2] = (imdb_value){.type = IMDB_T_TIMESTAMP, .i = micros_of(q)};
+        CHECK(pv[1].i != INT64_MIN && pv[2].i != INT64_MIN);
+        imdb_result r;
+        const char *ins = "INSERT INTO a (id, ts, tz) VALUES ($1, $2, $3)";
+        imdb_err_clear(&g_e);
+        CHECK(imdb_exec_one(&g_s, ins, strlen(ins), pv, 3, &r, &g_e) == 0);
+        if (!g_e.code) imdb_result_free(&r);
+        /* 4 INSERT ... SELECT */
+        snprintf(q, sizeof q, "INSERT INTO a (id, ts, tz) SELECT id + 4, stz, sts FROM s WHERE id = %d", b);
+        CHECK(run(q) == 0);
+        /* 5 UPDATE SET of the row's own columns; 6 UPDATE SET typed literals; 7 UPDATE ... FROM */
+        snprintf(q, sizeof q, "INSERT INTO a (id, stz, sts) VALUES (%d, TIMESTAMPTZ '%s', TIMESTAMP '%s'), (%d, NULL, NULL), (%d, NULL, "
+                              "NULL)", b + 5, k[i].tz_in, k[i].ts_in, b + 6, b + 7);
+        CHECK(run(q) == 0);
+        snprintf(q, sizeof q, "UPDATE a SET ts = stz, tz = sts WHERE id = %d", b + 5);
+        CHECK(run(q) == 0);
+        snprintf(q, sizeof q, "UPDATE a SET ts = TIMESTAMPTZ '%s', tz = TIMESTAMP '%s' WHERE id = %d", k[i].tz_in, k[i].ts_in, b + 6);
+        CHECK(run(q) == 0);
+        snprintf(q, sizeof q, "UPDATE a SET ts = s.stz, tz = s.sts FROM s WHERE a.id = s.id + 7 AND s.id = %d", b);
+        CHECK(run(q) == 0);
+        /* 8 ON CONFLICT DO UPDATE by EXCLUDED's values; 9 by typed literals */
+        snprintf(q, sizeof q, "INSERT INTO a (id) VALUES (%d), (%d)", b + 8, b + 9);
+        CHECK(run(q) == 0);
+        snprintf(q, sizeof q, "INSERT INTO a (id, stz, sts) VALUES (%d, TIMESTAMPTZ '%s', TIMESTAMP '%s') ON CONFLICT (id) DO UPDATE SET "
+                              "ts = EXCLUDED.stz, tz = EXCLUDED.sts", b + 8, k[i].tz_in, k[i].ts_in);
+        CHECK(run(q) == 0);
+        snprintf(q, sizeof q, "INSERT INTO a (id) VALUES (%d) ON CONFLICT (id) DO UPDATE SET ts = TIMESTAMPTZ '%s', tz = TIMESTAMP '%s'",
+                 b + 9, k[i].tz_in, k[i].ts_in);
+        CHECK(run(q) == 0);
+    }
+    /* every path's row read in UTC (and again in another zone below): PostgreSQL 14's values */
+    imdb_buf want;
+    imdb_buf_init(&want);
+    imdb_buf_put_str(&want, "id,ts,tz\n");
+    for (int i = 0; i < NK; i++)
+        for (int pth = 1; pth <= NP; pth++) {
+            char line[200];
+            snprintf(line, sizeof line, "%d,%s,%s\n", 100 * (i + 1) + pth, k[i].ts_out, k[i].tz_out);
+            imdb_buf_put_str(&want, line);
+        }
+    CHECK(imdb_buf_check(&want, &e) == 0);
+    const char *all = "SELECT id, ts, tz FROM a WHERE id >= 100 AND id % 100 BETWEEN 1 AND 9 ORDER BY id";
+    CHECK(run("SET TIME ZONE 'UTC'") == 0);
+    EXPECT(all, (const char *)want.p);
+    /* the statement's clock: CURRENT_TIMESTAMP into a TIMESTAMP is LOCALTIMESTAMP, LOCALTIMESTAMP into a TIMESTAMPTZ is
+     * CURRENT_TIMESTAMP (outside an overlap); a NULL of the other type is NULL */
+    imdb_clock_freeze(1782907200000000ULL); /* 2026-07-01 12:00:00 UTC */
+    CHECK(run("SET TIME ZONE 'America/New_York'") == 0);
+    CHECK(run("INSERT INTO a (id, ts, sts, tz, stz) VALUES (1, CURRENT_TIMESTAMP, LOCALTIMESTAMP, LOCALTIMESTAMP, CURRENT_TIMESTAMP), "
+              "(2, CAST(NULL AS TIMESTAMPTZ), NULL, CAST(NULL AS TIMESTAMP), NULL)") == 0);
+    imdb_clock_freeze(0);
+    EXPECT("SELECT id, ts, ts = sts AS a, tz = stz AS b FROM a WHERE id < 3 ORDER BY id",
+           "id,ts,a,b\n1,2026-07-01 08:00:00,true,true\n2,,,\n");
+    /* what stays refused */
+    EXPECT("SELECT count(*) FROM a WHERE ts = TIMESTAMPTZ '2026-07-01 12:00:00+00'", "ERR expects TIMESTAMP");
+    EXPECT("SELECT count(*) FROM a WHERE ts = tz", "ERR values are not converted");
+    EXPECT("CREATE TABLE ck (id INT64 PRIMARY KEY, ts TIMESTAMP, tz TIMESTAMPTZ, CHECK (ts < tz))", "ERR values are not converted");
+    EXPECT("CREATE TABLE g1 (id INT64 PRIMARY KEY, tz TIMESTAMPTZ, ts TIMESTAMP GENERATED ALWAYS AS (tz) STORED)", "ERR does not take");
+    EXPECT("CREATE TABLE g2 (id INT64 PRIMARY KEY, ts TIMESTAMP, tz TIMESTAMPTZ GENERATED ALWAYS AS (ts) STORED)", "ERR does not take");
+    EXPECT("CREATE TABLE d1 (id INT64 PRIMARY KEY, ts TIMESTAMP DEFAULT TIMESTAMPTZ '2026-01-01 00:00:00+00')", "ERR expects TIMESTAMP");
+    EXPECT("CREATE TABLE d2 (id INT64 PRIMARY KEY, tz TIMESTAMPTZ DEFAULT LOCALTIMESTAMP)", "ERR not of its type");
+    EXPECT("INSERT INTO a (id, ts) VALUES (3, TIMESTAMPTZ '0001-01-01 00:00:00+00')", "ERR before 0001-01-01 or past 9999-12-31"); /* 0001-12-31 BC there */
+    CHECK(run("SET TIME ZONE 'Asia/Kathmandu'") == 0);
+    EXPECT("INSERT INTO a (id, ts) VALUES (4, TIMESTAMPTZ '9999-12-31 23:59:59+00')", "ERR before 0001-01-01 or past 9999-12-31"); /* 10000-01-01 there */
+    EXPECT("INSERT INTO a (id, tz) VALUES (5, TIMESTAMP '0001-01-01 00:00:00')", "ERR before 0001-01-01 or past 9999-12-31"); /* before 0001-01-01 UTC */
+    EXPECT("SELECT count(*) FROM a WHERE id BETWEEN 3 AND 5", "count\n0\n");
+    CHECK(run("CHECKPOINT") == 0);
+    char dig[512];
+    snprintf(dig, sizeof dig, "%s", csv("SHOW DIGEST"));
+    CHECK(run("SET TIME ZONE 'UTC'") == 0);
+    EXPECT(all, (const char *)want.p);
+    done(db);
+    /* the log holds the values: a full replay and a replica, each read in UTC after a session in Asia/Tokyo */
+    imdb_open_opts o = {.sync = 0, .full_replay = true};
+    imdb_db *fr = NULL;
+    CHECK(imdb_open(p, &o, &fr, &e) == 0);
+    if (fr) {
+        imdb_session_init(&g_s, fr);
+        CHECK(run("SET TIME ZONE 'Asia/Tokyo'") == 0);
+        EXPECT("SELECT ts FROM a WHERE id = 101", "ts\n2026-03-08 01:59:59\n");
+        CHECK(run("SET TIME ZONE 'UTC'") == 0);
+        EXPECT(all, (const char *)want.p);
+        CHECK(!strcmp(csv("SHOW DIGEST"), dig));
+        CHECK(run("VERIFY") == 0);
+        done(fr);
+    }
+    CHECK(ship_to_file(p, 0, sf, &e) == 0);
+    imdb_db *rep = NULL;
+    imdb_open_opts ro = {.sync = 0};
+    CHECK(imdb_open(rp, &ro, &rep, &e) == 0);
+    if (rep) {
+        uint64_t applied = 0;
+        CHECK(apply_file(rep, sf, &applied, &e) == 0);
+        imdb_session_init(&g_s, rep);
+        CHECK(run("SET TIME ZONE 'Australia/Lord_Howe'") == 0);
+        CHECK(run("SET TIME ZONE 'UTC'") == 0);
+        EXPECT(all, (const char *)want.p);
+        CHECK(!strcmp(csv("SHOW DIGEST"), dig));
+        CHECK(run("VERIFY") == 0); /* integ (I1): VERIFY on the replica too */
+        done(rep);
+    }
+    imdb_buf_free(&want);
+    CHECK(audit_dir(p) == 0 && audit_dir(rp) == 0);
+}
+
+/* integ (I1): the assignment cast through UPDATE on a format-2 keyless table (IMDB_FORMAT2_TESTS=1, as t_keyless makes
+ * one), the primary under SET TIME ZONE 'America/New_York': SET of the other type's column, of a typed literal and of the
+ * statement's clock (frozen), both ways, across 2026's gap and overlap (tzsql_assign's answers, PostgreSQL 14's), rows
+ * repeated by a; a predicate still refused. A prepared statement of each cast form described with the run's verdict
+ * (pgbench's INSERT ... CURRENT_TIMESTAMP, an UPDATE of the clock, a typed literal, a declared TIMESTAMPTZ $n). Then a
+ * CHECKPOINT and writes past it; read in UTC; a full replay at the primary's digest, VERIFY; a replica made after, read in
+ * UTC at the same digest, VERIFY; the auditor on both */
+static void t_tzsql_assign_keyless(void)
+{
+    char p[600], rp[600], sf[600];
+    snprintf(p, sizeof p, "%s/primary", test_tmpdir());
+    snprintf(rp, sizeof rp, "%s/replica", test_tmpdir());
+    snprintf(sf, sizeof sf, "%s/stream", test_tmpdir());
+    imdb_err e = {0};
+    CHECK(imdb_init(p, false, NULL, &e) == 0);
+    imdb_db *db = open_at(p);
+    CHECK(db);
+    if (!db) return;
+    setenv("IMDB_FORMAT2_TESTS", "1", 1);
+    int rc = imdb_upgrade(db, 2, &e);
+    unsetenv("IMDB_FORMAT2_TESTS");
+    CHECK(rc == 0);
+    if (rc) {
+        fprintf(stderr, "    upgrade: %s\n", e.msg);
+        done(db);
+        return;
+    }
+    CHECK(run("CREATE TABLE k (a INT64 NULL, ts TIMESTAMP NULL, tz TIMESTAMPTZ NULL, sts TIMESTAMP NULL, stz TIMESTAMPTZ NULL)") == 0);
+    CHECK(run("SET TIME ZONE 'America/New_York'") == 0);
+    CHECK(run("INSERT INTO k (a, sts, stz) VALUES (1, TIMESTAMP '2026-03-08 02:30:00', TIMESTAMPTZ '2026-11-01 05:30:00+00'), "
+              "(1, TIMESTAMP '2026-11-01 01:30:00', TIMESTAMPTZ '2026-11-01 06:30:00+00'), (2, TIMESTAMP '2026-07-01 12:00:00', "
+              "TIMESTAMPTZ '2026-07-01 12:00:00+00'), (3, NULL, NULL), (4, NULL, NULL)") == 0);
+    CHECK(run("UPDATE k SET ts = stz, tz = sts WHERE a < 3") == 0); /* each row's own values, the other type's column */
+    CHECK(run("UPDATE k SET ts = TIMESTAMPTZ '2026-03-08 06:59:59+00', tz = TIMESTAMP '2026-03-08 03:00:00' WHERE a = 3") == 0);
+    imdb_clock_freeze(1782907200000000ULL); /* 2026-07-01 12:00:00 UTC */
+    CHECK(run("UPDATE k SET ts = CURRENT_TIMESTAMP, tz = LOCALTIMESTAMP WHERE a = 4") == 0);
+    EXPECT("UPDATE k SET ts = NULL WHERE ts > tz", "ERR values are not converted"); /* a comparison is not an assignment */
+    /* the cast's forms prepared, both ways: a describe gives the run's verdict (N2a's rule), taken or refused alike. Each
+     * write's value is the frozen clock: 12:00 UTC, 08:00 in New York (a = 5's rows) */
+    const int64_t tz12 = 1782907200000000LL, ts08 = micros_of("SELECT TIMESTAMP '2026-07-01 08:00:00'");
+    CHECK(ts08 == tz12 - 4 * 3600 * 1000000LL);
+    static const struct {
+        const char *sql;
+        uint8_t t2; /* $2's declared type (0: none declared, $1 alone) */
+        bool ok;    /* the run's verdict, the describe's too */
+    } f[] = {
+        {"INSERT INTO k (a, ts) VALUES ($1, CURRENT_TIMESTAMP)", 0, true}, /* pgbench's TPC-B INSERT's form */
+        {"UPDATE k SET ts = CURRENT_TIMESTAMP WHERE a = $1", 0, true},
+        {"INSERT INTO k (a, ts) VALUES ($1, TIMESTAMPTZ '2026-07-01 12:00:00+00')", 0, true},
+        {"UPDATE k SET ts = TIMESTAMPTZ '2026-07-01 12:00:00+00' WHERE a = $1", 0, true},
+        {"UPDATE k SET ts = $2 WHERE a = $1", IMDB_T_TIMESTAMPTZ, true},
+        {"INSERT INTO k (a, ts) VALUES ($1, $2)", IMDB_T_TIMESTAMPTZ, true},
+        {"UPDATE k SET tz = TIMESTAMP '2026-07-01 08:00:00' WHERE a = $1", 0, true}, /* the reverse: a wall clock's instant */
+        {"UPDATE k SET tz = $2 WHERE a = $1", IMDB_T_TIMESTAMP, true},
+        {"INSERT INTO k (a, tz) VALUES ($1, LOCALTIMESTAMP)", 0, true},
+        {"INSERT INTO k (a, tz) VALUES ($1, $2)", IMDB_T_TIMESTAMP, true},
+        {"SELECT a FROM k WHERE a = $1 AND ts = $2", IMDB_T_TIMESTAMPTZ, false}, /* a comparison: never converted */
+        {"UPDATE k SET ts = NULL WHERE a = $1 AND tz = $2", IMDB_T_TIMESTAMP, false},
+    };
+    for (size_t i = 0; i < sizeof f / sizeof *f; i++) {
+        imdb_param_desc decl[2] = {{.type = IMDB_T_INT64}, {.type = f[i].t2}};
+        imdb_err pe = {0};
+        CHECK(imdb_prepare_ex(&g_s, "c", f[i].sql, strlen(f[i].sql), f[i].t2 ? decl : NULL, f[i].t2 ? 2 : 0, &pe) == 0);
+        imdb_result d;
+        imdb_param_desc pd[IMDB_MAX_PARAMS];
+        uint16_t np = 0;
+        int drc = imdb_describe(&g_s, "c", &d, pd, &np, &pe);
+        imdb_result_free(&d);
+        imdb_value pv[2] = {{.type = IMDB_T_INT64, .i = 5}, {.type = f[i].t2, .i = f[i].t2 == IMDB_T_TIMESTAMP ? ts08 : tz12}};
+        imdb_result r;
+        imdb_err xe = {0};
+        int xrc = imdb_execute(&g_s, "c", pv, f[i].t2 ? 2 : 1, &r, &xe);
+        if ((drc == 0) != f[i].ok || (xrc == 0) != f[i].ok)
+            fprintf(stderr, "    %s: describe %d (%s), run %d (%s), want both %s\n", f[i].sql, drc, drc ? pe.msg : "",
+                    xrc, xrc ? xe.msg : "", f[i].ok ? "taken" : "refused");
+        CHECK((drc == 0) == f[i].ok && (xrc == 0) == f[i].ok);
+        if (!xrc) imdb_result_free(&r);
+        CHECK(imdb_deallocate(&g_s, "c", &pe) == 0);
+    }
+    imdb_clock_freeze(0);
+    static const char want[] = "a,ts,tz\n"
+                               "1,2026-11-01 01:30:00,2026-03-08 07:30:00+00\n"
+                               "1,2026-11-01 01:30:00,2026-11-01 06:30:00+00\n"
+                               "2,2026-07-01 08:00:00,2026-07-01 16:00:00+00\n"
+                               "3,2026-03-08 01:59:59,2026-03-08 07:00:00+00\n"
+                               "4,2026-07-01 08:00:00,2026-07-01 12:00:00+00\n"
+                               "5,2026-07-01 08:00:00,2026-07-01 12:00:00+00\n"
+                               "5,2026-07-01 08:00:00,2026-07-01 12:00:00+00\n"
+                               "5,2026-07-01 08:00:00,2026-07-01 12:00:00+00\n"
+                               "5,,2026-07-01 12:00:00+00\n"
+                               "5,,2026-07-01 12:00:00+00\n";
+    const char *all = "SELECT a, ts, tz FROM k ORDER BY a, ts, tz";
+    CHECK(run("SET TIME ZONE 'UTC'") == 0);
+    EXPECT(all, want);
+    CHECK(run("SET TIME ZONE 'America/New_York'") == 0);
+    CHECK(run("CHECKPOINT") == 0);
+    CHECK(run("UPDATE k SET ts = tz WHERE a = 5 AND ts IS NULL") == 0); /* past the CHECKPOINT: the log's; 12:00 UTC is 08:00 there */
+    CHECK(run("UPDATE k SET ts = tz, tz = NULL WHERE a = 4") == 0); /* back: the same wall clock */
+    static const char want2[] = "a,ts,tz\n"
+                                "1,2026-11-01 01:30:00,2026-03-08 07:30:00+00\n"
+                                "1,2026-11-01 01:30:00,2026-11-01 06:30:00+00\n"
+                                "2,2026-07-01 08:00:00,2026-07-01 16:00:00+00\n"
+                                "3,2026-03-08 01:59:59,2026-03-08 07:00:00+00\n"
+                                "4,2026-07-01 08:00:00,\n"
+                                "5,2026-07-01 08:00:00,2026-07-01 12:00:00+00\n"
+                                "5,2026-07-01 08:00:00,2026-07-01 12:00:00+00\n"
+                                "5,2026-07-01 08:00:00,2026-07-01 12:00:00+00\n"
+                                "5,2026-07-01 08:00:00,2026-07-01 12:00:00+00\n"
+                                "5,2026-07-01 08:00:00,2026-07-01 12:00:00+00\n";
+    CHECK(run("SET TIME ZONE 'UTC'") == 0);
+    EXPECT(all, want2);
+    char dig[512];
+    snprintf(dig, sizeof dig, "%s", csv("SHOW DIGEST"));
+    CHECK(run("VERIFY") == 0);
+    done(db);
+    imdb_open_opts o = {.sync = 0, .full_replay = true}; /* the log alone, read in UTC */
+    imdb_db *fr = NULL;
+    CHECK(imdb_open(p, &o, &fr, &e) == 0);
+    if (fr) {
+        imdb_session_init(&g_s, fr);
+        CHECK(fr->format == 2);
+        EXPECT(all, want2);
+        CHECK(!strcmp(csv("SHOW DIGEST"), dig));
+        CHECK(run("VERIFY") == 0);
+        done(fr);
+    }
+    CHECK(imdb_init(rp, true, p, &e) == 0); /* a replica made after, as t_keyless's */
+    CHECK(ship_to_file(p, 0, sf, &e) == 0);
+    imdb_db *rep = NULL;
+    imdb_open_opts ro = {.sync = 0};
+    CHECK(imdb_open(rp, &ro, &rep, &e) == 0);
+    if (rep) {
+        uint64_t applied = 0;
+        CHECK(apply_file(rep, sf, &applied, &e) == 0);
+        imdb_session_init(&g_s, rep);
+        EXPECT(all, want2);
+        CHECK(!strcmp(csv("SHOW DIGEST"), dig));
+        CHECK(run("VERIFY") == 0);
+        done(rep);
+    }
+    CHECK(audit_dir(p) == 0 && audit_dir(rp) == 0);
+}
+
+/* integ (I1), the coordinator's twin: in a New York session a TIMESTAMP column's DEFAULT CURRENT_TIMESTAMP (DEFAULT VALUES,
+ * the column left out, VALUES (DEFAULT): col_default's imdb_x_clock, the session's wall clock, unchanged by f2next) beside
+ * an explicit CURRENT_TIMESTAMP (VALUES and INSERT ... SELECT: the assignment cast, imdb_x_assign_env). One value for all,
+ * the wall clock there, at a summer instant and in the fall-back overlap (06:30 UTC, 01:30 EST); PostgreSQL 14 gives the
+ * same (integ/logs/pg-default-twin.log: the default expression CURRENT_TIMESTAMP::timestamp at each insert). A full
+ * replay reads the same rows */
+static void t_tzsql_default_twin(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_db *db = open_at(dir);
+    CHECK(db);
+    if (!db) return;
+    CHECK(run("CREATE TABLE d (id SERIAL PRIMARY KEY, ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP, how TEXT)") == 0);
+    CHECK(run("SET TIME ZONE 'America/New_York'") == 0);
+    static const uint64_t at[] = {1782907200000000ULL, 1793514600000000ULL}; /* 2026-07-01 12:00, 2026-11-01 06:30 UTC */
+    for (int k = 0; k < 2; k++) {
+        imdb_clock_freeze(at[k]);
+        CHECK(run("INSERT INTO d DEFAULT VALUES") == 0);
+        CHECK(run("INSERT INTO d (how) VALUES ('left out')") == 0);
+        CHECK(run("INSERT INTO d (ts, how) VALUES (DEFAULT, 'DEFAULT')") == 0);
+        CHECK(run("INSERT INTO d (ts, how) VALUES (CURRENT_TIMESTAMP, 'explicit')") == 0);
+        CHECK(run("INSERT INTO d (ts, how) SELECT CURRENT_TIMESTAMP, 'select'") == 0);
+        CHECK(run("INSERT INTO d (ts, how) VALUES (LOCALTIMESTAMP, 'local')") == 0);
+    }
+    imdb_clock_freeze(0);
+    static const char want[] = "id,ts,how\n"
+                               "1,2026-07-01 08:00:00,\n2,2026-07-01 08:00:00,\"left out\"\n3,2026-07-01 08:00:00,\"DEFAULT\"\n"
+                               "4,2026-07-01 08:00:00,\"explicit\"\n5,2026-07-01 08:00:00,\"select\"\n6,2026-07-01 08:00:00,\"local\"\n"
+                               "7,2026-11-01 01:30:00,\n8,2026-11-01 01:30:00,\"left out\"\n9,2026-11-01 01:30:00,\"DEFAULT\"\n"
+                               "10,2026-11-01 01:30:00,\"explicit\"\n11,2026-11-01 01:30:00,\"select\"\n12,2026-11-01 01:30:00,\"local\"\n";
+    EXPECT("SELECT id, ts, how FROM d ORDER BY id", want);
+    done(db);
+    imdb_open_opts o = {.sync = 0, .full_replay = true};
+    imdb_db *fr = NULL;
+    CHECK(imdb_open(dir, &o, &fr, &e) == 0);
+    if (fr) {
+        imdb_session_init(&g_s, fr);
+        EXPECT("SELECT id, ts, how FROM d ORDER BY id", want);
+        done(fr);
+    }
+}
+
 const test_case tzsql_tests[] = {
+    {"tzsql_default_twin", t_tzsql_default_twin}, /* integ (I1) */
+    {"tzsql_assign_keyless", t_tzsql_assign_keyless}, /* integ (I1) */
+    {"tzsql_assign", t_tzsql_assign},
     {"tzsql_paths", t_tzsql_paths},
     {"tzsql_literals", t_tzsql_literals},
     {"tzsql_refusals", t_tzsql_refusals},

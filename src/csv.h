@@ -32,12 +32,27 @@ typedef struct imdb_csv {
     char *fb;          /* the record's fields, each followed by a NUL (a field may hold one too: flen says) */
     size_t fblen, fbcap;
     uint32_t foff[IMDB_MAX_COLS], flen[IMDB_MAX_COLS];
-    bool fquoted[IMDB_MAX_COLS];
+    bool fquoted[IMDB_MAX_COLS]; /* CSV: the field was quoted; text: it is not NULL (so an unquoted empty field is NULL in both) */
     uint16_t nf;
+    /* f2next task 6: PostgreSQL's text format (imdb_csv_init_text) */
+    bool text;
+    bool ended;                         /* text: the line \. was read: the data's end */
+    char nullstr[IMDB_COPY_NULL_MAX];   /* text: a field written as this is NULL (\N by default) */
+    size_t nulllen;
+    size_t raw_len;                     /* text: the field as written so far matches nullstr's first raw_len bytes */
+    bool raw_ok;
+    const char *esc_err;                /* text: a malformed escape in a field that may still be the NULL string: its
+                                         * refusal waits until the field cannot be (PostgreSQL compares before escapes) */
 } imdb_csv;
 
 /* delim: one byte, not a quote, CR or LF (the caller checks) */
 int imdb_csv_init(imdb_csv *c, imdb_csv_read_fn rd, void *arg, char delim, imdb_err *e);
+/* f2next task 6: PostgreSQL's text format (COPY ... (FORMAT text)): a record a line, fields split by delim (one ASCII
+ * byte, not a backslash, a period, a lowercase letter, a digit, CR or LF: the caller checks), backslash escapes, a field
+ * written as null[0..nulllen) NULL, a line \. alone the data's end. Its refusals are csv's: by line and field, never a
+ * value. Stricter than PostgreSQL, each by name: an escape it reads as the byte itself, \x without a hex digit, an octal
+ * escape past \377, a backslash before a line end or the data's end, a CR not followed by LF, data after the \. line */
+int imdb_csv_init_text(imdb_csv *c, imdb_csv_read_fn rd, void *arg, char delim, const char *null, size_t nulllen, imdb_err *e);
 /* The next record into c's fields: 1 one was read, 0 the stream ended before one, < 0 refused or failed */
 int imdb_csv_next(imdb_csv *c, imdb_err *e);
 /* Wipes what it read (row values) and frees it */

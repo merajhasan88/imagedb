@@ -351,7 +351,9 @@ int imdb_dump_ex(imdb_db *db, uint32_t batch, uint32_t flags, imdb_copy_write_fn
             rc = e->code;
             break;
         }
-        imdb_buf_printf(&d->b, "COPY %s FROM STDIN (BATCH %u);\n", t->s.name, (unsigned)batch);
+        imdb_buf_printf(&d->b, "COPY %s FROM STDIN (FORMAT csv, BATCH %u);\n", t->s.name, (unsigned)batch); /* integ I2: a dump names
+                                                                                                    * its format (a PostgreSQL
+                                                                                                    * session's default is text) */
         if ((rc = put(d, e))) break;
         char q[IMDB_MAX_IDENT + 32];
         snprintf(q, sizeof q, "COPY %s TO STDOUT", t->s.name);

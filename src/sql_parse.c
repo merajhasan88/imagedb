@@ -2422,6 +2422,41 @@ static int target_name(parser *p, char *table); /* E4: below */
  * ever: a statement's text may come from anyone who can send SQL, and the operator's files are the client's to open
  * (the CLI's -c with a redirection, a script's inline data, imdb_session_copy_io). Options: HEADER [TRUE | FALSE],
  * DELIMITER 'c' (one byte: not a quote, CR, LF or past ASCII), BATCH n and SKIP n (FROM), FORMAT CSV (the one) */
+/* f2next task 6: COPY's options against its format, after every option is read (FORMAT may come last). CSV: its
+ * delimiter one ASCII byte, not a quote, CR or LF, and no NULL (CSV's NULL is the unquoted empty field). Text, PostgreSQL
+ * 14's rules: a tab by default, not a backslash, a period, a lowercase letter, a digit, CR or LF; its NULL \N by default,
+ * neither CR, LF nor the delimiter in it; no HEADER (CSV's alone: PostgreSQL's 0A000) */
+/* integ I2 (the coordinator's 16:5x decision): FORMAT text's defaults and rules over a COPY's options, shared by the parser
+ * (FORMAT text written) and the executor (a session whose bare COPY is text: the PostgreSQL front end's, copy_text_default) */
+int imdb_copy_text_opts(bool header, char *delim, bool delim_given, char *null, uint8_t *null_len, bool null_given, imdb_err *e)
+{
+    if (header) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "COPY's HEADER is FORMAT csv's (PostgreSQL's rule)");
+    if (!delim_given) *delim = '\t';
+    unsigned char ch = (unsigned char)*delim;
+    if (ch == '\\' || ch == '.' || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '\r' || ch == '\n' || ch >= 0x80 || !ch)
+        return imdb_fail(e, IMDB_ERR_INVALID, "COPY's DELIMITER in FORMAT text is one ASCII byte, not a backslash, a period, a "
+                                              "lowercase letter, a digit, CR or LF");
+    if (!null_given) null[0] = '\\', null[1] = 'N', *null_len = 2;
+    for (uint8_t k = 0; k < *null_len; k++) {
+        if (null[k] == '\r' || null[k] == '\n') return imdb_fail(e, IMDB_ERR_INVALID, "COPY's NULL string holds no CR or LF");
+        if (null[k] == *delim) return imdb_fail(e, IMDB_ERR_INVALID, "COPY's NULL string holds no delimiter");
+    }
+    return IMDB_OK;
+}
+
+static int copy_opts_check(parser *p, sql_stmt *st, bool delim_given, bool null_given)
+{
+    st->copy_delim_given = delim_given, st->copy_null_given = null_given; /* integ I2: a session's default reads them */
+    unsigned char ch = (unsigned char)st->copy_delim;
+    if (!st->copy_text) {
+        if (null_given) return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "COPY's NULL is FORMAT text's (CSV's NULL is the unquoted empty field)");
+        if (ch == '"' || ch == '\r' || ch == '\n' || ch >= 0x80)
+            return imdb_fail(p->e, IMDB_ERR_INVALID, "COPY's DELIMITER is one ASCII byte, not a quote, CR or LF");
+        return IMDB_OK;
+    }
+    return imdb_copy_text_opts(st->copy_header, &st->copy_delim, delim_given, st->copy_null, &st->copy_null_len, null_given, p->e);
+}
+
 static int parse_copy(parser *p, sql_stmt *st)
 {
     st->copy_delim = ',';
@@ -2452,12 +2487,12 @@ static int parse_copy(parser *p, sql_stmt *st)
         }
     }
     bool with = kw(p, "with");
-    if (!tok(p, TK_LP)) return with ? fail_at(p, "( after WITH") : IMDB_OK;
-    bool seen[5] = {false};
+    if (!tok(p, TK_LP)) return with ? fail_at(p, "( after WITH") : copy_opts_check(p, st, false, false);
+    bool seen[6] = {false};
     do {
         int o = tok_is_kw(p, p->i, "header") ? 0 : tok_is_kw(p, p->i, "delimiter") ? 1 : tok_is_kw(p, p->i, "batch") ? 2
-              : tok_is_kw(p, p->i, "skip") ? 3 : tok_is_kw(p, p->i, "format") ? 4 : -1;
-        if (o < 0) return fail_at(p, "a COPY option: HEADER, DELIMITER, BATCH, SKIP or FORMAT");
+              : tok_is_kw(p, p->i, "skip") ? 3 : tok_is_kw(p, p->i, "format") ? 4 : tok_is_kw(p, p->i, "null") ? 5 : -1;
+        if (o < 0) return fail_at(p, "a COPY option: HEADER, DELIMITER, NULL, BATCH, SKIP or FORMAT");
         if (seen[o]) return imdb_fail(p->e, IMDB_ERR_SYNTAX, "a COPY option given twice at offset %u", p->t[p->i].off);
         seen[o] = true;
         p->i++;
@@ -2467,10 +2502,8 @@ static int parse_copy(parser *p, sql_stmt *st)
         } else if (o == 1) {
             const sql_tok *t = &p->t[p->i];
             if (t->kind != TK_STR) return fail_at(p, "a one-byte string after DELIMITER");
-            unsigned char ch = t->len == 1 ? (unsigned char)p->s[t->off] : 0;
-            if (t->len != 1 || ch == '"' || ch == '\r' || ch == '\n' || ch >= 0x80)
-                return imdb_fail(p->e, IMDB_ERR_INVALID, "COPY's DELIMITER is one ASCII byte, not a quote, CR or LF");
-            st->copy_delim = (char)ch;
+            if (t->len != 1) return imdb_fail(p->e, IMDB_ERR_INVALID, "COPY's DELIMITER is one ASCII byte");
+            st->copy_delim = p->s[t->off]; /* the format's rule after every option (copy_opts_check) */
             p->i++;
         } else if (o == 2 || o == 3) {
             if (st->kind != ST_COPY_FROM) return imdb_fail(p->e, IMDB_ERR_INVALID, "%s is COPY ... FROM's", o == 2 ? "BATCH" : "SKIP");
@@ -2483,11 +2516,26 @@ static int parse_copy(parser *p, sql_stmt *st)
             } else {
                 st->copy_skip = v;
             }
-        } else if (!kw(p, "csv")) {
-            return fail_at(p, "CSV after FORMAT (the one format)");
+        } else if (o == 4) { /* f2next task 6: PostgreSQL's text format beside CSV */
+            st->copy_fmt_given = true; /* integ I2: a FORMAT written is never a session's default */
+            if (kw(p, "csv")) st->copy_text = false;
+            else if (kw(p, "text")) st->copy_text = true;
+            else return fail_at(p, "CSV or TEXT after FORMAT (PostgreSQL's binary format is not read)");
+        } else { /* f2next task 6: NULL 'string' (FORMAT text's), its quotes unescaped */
+            const sql_tok *t = &p->t[p->i];
+            if (t->kind != TK_STR) return fail_at(p, "a string after NULL");
+            size_t n = 0;
+            for (uint32_t k = 0; k < t->len; k++) { /* '' is one ' (the lexer kept both) */
+                if (n == IMDB_COPY_NULL_MAX) return imdb_fail(p->e, IMDB_ERR_LIMIT, "COPY's NULL string is at most %u bytes", IMDB_COPY_NULL_MAX);
+                st->copy_null[n++] = p->s[t->off + k];
+                if (p->s[t->off + k] == '\'' && k + 1 < t->len && p->s[t->off + k + 1] == '\'') k++;
+            }
+            st->copy_null_len = (uint8_t)n;
+            p->i++;
         }
     } while (tok(p, TK_COMMA));
-    return expect(p, TK_RP, ")") ? p->e->code : IMDB_OK;
+    if (expect(p, TK_RP, ")")) return p->e->code;
+    return copy_opts_check(p, st, seen[1], seen[5]);
 }
 /* P2 S8: UPDATE t SET ... FROM u [AS a] [WHERE condition], DELETE FROM t USING u [AS a] [WHERE condition], FROM or
  * USING at p->i: st->src is SELECT * FROM t JOIN u ON condition (CROSS without one), which the executor runs whole at

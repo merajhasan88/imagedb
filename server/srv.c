@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h> /* qsort */
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -133,6 +134,11 @@ struct conn {
     uint8_t txstate;     /* N1e stage two (under mu): its READY's state at its last request's end (SESSIONS) */
     bool kill_term;      /* N1e stage two (under mu): a KILL ended it: its thread stops reading, says so, then closes */
     bool cin_kill;       /* N1e stage two (under mu): a KILL's cancel of the COPY whose data arrives (its thread refuses it) */
+    bool cin_cxl;        /* PGCOPY (under mu): a CancelRequest's cancel of the COPY whose data arrives (its thread refuses it) */
+    bool pghold;         /* PGCOPY (its thread's): a v3 COPY frame read whole and held, a request still before it and no COPY
+                          * open: taken once its COPY opens, or dropped once nothing is before it (PostgreSQL reads in order) */
+    _Atomic bool pgsync; /* PGCOPY: the engine thread ended it for a message its client sent inside a COPY (PostgreSQL's
+                          * "protocol synchronization was lost"): its end IMDBS_END_PROTOCOL */
     uint64_t spool, spout; /* 2b-2a (under mu): its bytes in spools (COPY FROM's, its rings, its result spools) and of them
                             * its unsent replies (rings and result spools): runnable() counts spout with pending */
     uint64_t oot;        /* N1e stage two (under mu): its out-of-turn frames' bytes unsent (PONG, SESSIONS_LIST, KILL_DONE,
@@ -1009,6 +1015,141 @@ static void cin_drop(imdbs *s, conn *c)
     spool_move(s, c, -(int64_t)c->in_len, 0);
 }
 
+/* PGCOPY: a v3 session in an aborted block (PostgreSQL's: a COPY there refused 25P02 at once, no CopyInResponse, no
+ * data asked for; its run refuses it) */
+static bool pg_aborted(const conn *c) { return c->pg && c->ses.txn.open && c->ses.txn.err_abort; }
+
+/* PGCOPY: a request's v3 message type (what PostgreSQL's copy-in names in its refusal) */
+static char pg_letter(uint8_t type)
+{
+    switch (type) {
+    case IMDBW_QUERY: return 'Q';
+    case PGI_PARSE: return 'P';
+    case PGI_BIND: return 'B';
+    case PGI_DESCRIBE: return 'D';
+    case PGI_EXECUTE: return 'E';
+    case PGI_SYNC: return 'S';
+    case PGI_CLOSE: return 'C';
+    case PGI_FLUSH: return 'H';
+    case IMDBW_TERMINATE: return 'X';
+    default: return '?';
+    }
+}
+
+/* PGCOPY: PostgreSQL 14's answer to a message of another kind inside a COPY's data: its ERROR, the FATAL, then the close */
+static void pg_sync_lost(imdbw_buf *t, char type)
+{
+    char m[96];
+    snprintf(m, sizeof m, "unexpected message type 0x%02X during COPY from stdin", (unsigned)(uint8_t)type);
+    pgfe_put_error(t, false, "08P01", m);
+    pgfe_put_error(t, true, "08P01", "terminating connection because protocol synchronization was lost");
+}
+
+/* PGCOPY, under mu, the engine thread at a v3 COPY's start: PostgreSQL's copy-in reads every message after the COPY's in
+ * order, so the requests queued behind r (each sent before the COPY's data) are read as sent inside it: a Sync or a Flush
+ * ignored (libpq's PQexecParams sends a Sync behind its Execute; its PQputCopyEnd another), any other the connection's
+ * end. Returns 0, or the v3 type of the first of another kind (the session's end, RQ_CLOSE, left alone) */
+static char cin_pg_behind(conn *c, rq *r)
+{
+    rq *prev = r;
+    for (rq *q = r->next; q;) {
+        rq *nx = q->next;
+        if (q->type == PGI_SYNC || q->type == PGI_FLUSH) {
+            prev->next = nx;
+            if (c->rt == q) c->rt = prev;
+            c->nq--;
+            qb_move(c, -(int64_t)q->len);
+            rq_free(q);
+        } else if (q->type != RQ_CLOSE) {
+            return pg_letter(q->type);
+        } else {
+            prev = q;
+        }
+        q = nx;
+    }
+    return 0;
+}
+
+/* N1d: a COPY ... FROM STDIN at statement i of r: its data asked for (COPY_IN in b, true: the request pauses here, the
+ * caller flushes b and returns) unless it was asked already (its data ended, or the COPY was refused while it arrived:
+ * *cerr). PGCOPY: a v3 connection's requests queued behind it, as PostgreSQL's copy-in reads them (cin_pg_behind); one of
+ * another kind: the CopyInResponse, PostgreSQL's ERROR and FATAL, the session gone */
+/* integ I2 (pgcopy's copycols): a v3 COPY's column count for its CopyInResponse (dir 1) or CopyOutResponse (dir 2), as a
+ * PGO_COPY frame ahead of its COPY_IN or its first COPY_OUT (a COPY TO's ring is queued after the run's frames). A statement
+ * whose first word is not COPY is not parsed again; a failure, or another direction, leaves the count unsent (0 listed) */
+static void pg_copy_cols(conn *c, const char *sql, size_t slen, int want, imdbw_buf *b)
+{
+    size_t k = 0;
+    while (k < slen && (sql[k] == ' ' || sql[k] == '\t' || sql[k] == '\r' || sql[k] == '\n')) k++;
+    if (slen - k < 5 || strncasecmp(sql + k, "copy", 4) || !(sql[k + 4] == ' ' || sql[k + 4] == '\t' || sql[k + 4] == '\r' ||
+                                                            sql[k + 4] == '\n' || sql[k + 4] == '('))
+        return;
+    int dir = 0;
+    uint16_t n = 0;
+    if (imdb_copy_shape(&c->ses, sql, slen, &dir, &n) || dir != want) return;
+    uint8_t fb[2] = {(uint8_t)(n >> 8), (uint8_t)n};
+    pgfe_put_frame(b, PGO_COPY, fb, 2);
+}
+
+static bool cin_ask(imdbs *s, conn *c, rq *r, uint32_t i, const char *sql, size_t slen, imdbw_buf *b, int32_t *cerr)
+{
+    *cerr = 0;
+    if (s->spool_dfd < 0) return false;
+    pthread_mutex_lock(&s->mu);
+    bool fresh = c->cin == CIN_NONE;
+    char bad = 0;
+    if (fresh) {
+        c->cin = CIN_OPEN, c->cin_end = false, c->cin_err = 0, c->cin_msg[0] = 0;
+        c->in_len = c->in_rd = 0, c->cin_last = imdb_mono_ns();
+        c->cin_rq = r, c->cin_i = i;
+        if (c->pg) bad = cin_pg_behind(c, r);
+    } else if (c->cin != CIN_OPEN) {
+        c->cin_err = IMDB_ERR_STATE; /* (never: a new COPY reaches the engine only after the last one's end) */
+        snprintf(c->cin_msg, sizeof c->cin_msg, "a COPY while another's data is still read");
+    }
+    *cerr = c->cin_err;
+    pthread_mutex_unlock(&s->mu);
+    if (!fresh) return false;
+    /* its data arriving is a statement under way, as PostgreSQL's COPY is: its transaction never idle
+     * (idle_in_transaction_timeout), its age still counted (transaction_timeout) */
+    if (c->ses.txn.open && !bad) c->ses.txn.busy = true;
+    if (c->pg) pg_copy_cols(c, sql, slen, 1, b); /* integ I2: its CopyInResponse's columns */
+    imdbw_msg ci;
+    memset(&ci, 0, sizeof ci);
+    ci.type = IMDBW_COPY_IN;
+    put_msg(b, &ci, NULL, i);
+    if (bad) {
+        imdbw_buf t;
+        imdbw_buf_init(&t);
+        pg_sync_lost(&t, bad);
+        if (t.err) b->err = true;
+        else pgfe_put_frame(b, PGO_RAW, t.p, t.len);
+        imdbw_buf_free(&t);
+        flush(s, c, b); /* before gone: a gone connection's frames are dropped */
+        atomic_store(&c->pgsync, true); /* (first: its thread reads gone, then it) */
+        c->gone = true;
+        wake(c->wake[1]);
+    }
+    return true;
+}
+
+/* N1d: after a COPY ... FROM STDIN ran (or was refused): its spool freed; a client still sending, the rest dropped to its
+ * end. PGCOPY: a v3 client's later COPY messages are dropped as outside a COPY (PostgreSQL's rule: none need follow the
+ * ERROR, so no end is waited for) */
+static void cin_after(imdbs *s, conn *c)
+{
+    c->cin_run = false;
+    pthread_mutex_lock(&s->mu);
+    c->cin_rq = NULL;
+    if (c->cin_end) {
+        cin_drop(s, c);
+        c->cin = CIN_NONE;
+    } else {
+        c->cin = c->pg ? CIN_NONE : CIN_DISCARD; /* (its spool was its thread's, closed when it set the refusal) */
+    }
+    pthread_mutex_unlock(&s->mu);
+}
+
 /* under mu: a COPY TO's ring closed and freed, its unsent bytes no longer held */
 static void ring_free(imdbs *s, conn *c, cring *g)
 {
@@ -1310,6 +1451,7 @@ typedef struct pgstmt {
     uint32_t *doid;           /* slice 2b: Parse's declared OIDs (a binary value's form) */
     bool orphan;              /* slice 2b: Closed or replaced while portals hold it: nameless, kept until its last portal goes */
     bool txexit;              /* COMMIT, ROLLBACK or ROLLBACK TO: what an aborted block takes (PostgreSQL's) */
+    bool copyin;              /* PGCOPY: a COPY ... FROM STDIN (kept as text, _PLAIN): an Execute asks for its data first */
     bool has_sig;             /* s101: its result's shape as a Describe sent it (pg_shape), and db->last_ddl then: an Execute
                                * after DDL checks it (PostgreSQL's cached plan, 0A000) */
     uint64_t sig, sig_ddl;
@@ -1559,9 +1701,11 @@ static int pg_parse(conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf 
     if (imdb_stmt_probe(p.query, p.qlen, &klass, &nparam, &txexit, e)) return e->code;
     if (c->ses.txn.open && c->ses.txn.err_abort && !txexit) /* PostgreSQL's: an aborted block parses only its end */
         return pgx_code(x, "25P02", imdb_fail(e, IMDB_ERR_STATE, "current transaction is aborted, commands ignored until end of transaction block"));
-    if (klass == IMDB_STMT_ROWS)
-        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "VERIFY, COPY and EXECUTE through the extended query protocol: "
+    bool copyin = klass == IMDB_STMT_ROWS && imdb_copy_in_stmt(p.query, p.qlen); /* PGCOPY: COPY ... FROM STDIN, as text */
+    if (klass == IMDB_STMT_ROWS && !copyin)
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "VERIFY, COPY ... TO and EXECUTE through the extended query protocol: "
                                                   "a later slice (send it as a simple Query)");
+    if (copyin) klass = IMDB_STMT_PLAIN; /* (its run asks for its data: pg_execute) */
     if ((klass == IMDB_STMT_PLAIN || klass == IMDB_STMT_SHOW || klass == IMDB_STMT_EXPLAIN) && nparam) /* s104: EXPLAIN too */
         return imdb_fail(e, IMDB_ERR_INVALID, "a statement of this kind takes no $n");
     if (klass == IMDB_STMT_SHOW) { /* slice 3a: a name imagedb has not refused at the Parse, PostgreSQL 14's (pqro) */
@@ -1581,6 +1725,7 @@ static int pg_parse(conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf 
     snprintf(t.eng, sizeof t.eng, "$pg%u", x->next++); /* fresh at every Parse: a replaced statement's portals never meet the new */
     t.klass = klass;
     t.txexit = txexit;
+    t.copyin = copyin;
     imdb_param_desc types[IMDB_MAX_PARAMS];
     memset(types, 0, sizeof types);
     for (uint16_t i = 0; i < p.ntypes; i++) pgfe_oid_type(p.oids[i], &types[i].type, &types[i].width);
@@ -1802,7 +1947,8 @@ static void pgport_end(pgx *x, pgport *p, const imdb_result *r)
     pgport_res_free(x, p);
 }
 
-static int pg_execute(imdbs *s, conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf *b, imdb_err *e)
+/* 1 (PGCOPY): a COPY ... FROM STDIN's data asked for (COPY_IN in b): its request pauses, resumed once the data ends */
+static int pg_execute(imdbs *s, conn *c, pgx *x, rq *r, const uint8_t *body, uint32_t n, imdbw_buf *b, imdb_err *e)
 {
     char name[64];
     int32_t maxrows = 0;
@@ -1855,19 +2001,50 @@ static int pg_execute(imdbs *s, conn *c, pgx *x, const uint8_t *body, uint32_t n
             return pgx_code(x, "0A000", imdb_fail(e, IMDB_ERR_UNSUPPORTED, "cached plan must not change result type"));
         if (known) t->sig_ddl = c->ses.db->last_ddl;
     }
+    /* PGCOPY: a COPY ... FROM STDIN asks for its data first (COPY_IN), as the simple Query's does (run_request), its request
+     * paused until the data's end; then run from its spool */
+    bool cin = false;
+    int32_t cerr = 0;
+    c->ses.disk_low = disk_low(s, IMDBSP_FREE_DATA, 0);
+    if (t->copyin) {
+        pthread_mutex_lock(&s->mu);
+        bool resumed = c->cin == CIN_OPEN && c->cin_rq == (const void *)r && c->cin_i == 0;
+        pthread_mutex_unlock(&s->mu);
+        cin = resumed || (!pg_aborted(c) && imdb_copy_in_open(&c->ses, t->text, t->tlen));
+        if (cin && cin_ask(s, c, r, 0, t->text, t->tlen, b, &cerr)) return 1;
+        if (cin && c->ses.txn.busy) { /* its upload over: idle from here unless the statement runs (its end stamps it) */
+            c->ses.txn.busy = false;
+            c->ses.txn.last_ns = imdb_mono_ns();
+        }
+    }
     char wb[sizeof s->db->warning];
     memcpy(wb, s->db->warning, sizeof wb);
     c->out_err = 0, c->out_waited = 0, c->out_mode = 0, c->out_at = 0;
     imdb_result *res = imdbw_alloc(1, sizeof *res); /* the struct the wire's allocator's (lint: the engine's ceiling is process-wide) */
-    if (!res) return imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
+    if (!res) {
+        if (cin && s->spool_dfd >= 0) cin_after(s, c);
+        return imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
+    }
     imdb_result_init(res);
     pthread_mutex_lock(&s->mu);
     s->n.started++;
     pthread_mutex_unlock(&s->mu);
-    c->ses.disk_low = disk_low(s, IMDBSP_FREE_DATA, 0);
     bool was_open = c->ses.txn.open;
-    int rc = t->klass == IMDB_STMT_PLAIN || t->klass == IMDB_STMT_SHOW || t->klass == IMDB_STMT_EXPLAIN ? imdb_exec_one(&c->ses, t->text, t->tlen, NULL, 0, res, e)
+    int rc = IMDB_OK;
+    if (cin && s->spool_dfd < 0)
+        rc = imdb_fail(e, IMDB_ERR_STATE, "COPY through the server needs a spool directory (--spool-dir, or --server-dir's spool/)");
+    else if (cin && cerr)
+        rc = imdb_fail(e, cerr, "%s", c->cin_msg); /* refused before it ran: its data never read */
+    if (!rc && cin) {
+        c->cin_run = true;
+        pthread_mutex_lock(&s->mu);
+        s->n.copy_in++;
+        pthread_mutex_unlock(&s->mu);
+    }
+    if (!rc)
+        rc = t->klass == IMDB_STMT_PLAIN || t->klass == IMDB_STMT_SHOW || t->klass == IMDB_STMT_EXPLAIN ? imdb_exec_one(&c->ses, t->text, t->tlen, NULL, 0, res, e)
                                          : imdb_execute(&c->ses, t->eng, p->nv ? p->v : NULL, p->nv, res, e);
+    if (cin && s->spool_dfd >= 0) cin_after(s, c);
     pthread_mutex_lock(&s->mu);
     s->n.statements++;
     s->n.disk_refused += c->ses.disk_refused;
@@ -1935,7 +2112,15 @@ static bool pg_run(imdbs *s, rq *r)
         switch (r->type) {
         case PGI_PARSE: rc = pg_parse(c, x, r->body, r->len, &b, &e); break;
         case PGI_BIND: rc = pg_bind(c, x, r->body, r->len, &b, &e); break;
-        case PGI_EXECUTE: rc = pg_execute(s, c, x, r->body, r->len, &b, &e); break;
+        case PGI_EXECUTE:
+            rc = pg_execute(s, c, x, r, r->body, r->len, &b, &e);
+            if (rc == 1) { /* PGCOPY: its COPY's data asked for: the request paused here (runnable once the data ends) */
+                flush(s, c, &b);
+                imdbw_buf_free(&b);
+                c->run_b = NULL;
+                return false;
+            }
+            break;
         case PGI_DESCRIBE:
             if ((rc = pgfe_target_get(r->body, r->len, &kind, name, &e))) {
                 pgx_code(x, "08P01", rc);
@@ -2066,6 +2251,7 @@ static bool run(imdbs *s, rq *r)
     if (!c->ses_open) {
         imdb_session_init(&c->ses, s->db);
         imdb_session_copy_io(&c->ses, copy_rd, copy_wr, c); /* N1d: COPY through its spools */
+        c->ses.copy_text_default = c->pgv; /* integ I2: a PostgreSQL client's bare COPY is text (PostgreSQL's); IMDBWIR1's CSV */
         c->ses.role = c->role; /* N1e: its privileges checked (docs/n1-design.md §8e) */
         c->ses.enforce = true;
         role_caps(&s->o, &c->ses.caps); /* N1e stage two: held while its role is not a superuser */
@@ -2110,34 +2296,13 @@ static bool run(imdbs *s, rq *r)
         bool resumed = c->cin == CIN_OPEN && c->cin_rq == (const void *)r && c->cin_i == i; /* 2b-3: its COPY's data ended */
         pthread_mutex_unlock(&s->mu);
         bool cin = resumed ||
-                   (r->type == IMDBW_QUERY && imdb_copy_in_open(&c->ses, (const char *)m->texts[i].p, m->texts[i].len));
+                   (r->type == IMDBW_QUERY && !pg_aborted(c) && imdb_copy_in_open(&c->ses, (const char *)m->texts[i].p, m->texts[i].len));
         int32_t cerr = 0;
-        if (cin && s->spool_dfd >= 0) {
-            pthread_mutex_lock(&s->mu);
-            bool fresh = c->cin == CIN_NONE;
-            if (fresh) {
-                c->cin = CIN_OPEN, c->cin_end = false, c->cin_err = 0, c->cin_msg[0] = 0;
-                c->in_len = c->in_rd = 0, c->cin_last = imdb_mono_ns();
-                c->cin_rq = r, c->cin_i = i;
-            } else if (c->cin != CIN_OPEN) {
-                c->cin_err = IMDB_ERR_STATE; /* (never: a new COPY reaches the engine only after the last one's end) */
-                snprintf(c->cin_msg, sizeof c->cin_msg, "a COPY while another's data is still read");
-            }
-            cerr = c->cin_err;
-            pthread_mutex_unlock(&s->mu);
-            if (fresh) {
-                /* its data arriving is a statement under way, as PostgreSQL's COPY is: its transaction never idle
-                 * (idle_in_transaction_timeout), its age still counted (transaction_timeout) */
-                if (c->ses.txn.open) c->ses.txn.busy = true;
-                imdbw_msg ci;
-                memset(&ci, 0, sizeof ci);
-                ci.type = IMDBW_COPY_IN;
-                put_msg(&b, &ci, NULL, i);
-                flush(s, c, &b);
-                imdbw_buf_free(&b);
-                c->run_b = NULL;
-                return false;
-            }
+        if (cin && cin_ask(s, c, r, i, (const char *)m->texts[i].p, m->texts[i].len, &b, &cerr)) {
+            flush(s, c, &b);
+            imdbw_buf_free(&b);
+            c->run_b = NULL;
+            return false;
         }
         if (cin && c->ses.txn.busy) { /* its upload over: idle from here unless the statement runs (its end stamps it) */
             c->ses.txn.busy = false;
@@ -2170,19 +2335,9 @@ static bool run(imdbs *s, rq *r)
                 s->n.copy_in++;
                 pthread_mutex_unlock(&s->mu);
             }
+            if (!rc && !cin && c->pg) pg_copy_cols(c, (const char *)t->p, t->len, 2, &b); /* integ I2: a COPY TO's columns */
             if (!rc) rc = imdb_exec_one(&c->ses, (const char *)t->p, t->len, m->params[i].n ? pv : NULL, m->params[i].n, &res, &e);
-            if (cin && s->spool_dfd >= 0) { /* its spool freed; a client still sending: the rest dropped to its end */
-                c->cin_run = false;
-                pthread_mutex_lock(&s->mu);
-                c->cin_rq = NULL;
-                if (c->cin_end) {
-                    cin_drop(s, c);
-                    c->cin = CIN_NONE;
-                } else {
-                    c->cin = CIN_DISCARD; /* (its spool was its thread's, closed when it set the refusal) */
-                }
-                pthread_mutex_unlock(&s->mu);
-            }
+            if (cin && s->spool_dfd >= 0) cin_after(s, c); /* its spool freed; a client still sending: the rest dropped */
             rows = true;
             break;
         }
@@ -2726,8 +2881,11 @@ static void pg_cancel(imdbs *s, uint32_t pid, uint32_t key)
         uint8_t a[4], b[4];
         memcpy(a, &o->pgkey, 4), memcpy(b, &key, 4);
         if (!imdb_ct_eq(a, b, 4)) break;
-        if (o->running && o->ses_open) { /* (v3 has no COPY FROM: no upload to refuse, and another connection's spool is
-                                          * its own thread's alone) */
+        if (o->cin == CIN_OPEN && !o->cin_end && !o->cin_err) { /* PGCOPY: a COPY whose data arrives: refused by its own
+                                                                  * thread at its next turn (it writes the spool outside mu) */
+            o->cin_cxl = true;
+            wake(o->wake[1]);
+        } else if (o->running && o->ses_open) {
             imdb_session_cancel(&o->ses);
             s->n.cancels++;
             pthread_cond_broadcast(&s->cv);
@@ -2958,20 +3116,48 @@ static void leave(conn *c)
 }
 
 /* a frame the connection itself answers or refuses, appended behind the replies queued */
+static void conn_queue(conn *c, imdbw_buf *b, bool pass);
 static void conn_put(conn *c, const imdbw_msg *m)
 {
-    imdbs *s = c->s;
     imdbw_buf b;
     imdbw_buf_init(&b);
     imdbw_msg_put(&b, m, NULL);
-    outbuf *o = b.err ? NULL : imdbw_alloc(1, sizeof *o);
+    conn_queue(c, &b, m->type == IMDBW_PONG || m->type == IMDBW_SESSIONS_LIST || m->type == IMDBW_KILL_DONE ||
+                          m->type == IMDBW_SESSION); /* (an ERROR never) */
+}
+
+/* PGCOPY: v3 bytes the connection itself answers with (PGO_RAW: pgfe passes them through whole), as conn_put's */
+static void conn_put_raw(conn *c, const imdbw_buf *t)
+{
+    imdbw_buf b;
+    imdbw_buf_init(&b);
+    if (t->err) b.err = true;
+    else pgfe_put_frame(&b, PGO_RAW, t->p, t->len);
+    conn_queue(c, &b, false);
+}
+
+/* PGCOPY: the connection thread's answer to a message of another kind inside a COPY's data (PostgreSQL 14's ERROR and
+ * FATAL); the caller ends the connection (a protocol error: leave(), the COPY's spool freed, never run) */
+static void pg_conn_sync_lost(conn *c, char type)
+{
+    imdbw_buf t;
+    imdbw_buf_init(&t);
+    pg_sync_lost(&t, type);
+    conn_put_raw(c, &t);
+    imdbw_buf_free(&t);
+}
+
+/* conn_put's and conn_put_raw's frames, b's bytes taken (none when b failed) */
+static void conn_queue(conn *c, imdbw_buf *b, bool pass)
+{
+    imdbs *s = c->s;
+    outbuf *o = b->err ? NULL : imdbw_alloc(1, sizeof *o);
     if (!o) {
-        imdbw_buf_free(&b);
+        imdbw_buf_free(b);
         return;
     }
-    o->p = b.p, o->len = b.len, o->oot = true;
-    o->pass = m->type == IMDBW_PONG || m->type == IMDBW_SESSIONS_LIST || m->type == IMDBW_KILL_DONE ||
-              m->type == IMDBW_SESSION; /* (an ERROR never) */
+    o->p = b->p, o->len = b->len, o->oot = true;
+    o->pass = pass;
     pthread_mutex_lock(&s->mu);
     c->oot += o->len; /* N1e stage two */
     if (c->oot > s->n.oot_peak) s->n.oot_peak = c->oot;
@@ -3005,8 +3191,11 @@ static bool copy_frame(conn *c, const imdbw_msg *m)
         if (m->type == IMDBW_COPY_FAIL && !c->cin_err) {
             const imdbw_text *t = m->ntexts ? &m->texts[0] : NULL;
             int keep = t ? (int)imdbw_utf8_fit(t->p, t->len, IMDBW_MESSAGE_MAX - 64) : 0;
-            snprintf(c->cin_msg, sizeof c->cin_msg, "COPY ... FROM STDIN failed by its client: %.*s", keep,
-                     t ? (const char *)t->p : "");
+            if (c->pg) /* PGCOPY: PostgreSQL 14's words (its 57014 too) */
+                snprintf(c->cin_msg, sizeof c->cin_msg, "COPY from stdin failed: %.*s", keep, t ? (const char *)t->p : "");
+            else
+                snprintf(c->cin_msg, sizeof c->cin_msg, "COPY ... FROM STDIN failed by its client: %.*s", keep,
+                         t ? (const char *)t->p : "");
             c->cin_err = IMDB_ERR_CANCELLED;
             cin_drop(s, c);
         }
@@ -3077,8 +3266,11 @@ static bool copy_frame(conn *c, const imdbw_msg *m)
  * run, the rest of its data read and dropped */
 static void cin_cancel(imdbs *s, conn *c, const char *by)
 {
-    snprintf(c->cin_msg, sizeof c->cin_msg, "statement cancelled%s: the COPY never ran (the rest of its data is read and "
-                                            "dropped)", by);
+    if (c->pg) /* PGCOPY: PostgreSQL 14's words for a cancel (a CancelRequest's or a KILL's), its 57014 */
+        snprintf(c->cin_msg, sizeof c->cin_msg, "canceling statement due to user request");
+    else
+        snprintf(c->cin_msg, sizeof c->cin_msg, "statement cancelled%s: the COPY never ran (the rest of its data is read "
+                                                "and dropped)", by);
     c->cin_err = IMDB_ERR_CANCELLED;
     cin_drop(s, c);
     s->n.cancels++;
@@ -3187,6 +3379,8 @@ static bool take_frame(conn *c, uint8_t type, uint8_t *body, uint32_t len, bool 
     memset(&m, 0, sizeof m);
     pthread_mutex_lock(&s->mu);
     bool copying = (c->cin == CIN_OPEN && !c->cin_end) || c->cin == CIN_DISCARD;
+    bool pgin = c->cin == CIN_OPEN && !c->cin_end && !c->cin_err; /* PGCOPY: a v3 COPY's data read (its refusal ends copy-in at once:
+                                                                    * PostgreSQL's ERROR there, what follows read as after it) */
     bool killed = c->kill_term; /* (under mu, as kill_answer sets it before its KILL_DONE) */
     pthread_mutex_unlock(&s->mu);
     uint64_t hc = atomic_load(&g_frame_hold_conn);
@@ -3204,18 +3398,28 @@ static bool take_frame(conn *c, uint8_t type, uint8_t *body, uint32_t len, bool 
         return true;
     }
     if (c->pg && type >= PGI_PARSE && type <= PGI_LAST) { /* N2a slice 2: an extended message, its v3 body whole, run by pg_run */
-        rq *r = copying ? NULL : imdbw_alloc(1, sizeof *r);
+        rq *r = imdbw_alloc(1, sizeof *r);
         if (!r) {
             imdbw_free(body);
-            static const char why[] = "an extended message during a COPY, or out of memory: the connection closed";
+            static const char why[] = "out of memory queueing an extended message: the connection closed";
             imdbw_text t = {(const uint8_t *)why, (uint32_t)(sizeof why - 1)};
-            imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_STATE, .texts = &t, .ntexts = 1};
+            imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-IMDB_ERR_NOMEM, .texts = &t, .ntexts = 1};
             imdbw_sqlstate(er.code, 0, er.sqlstate);
             conn_put(c, &er);
             return false;
         }
         r->c = c, r->type = type, r->body = body, r->len = len;
         pthread_mutex_lock(&s->mu);
+        /* PGCOPY: inside a COPY's data (asked again under the lock that queues it: a COPY the engine opened since the look
+         * above read it as sent inside, cin_pg_behind's rule) PostgreSQL's copy-in ignores a Sync and a Flush, and ends the
+         * connection at any other message */
+        if (c->cin == CIN_OPEN && !c->cin_end && !c->cin_err) {
+            pthread_mutex_unlock(&s->mu);
+            rq_free(r);
+            if (type == PGI_SYNC || type == PGI_FLUSH) return true;
+            pg_conn_sync_lost(c, pg_letter(type));
+            return false;
+        }
         if (c->rt) c->rt->next = r;
         else c->rh = r;
         c->rt = r;
@@ -3235,7 +3439,15 @@ static bool take_frame(conn *c, uint8_t type, uint8_t *body, uint32_t len, bool 
         conn_put(c, &er);
         return false;
     }
-    if (copying && type != IMDBW_COPY_DATA && type != IMDBW_COPY_DONE && type != IMDBW_COPY_FAIL && type != IMDBW_CANCEL &&
+    if (c->pg && pgin && type != IMDBW_COPY_DATA && type != IMDBW_COPY_DONE && type != IMDBW_COPY_FAIL) {
+        /* PGCOPY: a Query inside a COPY's data, PostgreSQL's ERROR and FATAL; a Terminate (the client's, or pgfe's own end
+         * after its FATAL) read by no one: the close alone */
+        imdbw_msg_free(&m);
+        imdbw_free(body);
+        if (type != IMDBW_TERMINATE) pg_conn_sync_lost(c, pg_letter(type));
+        return false;
+    }
+    if (!c->pg && copying && type != IMDBW_COPY_DATA && type != IMDBW_COPY_DONE && type != IMDBW_COPY_FAIL && type != IMDBW_CANCEL &&
         type != IMDBW_PING) { /* N1d: §4: after COPY_IN, COPY's frames to its end (CANCEL and PING answered here) */
         imdbw_msg_free(&m);
         imdbw_free(body);
@@ -3262,6 +3474,13 @@ static bool take_frame(conn *c, uint8_t type, uint8_t *body, uint32_t len, bool 
         }
         r->c = c, r->type = type, r->body = body, r->len = len, r->m = m;
         pthread_mutex_lock(&s->mu);
+        if (c->pg && c->cin == CIN_OPEN && !c->cin_end && !c->cin_err) { /* PGCOPY: a COPY the engine opened since the look above: this Query
+                                                           * was sent inside it (PostgreSQL's copy-in refuses it) */
+            pthread_mutex_unlock(&s->mu);
+            rq_free(r);
+            pg_conn_sync_lost(c, 'Q');
+            return false;
+        }
         if (c->rt) c->rt->next = r;
         else c->rh = r;
         c->rt = r;
@@ -3302,6 +3521,8 @@ static bool take_frame(conn *c, uint8_t type, uint8_t *body, uint32_t len, bool 
     case IMDBW_COPY_DONE:
     case IMDBW_COPY_FAIL:
         if (copy_frame(c, &m)) break;
+        if (c->pg) break; /* PGCOPY: outside a COPY, dropped (PostgreSQL's: what a client sends after the ERROR that ended
+                           * its COPY, or with none; pull holds one while a request before it may yet open one) */
         /* fall through */
     default: { /* COPY_DATA, COPY_DONE, COPY_FAIL with no COPY running: the stream no longer says whose bytes they are */
         imdbw_msg_free(&m);
@@ -3332,53 +3553,66 @@ static int pull(conn *c, inframe *in)
     imdbs *s = c->s;
     uint32_t qmax = s->o.queue_max ? s->o.queue_max : 64;
     for (;;) {
-        pthread_mutex_lock(&s->mu);
-        /* N1d: while a COPY's frames arrive (its data, or its refusal's drop) they are never queued: always read */
-        bool room = (c->nq < qmax && c->qbytes < QBYTES_MAX && q_room(s, c) && c->oot < OOT_MAX) || (c->cin == CIN_OPEN && !c->cin_end) ||
-                    c->cin == CIN_DISCARD;
-        pthread_mutex_unlock(&s->mu);
-        if (!room && in->hgot == 0) return 0; /* its queue full: read again once the engine takes one */
-        ssize_t k;
-        if (in->hgot < IMDBW_HEAD) {
-            k = c_read(c, in->head + in->hgot, IMDBW_HEAD - in->hgot);
-        } else {
-            k = c_read(c, in->body + in->bgot, in->blen - in->bgot);
-        }
-        if (k == 0) return -1;
-        if (k == IMDBT_WANT_READ || k == IMDBT_WANT_WRITE) { /* nothing more now (TLS may want the socket writable) */
-            c->rd_wants_write = k == IMDBT_WANT_WRITE;
-            return 0;
-        }
-        if (k < 0) return -1;
-        if (in->hgot < IMDBW_HEAD) {
-            in->hgot += (uint32_t)k;
-            if (in->hgot < IMDBW_HEAD) continue;
-            uint32_t len;
-            imdb_err e = {0};
-            int hrc;
-            if (c->pg && in->head[4] >= PGI_PARSE && in->head[4] <= PGI_LAST) { /* N2a slice 2: its translation's own (pgfe.h) */
-                len = (uint32_t)in->head[0] | (uint32_t)in->head[1] << 8 | (uint32_t)in->head[2] << 16 | (uint32_t)in->head[3] << 24;
-                in->type = in->head[4];
-                hrc = len < 1 || len > IMDBW_FRAME_MAX ? imdb_fail(&e, IMDB_ERR_INVALID, "an extended message past its bound") : 0;
+        if (!c->pghold) { /* PGCOPY: a held frame is whole: only its turn is asked again, below */
+            pthread_mutex_lock(&s->mu);
+            /* N1d: while a COPY's frames arrive (its data, or its refusal's drop) they are never queued: always read */
+            bool room = (c->nq < qmax && c->qbytes < QBYTES_MAX && q_room(s, c) && c->oot < OOT_MAX) || (c->cin == CIN_OPEN && !c->cin_end) ||
+                        c->cin == CIN_DISCARD;
+            pthread_mutex_unlock(&s->mu);
+            if (!room && in->hgot == 0) return 0; /* its queue full: read again once the engine takes one */
+            ssize_t k;
+            if (in->hgot < IMDBW_HEAD) {
+                k = c_read(c, in->head + in->hgot, IMDBW_HEAD - in->hgot);
             } else {
-                hrc = imdbw_head_get(in->head, false, &len, &in->type, &e);
+                k = c_read(c, in->body + in->bgot, in->blen - in->bgot);
             }
-            if (hrc) {
-                char msg[300];
-                snprintf(msg, sizeof msg, "a frame refused, the connection closed: %s", e.msg);
-                imdbw_text t = {(const uint8_t *)msg, (uint32_t)imdbw_utf8_fit((const uint8_t *)msg, strlen(msg), IMDBW_MESSAGE_MAX)};
-                imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-e.code, .texts = &t, .ntexts = 1};
-                imdbw_sqlstate(er.code, e.cond, er.sqlstate);
-                conn_put(c, &er);
-                return 1;
+            if (k == 0) return -1;
+            if (k == IMDBT_WANT_READ || k == IMDBT_WANT_WRITE) { /* nothing more now (TLS may want the socket writable) */
+                c->rd_wants_write = k == IMDBT_WANT_WRITE;
+                return 0;
             }
-            in->blen = len - 1, in->bgot = 0;
-            in->body = imdbw_alloc(in->blen ? in->blen : 1, 1);
-            if (!in->body) return -1;
-        } else {
-            in->bgot += (uint32_t)k;
+            if (k < 0) return -1;
+            if (in->hgot < IMDBW_HEAD) {
+                in->hgot += (uint32_t)k;
+                if (in->hgot < IMDBW_HEAD) continue;
+                uint32_t len;
+                imdb_err e = {0};
+                int hrc;
+                if (c->pg && in->head[4] >= PGI_PARSE && in->head[4] <= PGI_LAST) { /* N2a slice 2: its translation's own (pgfe.h) */
+                    len = (uint32_t)in->head[0] | (uint32_t)in->head[1] << 8 | (uint32_t)in->head[2] << 16 | (uint32_t)in->head[3] << 24;
+                    in->type = in->head[4];
+                    hrc = len < 1 || len > IMDBW_FRAME_MAX ? imdb_fail(&e, IMDB_ERR_INVALID, "an extended message past its bound") : 0;
+                } else {
+                    hrc = imdbw_head_get(in->head, false, &len, &in->type, &e);
+                }
+                if (hrc) {
+                    char msg[300];
+                    snprintf(msg, sizeof msg, "a frame refused, the connection closed: %s", e.msg);
+                    imdbw_text t = {(const uint8_t *)msg, (uint32_t)imdbw_utf8_fit((const uint8_t *)msg, strlen(msg), IMDBW_MESSAGE_MAX)};
+                    imdbw_msg er = {.type = IMDBW_ERROR, .code = (uint32_t)-e.code, .texts = &t, .ntexts = 1};
+                    imdbw_sqlstate(er.code, e.cond, er.sqlstate);
+                    conn_put(c, &er);
+                    return 1;
+                }
+                in->blen = len - 1, in->bgot = 0;
+                in->body = imdbw_alloc(in->blen ? in->blen : 1, 1);
+                if (!in->body) return -1;
+            } else {
+                in->bgot += (uint32_t)k;
+            }
+            if (in->bgot < in->blen) continue;
         }
-        if (in->bgot < in->blen) continue;
+        if (c->pg && (in->type == IMDBW_COPY_DATA || in->type == IMDBW_COPY_DONE || in->type == IMDBW_COPY_FAIL)) {
+            /* PGCOPY: PostgreSQL reads a connection's messages in order, so a COPY message a client sent behind a statement
+             * not yet run (pgx-style: its data before the CopyInResponse) is that statement's COPY's if it opens one, else
+             * dropped: held here, unread past, until its COPY opens or no request is before it */
+            pthread_mutex_lock(&s->mu);
+            bool hold = (c->cin == CIN_NONE || (c->cin == CIN_OPEN && c->cin_end)) && c->rh && !c->gone; /* (no COPY taking
+                                                                                * data: none open, or one whose data ended) */
+            pthread_mutex_unlock(&s->mu);
+            c->pghold = hold;
+            if (hold) return 0;
+        }
         uint8_t *body = in->body;
         uint32_t blen = in->blen;
         in->body = NULL, in->hgot = in->bgot = in->blen = 0;
@@ -3749,6 +3983,10 @@ static void *conn_main(void *arg)
             c->cin_kill = false;
             if (c->cin == CIN_OPEN && !c->cin_end && !c->cin_err) cin_cancel(s, c, " by a KILL");
         }
+        if (c->cin_cxl) { /* PGCOPY: a CancelRequest's (pg_cancel) */
+            c->cin_cxl = false;
+            if (c->cin == CIN_OPEN && !c->cin_end && !c->cin_err) cin_cancel(s, c, "");
+        }
         bool kterm = c->kill_term;
         if (recancel) imdb_session_cancel(&c->ses);
         uint32_t qmax = s->o.queue_max ? s->o.queue_max : 64;
@@ -3826,7 +4064,7 @@ static void *conn_main(void *arg)
         }
         if (c->gone && reading) { /* the engine could not queue a reply, or the server stops: no further request */
             reading = false;
-            END_BY(atomic_load(&c->srefused) ? IMDBS_END_STARTUP : IMDBS_END_GONE); /* slice 3b: a refused startup's own */
+            END_BY(atomic_load(&c->srefused) ? IMDBS_END_STARTUP : atomic_load(&c->pgsync) ? IMDBS_END_PROTOCOL : IMDBS_END_GONE); /* slice 3b: a refused startup's own */
             leave(c);
         }
         if (!out || !waiting) progress = now, mark = c->sent_total; /* the clock starts when replies begin to wait, never in an
@@ -3857,12 +4095,12 @@ static void *conn_main(void *arg)
         if (closed && ((!out && !held) || !peer || (stop_at && now >= stop_at))) break;
         /* each side's events by its want (TLS may want the other); bytes OpenSSL already holds read without a poll, but
          * only while there is room for a request: a reader paused for a full queue never spins on them */
-        bool want_in = peer && reading && room, want_out = peer && out;
+        bool want_in = peer && reading && room && !c->pghold, want_out = peer && out; /* PGCOPY: a held frame: no read past it */
         short in_ev = c->rd_wants_write ? POLLOUT : POLLIN, out_ev = c->wr_wants_read ? POLLIN : POLLOUT;
         bool pend = want_in && ((c->tls && imdbt_pending(c->tls) > 0) || (c->pg && pgfe_in_pending(c->pg))); /* N2a slice 1: frames made */
         struct pollfd pf[2] = {{peer ? c->fd : -1, (short)((want_in ? in_ev : 0) | (want_out ? out_ev : 0)), 0},
                                {c->wake[0], POLLIN, 0}};
-        int wait_ms = stop_at ? 50 : (out && peer) || recancel || copying ? 100 : 1000;
+        int wait_ms = stop_at ? 50 : (out && peer) || recancel || copying || c->pghold ? 100 : 1000;
         if (poll(pf, 2, pend ? 0 : wait_ms) < 0 && errno != EINTR) {
             END_BY(IMDBS_END_POLL);
             break;
@@ -3874,7 +4112,7 @@ static void *conn_main(void *arg)
             (void)poll(pf, 2, 0);
         }
         if (pf[1].revents) drain(c->wake[0]);
-        bool can_in = pend || (want_in && (pf[0].revents & in_ev)), can_out = want_out && (pf[0].revents & out_ev);
+        bool can_in = pend || (want_in && (pf[0].revents & in_ev)) || (peer && reading && c->pghold), can_out = want_out && (pf[0].revents & out_ev);
         if (pf[1].revents && can_in) { /* a KILL's wake: its terminate goes before any frame that came with it (a PING read
                                          * in this turn was answered after the KILL_DONE: a session reported ended answering;
                                          * found 11-22 by the Java driver's rerun). The read waits for the loop's top */

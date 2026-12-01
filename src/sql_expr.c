@@ -491,6 +491,21 @@ int imdb_x_assign(const imdb_column *c, const imdb_xval *v, imdb_value *out, imd
     return imdb_value_check(c, out, e);
 }
 
+/* PostgreSQL's assignment cast between the two (its timestamptz_timestamp and timestamp_timestamptz, in the session's
+ * TimeZone): a TIMESTAMPTZ's wall clock in the writing session's zone into a TIMESTAMP column, a TIMESTAMP read as that
+ * zone's wall clock (imdb_tz_utc_of_local: a gap's time by the offset before it, an overlap's the later instant) into a
+ * TIMESTAMPTZ column; CAST's one rule. The statement that writes converts, so the log holds the column's own value */
+int imdb_x_assign_env(const imdb_column *c, const imdb_xval *v, imdb_xenv *env, imdb_value *out, imdb_err *e)
+{
+    if (!v->null && ((c->type == IMDB_T_TIMESTAMP && v->type == IMDB_T_TIMESTAMPTZ) ||
+                     (c->type == IMDB_T_TIMESTAMPTZ && v->type == IMDB_T_TIMESTAMP))) {
+        imdb_xval cv;
+        if (imdb_x_cast(v, c, env, &cv, e)) return e->code;
+        return imdb_x_assign(c, &cv, out, e);
+    }
+    return imdb_x_assign(c, v, out, e);
+}
+
 int imdb_x_parse_decimal(const char *s, size_t n, imdb_xval *out, imdb_err *e)
 {
     memset(out, 0, sizeof *out);

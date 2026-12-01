@@ -5524,6 +5524,7 @@ typedef struct pgc {
 
 /* slice 2b: DataRow values in hex and RowDescription's format codes in the log */
 static bool g_pg_hex;
+static bool g_pg_dlog; /* integ I2: a CopyData logged with its bytes, d[...] (off: a bare d, as every test before it) */
 /* the 11-24 review: called between the server's first SCRAM message and the client's proof (a role changed there) */
 static void (*g_pg_mid)(void *);
 static void *g_pg_mid_arg;
@@ -5900,6 +5901,12 @@ static void pg_q(pgc *c, const char *sql, char *log, size_t cap, bool slow, uint
             o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "%c[%s] ", t, f);
         } else if (t == 'I') {
             o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "I ");
+        } else if ((t == 'G' || t == 'H') && n >= 3) { /* PGCOPY: CopyIn/OutResponse, its overall format and column count */
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "%c[%u:%u] ", t, b[0], (unsigned)(b[1] << 8 | b[2]));
+            if (t == 'G') { /* copy-in: the caller sends its data (no ReadyForQuery comes before it) */
+                free(b);
+                return;
+            }
         } else if (t == 'Z') {
             o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "Z[%c]", n ? b[0] : '?');
             free(b);
@@ -5914,6 +5921,8 @@ static void pg_q(pgc *c, const char *sql, char *log, size_t cap, bool slow, uint
                 snprintf(c->psn[at], sizeof c->psn[0], "%s", (const char *)b);
                 snprintf(c->psv[at], sizeof c->psv[0], "%.*s", (int)(n - ln - 2), (const char *)b + ln + 1);
             }
+        } else if (t == 'd' && g_pg_dlog) { /* integ I2: its bytes */
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "d[%.*s] ", (int)n, (const char *)b);
         } else if (t == 't' && g_pg_hex && n >= 2) { /* slice 2b: ParameterDescription's OIDs */
             uint16_t np = (uint16_t)(b[0] << 8 | b[1]);
             o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "t[");
@@ -7660,7 +7669,7 @@ static void t_server_pg_cached_plan(void)
 
 /* s104 (D40 #7): EXPLAIN through the extended protocol, as pgjdbc sends a statement before its prepareThreshold: Parse,
  * Describe (its columns unrun: item and detail, text), Bind, Execute (its plan's rows, EXPLAIN's tag); in parts by an
- * Execute's row count; a $n refused at the Parse as a SHOW's is; VERIFY and COPY still refused there */
+ * Execute's row count; a $n refused at the Parse as a SHOW's is; VERIFY still refused there (PGCOPY: COPY ... FROM taken) */
 static void t_server_pg_explain_ext(void)
 {
     imdbs *s = NULL;
@@ -8443,6 +8452,448 @@ static void t_server_pg_ext_kill(void)
     imdbc_close(a);
     unserve(db, s);
 }
+
+/* PGCOPY: COPY ... FROM STDIN through the v3 front end, by the tests' own v3 client, each against PostgreSQL 14's answers as
+ * a raw client recorded them (.work/scratch/pgcopy/PGCOPY.md; but the column count of CopyIn/OutResponse, 0 here, and a bad
+ * row's ERROR after CopyDone, the data spooled whole first: n1-design §8d) */
+static void pg_data(pgc *c, const char *d) { pg_send(c->fd, 'd', d, (uint32_t)strlen(d)); }
+static void pg_done(pgc *c) { pg_send(c->fd, 'c', NULL, 0); }
+
+/* nothing arrives within ms */
+static bool pg_quiet(pgc *c, int ms)
+{
+    SSL *t = pg_ssl(c->fd);
+    if (t && SSL_pending(t)) return false;
+    struct pollfd pf = {c->fd, POLLIN, 0};
+    return poll(&pf, 1, ms) == 0;
+}
+
+/* the next message an ErrorResponse of this SQLSTATE and message (NULL: any), then (z) a ReadyForQuery of state z */
+static bool pg_err_is(pgc *c, const char *code, const char *msg, char z)
+{
+    char t, f[300], m[300];
+    uint8_t *b = NULL;
+    uint32_t n;
+    if (pg_msg(c->fd, &t, &b, &n, false)) return false;
+    bool ok = t == 'E';
+    if (ok) {
+        pg_field(b, n, 'C', f, sizeof f), pg_field(b, n, 'M', m, sizeof m);
+        ok = !strcmp(f, code) && (!msg || !strcmp(m, msg));
+        if (!ok) fprintf(stderr, "      ErrorResponse %s \"%s\", want %s \"%s\"\n", f, m, code, msg ? msg : "(any)");
+    }
+    free(b);
+    if (ok && z) {
+        b = NULL;
+        ok = !pg_msg(c->fd, &t, &b, &n, false) && t == 'Z' && n == 1 && b[0] == (uint8_t)z;
+        free(b);
+    }
+    return ok;
+}
+
+static void t_server_pg_copy_in(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8], lg[4096];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE c (a INT64 PRIMARY KEY, b TEXT)", "C[CREATE TABLE] Z[I]");
+    imdbs_counts k0 = counts_of(s);
+    /* (a): CopyData cutting rows and a quoted newline, nothing before CopyDone, then COPY n */
+    PGQ(&c, "COPY c FROM STDIN (FORMAT csv)", "G[0:2] ");
+    pg_data(&c, "1,o"), pg_data(&c, "ne\n2,tw"), pg_data(&c, "o\n3,\"th\nree\"\n");
+    CHECK(pg_quiet(&c, 200));
+    pg_done(&c);
+    PGQ(&c, NULL, "C[COPY 3] Z[I]");
+    PGQ(&c, "SELECT a, b FROM c ORDER BY a", "T[a:20 b:25] D[1|one] D[2|two] D[3|th\nree] C[SELECT 3] Z[I]");
+    /* no data; an empty CopyData; the Query's statements after the COPY run after it */
+    PGQ(&c, "COPY c (a) FROM STDIN (FORMAT csv)", "G[0:1] ");
+    pg_send(c.fd, 'd', "", 0), pg_done(&c);
+    PGQ(&c, NULL, "C[COPY 0] Z[I]");
+    PGQ(&c, "COPY c FROM STDIN (FORMAT csv); SELECT COUNT(*) AS n FROM c", "G[0:2] ");
+    pg_data(&c, "4,four\n"), pg_done(&c);
+    PGQ(&c, NULL, "C[COPY 1] T[n:20] D[4] C[SELECT 1] Z[I]");
+    /* in pieces: a byte a CopyData; then one CopyData of 30,000 rows (about 1 MB: many frames, never held whole) */
+    PGQ(&c, "COPY c FROM STDIN (FORMAT csv)", "G[0:2] ");
+    static const char row[] = "5,five\n";
+    for (size_t i = 0; i < sizeof row - 1; i++) pg_send(c.fd, 'd', row + i, 1);
+    pg_done(&c);
+    PGQ(&c, NULL, "C[COPY 1] Z[I]");
+    char *big = malloc(30000u * 40u);
+    CHECK(big != NULL);
+    if (big) {
+        size_t bl = 0;
+        for (int i = 0; i < 30000; i++) bl += (size_t)sprintf(big + bl, "%d,row %d of the big one\n", 100 + i, i);
+        PGQ(&c, "COPY c FROM STDIN (FORMAT csv)", "G[0:2] ");
+        pg_send(c.fd, 'd', big, (uint32_t)bl);
+        pg_done(&c);
+        PGQ(&c, NULL, "C[COPY 30000] Z[I]");
+        free(big);
+    }
+    PGQ(&c, "SELECT COUNT(*) AS n FROM c", "T[n:20] D[30005] C[SELECT 1] Z[I]");
+    imdbs_counts k1 = counts_of(s);
+    CHECK(k1.copy_in == k0.copy_in + 5);
+    CHECK(spools_empty(s));
+    /* (d): Flush and Sync inside copy-in ignored, none a ReadyForQuery of its own */
+    PGQ(&c, "COPY c FROM STDIN (FORMAT csv)", "G[0:2] ");
+    pg_send(c.fd, 'H', NULL, 0), pg_send(c.fd, 'S', NULL, 0), pg_data(&c, "6,six\n"), pg_send(c.fd, 'S', NULL, 0);
+    pg_send(c.fd, 'H', NULL, 0);
+    CHECK(pg_quiet(&c, 200));
+    pg_done(&c);
+    PGQ(&c, NULL, "C[COPY 1] Z[I]");
+    CHECK(pg_quiet(&c, 300));
+    /* (e4): copy messages outside a COPY dropped */
+    pg_data(&c, "99,stray\n"), pg_done(&c), pg_send(c.fd, 'f', "x", 2);
+    PGQ(&c, "SELECT COUNT(*) AS n FROM c WHERE a = 99", "T[n:20] D[0] C[SELECT 1] Z[I]");
+    /* pipelined (pgx's CopyFrom): the data behind its Query, before the CopyInResponse, behind another statement too: held,
+     * unread past, until its COPY opens; behind a COPY refused before its data (no table): dropped */
+    static const char one[] = "SELECT 1 AS one", q[] = "COPY c FROM STDIN (FORMAT csv)", q2[] = "COPY nosuch FROM STDIN (FORMAT csv)";
+    pg_send(c.fd, 'Q', one, sizeof one), pg_send(c.fd, 'Q', q, sizeof q);
+    pg_data(&c, "7,seven\n8,eight\n"), pg_done(&c);
+    PGQ(&c, NULL, "T[one:20] D[1] C[SELECT 1] Z[I]");
+    PGQ(&c, NULL, "G[0:2] ");
+    PGQ(&c, NULL, "C[COPY 2] Z[I]");
+    pg_send(c.fd, 'Q', q2, sizeof q2), pg_data(&c, "9,nine\n"), pg_done(&c);
+    pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+    CHECK(!strncmp(lg, "E[", 2) && !strcmp(strchr(lg, ']'), "] Z[I]")); /* no CopyInResponse */
+    PGQ(&c, "SELECT COUNT(*) AS n FROM c", "T[n:20] D[30008] C[SELECT 1] Z[I]");
+    CHECK(spools_empty(s));
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* (b) CopyFail, (c) a bad row, (e) another message inside copy-in */
+static void t_server_pg_copy_errors(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c, d;
+    char err[300], code[8], lg[4096];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE c (a INT64 PRIMARY KEY, b TEXT)", "C[CREATE TABLE] Z[I]");
+    /* (b): 57014 in PostgreSQL's words; what the client sends after the ERROR dropped */
+    PGQ(&c, "COPY c FROM STDIN (FORMAT csv)", "G[0:2] ");
+    pg_data(&c, "1,one\n");
+    pg_send(c.fd, 'f', "the client gave up", 19);
+    CHECK(pg_err_is(&c, "57014", "COPY from stdin failed: the client gave up", 'I'));
+    pg_data(&c, "2,two\n"), pg_done(&c);
+    PGQ(&c, "SELECT COUNT(*) AS n FROM c", "T[n:20] D[0] C[SELECT 1] Z[I]");
+    PGQ(&c, "COPY c FROM STDIN (FORMAT csv)", "G[0:2] ");
+    pg_send(c.fd, 'f', "", 1);
+    CHECK(pg_err_is(&c, "57014", "COPY from stdin failed: ", 'I'));
+    /* (c): a bad row's ERROR after CopyDone (PostgreSQL's at once), the COPY one statement: nothing written */
+    PGQ(&c, "COPY c FROM STDIN (FORMAT csv)", "G[0:2] ");
+    pg_data(&c, "8,eight\nx,nine\n10,ten\n");
+    CHECK(pg_quiet(&c, 200));
+    pg_done(&c);
+    pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+    CHECK(!strcmp(lg, "E[22P02] Z[I]"));
+    if (strcmp(lg, "E[22P02] Z[I]")) fprintf(stderr, "      a bad row: %s\n", lg);
+    PGQ(&c, "COPY c FROM STDIN (FORMAT csv)", "G[0:2] ");
+    pg_data(&c, "12,twelve\n13,\"open quote\n"), pg_done(&c);
+    pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+    CHECK(!strncmp(lg, "E[", 2) && strstr(lg, "] Z[I]"));
+    PGQ(&c, "SELECT COUNT(*) AS n FROM c", "T[n:20] D[0] C[SELECT 1] Z[I]");
+    /* (e): a Query, a Parse, a Terminate inside copy-in: PostgreSQL's ERROR and FATAL (not for a Terminate: no client
+     * reads them), the close, nothing written; then a Query sent behind the COPY's before its CopyInResponse, the same */
+    imdbs_counts k0 = counts_of(s);
+    static const char q[] = "COPY c FROM STDIN (FORMAT csv)", one[] = "SELECT 1";
+    for (int k = 0; k < 4; k++) {
+        CHECK(pg_open(&d, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+        if (k < 3) {
+            PGQ(&d, q, "G[0:2] ");
+            pg_data(&d, "15,fifteen\n");
+        }
+        if (k == 0 || k == 3) {
+            if (k == 3) pg_send(d.fd, 'Q', q, sizeof q);
+            pg_send(d.fd, 'Q', one, sizeof one);
+            if (k == 3) PGQ(&d, NULL, "G[0:2] ");
+            CHECK(pg_err_is(&d, "08P01", "unexpected message type 0x51 during COPY from stdin", 0));
+            CHECK(pg_err_is(&d, "08P01", "terminating connection because protocol synchronization was lost", 0));
+            PGQ(&d, NULL, "EOF");
+        } else if (k == 1) {
+            px_parse(d.fd, "", one, 0, NULL);
+            PGQ(&d, NULL, "E[08P01] E[08P01] EOF");
+        } else {
+            pg_send(d.fd, 'X', NULL, 0);
+            PGQ(&d, NULL, "EOF");
+        }
+        close(d.fd);
+    }
+    PGQ(&c, "SELECT COUNT(*) AS n FROM c", "T[n:20] D[0] C[SELECT 1] Z[I]");
+    imdbs_counts k1 = counts_of(s);
+    for (int w = 0; w < 300 && k1.ends[IMDBS_END_PROTOCOL] < k0.ends[IMDBS_END_PROTOCOL] + 4; w++) usleep(10000), k1 = counts_of(s);
+    CHECK(k1.ends[IMDBS_END_PROTOCOL] == k0.ends[IMDBS_END_PROTOCOL] + 4);
+    CHECK(spools_empty(s));
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* (f) the extended protocol: Parse, Bind, Describe, Execute of the COPY, the batch's Sync read inside the COPY (ignored), the
+ * client's next one its ReadyForQuery; Describe S; a named statement again; CopyFail there: its ERROR, then the discard to
+ * the Sync; COPY TO still refused at the Parse */
+static void t_server_pg_copy_ext(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE c (a INT64 PRIMARY KEY, b TEXT)", "C[CREATE TABLE] Z[I]");
+    static const char q[] = "COPY c FROM STDIN (FORMAT csv)";
+    px_parse(c.fd, "", q, 0, NULL);
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_named(c.fd, 'D', 'P', "");
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 n G[0:2] ");
+    pg_data(&c, "16,sixteen\n"), pg_done(&c), pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "C[COPY 1] Z[I]");
+    CHECK(pg_quiet(&c, 300));
+    px_parse(c.fd, "cs", q, 0, NULL);
+    px_named(c.fd, 'D', 'S', "cs");
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 t n Z[I]");
+    for (int k = 0; k < 2; k++) { /* the named statement twice, the second without a Sync before its data */
+        px_bind(c.fd, "", "cs", 0, NULL, 0, 0);
+        px_exec(c.fd, "", 0);
+        if (!k) pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "2 G[0:2] ");
+        pg_data(&c, k ? "18,eighteen\n" : "17,seventeen\n"), pg_done(&c), pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "C[COPY 1] Z[I]");
+    }
+    px_parse(c.fd, "", q, 0, NULL);
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 G[0:2] ");
+    pg_send(c.fd, 'f', "ext gave up", 12);
+    CHECK(pg_err_is(&c, "57014", "COPY from stdin failed: ext gave up", 0));
+    pg_data(&c, "19,x\n"), pg_done(&c); /* dropped */
+    px_parse(c.fd, "", "SELECT 1 AS one", 0, NULL); /* skipped: to the Sync */
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    CHECK(pg_quiet(&c, 200));
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "Z[I]");
+    px_parse(c.fd, "", "COPY c TO STDOUT", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[0A000] Z[I]");
+    PGQ(&c, "SELECT a FROM c ORDER BY a", "T[a:20] D[16] D[17] D[18] C[SELECT 3] Z[I]");
+    CHECK(spools_empty(s));
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* (g) in a block: a COPY's failure aborts it (25P02 after, a COPY there refused at once, no CopyInResponse), ROLLBACK undoes
+ * the one before; READ ONLY's 25006 at once */
+static void t_server_pg_copy_block(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8], lg[4096];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE c (a INT64 PRIMARY KEY, b TEXT)", "C[CREATE TABLE] Z[I]");
+    static const char q[] = "COPY c FROM STDIN (FORMAT csv)";
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, q, "G[0:2] ");
+    pg_data(&c, "19,nineteen\n"), pg_done(&c);
+    PGQ(&c, NULL, "C[COPY 1] Z[T]");
+    PGQ(&c, q, "G[0:2] ");
+    pg_data(&c, "z,bad\n"), pg_done(&c);
+    pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+    CHECK(!strncmp(lg, "E[", 2) && strstr(lg, "] Z[E]"));
+    PGQ(&c, "SELECT 1 AS one", "E[25P02] Z[E]");
+    PGQ(&c, q, "E[25P02] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    PGQ(&c, "SELECT COUNT(*) AS n FROM c", "T[n:20] D[0] C[SELECT 1] Z[I]");
+    PGQ(&c, "BEGIN READ ONLY", "C[BEGIN] Z[T]");
+    PGQ(&c, q, "E[25006] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* a CancelRequest in a block: the block aborted (Z E) */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, q, "G[0:2] ");
+    pg_data(&c, "22,x\n");
+    pg_cancel_req(c.pid, c.key);
+    CHECK(pg_err_is(&c, "57014", "canceling statement due to user request", 'E'));
+    pg_done(&c);
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    CHECK(spools_empty(s));
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* a role: refused by privilege at once (42501, no CopyInResponse), taken once granted INSERT; its spool share
+ * (--role-copy-spool) passed: 54000 at once while it still sends, the rest dropped, the session going on */
+static void t_server_pg_copy_priv(void)
+{
+    imdbs *s = NULL;
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.role_copy_spool = 256u << 10;
+    imdb_db *db = serve_pg(&s, &o);
+    CHECK(db);
+    if (!db) return;
+    pgc a, p;
+    char err[300], code[8], lg[4096];
+    CHECK(pg_open(&a, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    CHECK(pg_open(&p, "plain", "pw", false, err, sizeof err, code) == 0);
+    PGQ(&a, "CREATE TABLE c (a INT64 PRIMARY KEY, b TEXT)", "C[CREATE TABLE] Z[I]");
+    static const char q[] = "COPY c FROM STDIN (FORMAT csv)";
+    PGQ(&p, q, "E[42501] Z[I]");
+    PGQ(&a, "GRANT INSERT ON c TO plain", "C[GRANT] Z[I]");
+    PGQ(&p, q, "G[0:2] ");
+    pg_data(&p, "1,one\n"), pg_done(&p);
+    PGQ(&p, NULL, "C[COPY 1] Z[I]");
+    imdbs_counts k0 = counts_of(s);
+    PGQ(&p, q, "G[0:2] ");
+    char *blk = malloc(65536);
+    CHECK(blk != NULL);
+    if (blk) {
+        size_t bl = 0;
+        for (int i = 0; bl + 40 < 65536; i++) bl += (size_t)sprintf(blk + bl, "%d,a row past the share\n", 1000 + i);
+        for (int k = 0; k < 16; k++) pg_send(p.fd, 'd', blk, (uint32_t)bl); /* 1 MB: past 256 KiB */
+        free(blk);
+    }
+    pg_done(&p);
+    pg_q(&p, NULL, lg, sizeof lg, false, NULL);
+    CHECK(!strcmp(lg, "E[54000] Z[I]"));
+    if (strcmp(lg, "E[54000] Z[I]")) fprintf(stderr, "      past the share: %s\n", lg);
+    imdbs_counts k1 = counts_of(s);
+    CHECK(k1.role_spool_limits == k0.role_spool_limits + 1);
+    PGQ(&a, "SELECT COUNT(*) AS n FROM c", "T[n:20] D[1] C[SELECT 1] Z[I]");
+    PGQ(&p, q, "G[0:2] "); /* the session goes on, within the share */
+    pg_data(&p, "2,two\n"), pg_done(&p);
+    PGQ(&p, NULL, "C[COPY 1] Z[I]");
+    CHECK(spools_empty(s));
+    close(p.fd);
+    close(a.fd);
+    unserve(db, s);
+}
+
+/* (i) a KILL's cancel (IMDBWIR1's, a superuser's) and a CancelRequest mid-copy: 57014 at once, the COPY never run, the rest
+ * dropped, the session going on; a KILL's terminate: an ERROR and the close; a client gone mid-copy: its spool freed,
+ * nothing written */
+static void t_server_pg_copy_kill(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    imdbc *a = login("admin", "pw-admin");
+    CHECK(a);
+    pgc c;
+    char err[300], code[8], lg[4096];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE c (a INT64 PRIMARY KEY, b TEXT)", "C[CREATE TABLE] Z[I]");
+    static const char q[] = "COPY c FROM STDIN (FORMAT csv)";
+    imdbs_counts k0 = counts_of(s);
+    PGQ(&c, q, "G[0:2] ");
+    pg_data(&c, "20,twenty\n");
+    pg_cancel_req(c.pid, c.key);
+    CHECK(pg_err_is(&c, "57014", "canceling statement due to user request", 'I'));
+    pg_data(&c, "21,x\n"), pg_done(&c);
+    PGQ(&c, "SELECT COUNT(*) AS n FROM c", "T[n:20] D[0] C[SELECT 1] Z[I]");
+    if (a) {
+        PGQ(&c, q, "G[0:2] ");
+        pg_data(&c, "22,x\n");
+        SOFT(kill_of(a, IMDBW_KILL_CANCEL, c.pid, IMDBW_KILLED));
+        CHECK(pg_err_is(&c, "57014", "canceling statement due to user request", 'I'));
+        pg_done(&c);
+        PGQ(&c, "SELECT COUNT(*) AS n FROM c", "T[n:20] D[0] C[SELECT 1] Z[I]");
+        PGQ(&c, q, "G[0:2] ");
+        pg_data(&c, "23,x\n");
+        SOFT(kill_of(a, IMDBW_KILL_TERMINATE, c.pid, IMDBW_KILLED));
+        pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+        CHECK(!strncmp(lg, "E[", 2) && strstr(lg, "EOF"));
+        close(c.fd);
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    }
+    imdbs_counts k1 = counts_of(s);
+    CHECK(k1.cancels >= k0.cancels + 1 + (a != NULL) && k1.copy_in == k0.copy_in);
+    PGQ(&c, q, "G[0:2] ");
+    pg_data(&c, "24,x\n");
+    CHECK(pg_quiet(&c, 100));
+    close(c.fd); /* gone mid-copy */
+    CHECK(spools_empty(s));
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "SELECT COUNT(*) AS n FROM c", "T[n:20] D[0] C[SELECT 1] Z[I]");
+    close(c.fd);
+    if (a) imdbc_close(a);
+    unserve(db, s);
+}
+
+/* (h) COPY TO STDOUT's CopyOutResponse: text, no columns listed (COPY_OUT carries data alone; PostgreSQL lists them) */
+static void t_server_pg_copy_out(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE c (a INT64 PRIMARY KEY, b TEXT)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "INSERT INTO c VALUES (1, 'one'), (2, 'two')", "C[INSERT 0 2] Z[I]");
+    PGQ(&c, "COPY c TO STDOUT (FORMAT csv)", "H[0:2] d c C[COPY 2] Z[I]");
+    PGQ(&c, "COPY (SELECT a FROM c WHERE a > 5) TO STDOUT", "H[0:0] c C[COPY 0] Z[I]");
+    close(c.fd);
+    unserve(db, s);
+}
+/* integ I2 (the coordinator's 16:5x decision): a PostgreSQL client's bare COPY is text, PostgreSQL's default. pgbench -i's
+ * `copy t from stdin` with tab-separated lines, \N and the \. line; a bare COPY TO written as text, its CopyOutResponse
+ * listing its columns; FORMAT csv written stays CSV (a COPY (query) TO lists no columns: its query unbound here) */
+static void t_server_pg_copy_text(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE c (a INT64 PRIMARY KEY, b TEXT NULL)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "copy c from stdin", "G[0:2] ");
+    pg_data(&c, "1\tone\n2\t\\N\n"), pg_data(&c, "3\tth\\tree\n\\.\n");
+    pg_done(&c);
+    PGQ(&c, NULL, "C[COPY 3] Z[I]");
+    PGQ(&c, "SELECT a, b FROM c ORDER BY a", "T[a:20 b:25] D[1|one] D[2|~] D[3|th\tree] C[SELECT 3] Z[I]");
+    g_pg_dlog = true;
+    PGQ(&c, "COPY c TO STDOUT", "H[0:2] d[1\tone\n2\t\\N\n3\tth\\tree\n] c C[COPY 3] Z[I]");
+    PGQ(&c, "COPY (SELECT a, b FROM c WHERE a < 3) TO STDOUT (FORMAT csv)", "H[0:0] d[1,one\n2,\n] c C[COPY 2] Z[I]");
+    PGQ(&c, "COPY c (b, a) TO STDOUT", "H[0:2] d[one\t1\n\\N\t2\nth\\tree\t3\n] c C[COPY 3] Z[I]");
+    /* a pool's reset (Npgsql's DISCARD ALL) leaves the session's default (copy_text_default is no setting): still text */
+    PGQ(&c, "DISCARD ALL", "C[DISCARD ALL] Z[I]");
+    PGQ(&c, "COPY (SELECT a, b FROM c WHERE a = 2) TO STDOUT", "H[0:0] d[2\t\\N\n] c C[COPY 1] Z[I]");
+    /* refused before any data is asked, as its run refuses it (imdb_copy_in_open holds the session's format to its rules):
+     * no CopyInResponse, nothing spooled */
+    PGQ(&c, "copy c from stdin (HEADER)", "E[0A000] Z[I]");
+    PGQ(&c, "copy c from stdin (DELIMITER 'a')", "E[22000] Z[I]");
+    CHECK(spools_empty(s));
+    /* a role's bare COPY TO goes out as a result (a superuser's through the ring): text too, its columns listed */
+    PGQ(&c, "GRANT SELECT ON c TO plain", "C[GRANT] Z[I]");
+    pgc p;
+    CHECK(pg_open(&p, "plain", "pw", false, err, sizeof err, code) == 0);
+    char lg[4096];
+    pg_q(&p, "COPY c TO STDOUT", lg, sizeof lg, false, NULL);
+    CHECK(!strncmp(lg, "H[0:2] ", 7) && strstr(lg, "1\tone\n") && strstr(lg, "2\t\\N\n") && strstr(lg, "3\tth\\tree\n") &&
+          strstr(lg, "C[COPY 3] Z[I]"));
+    if (strncmp(lg, "H[0:2] ", 7)) fprintf(stderr, "    a role's COPY TO: %.300s\n", lg);
+    close(p.fd);
+    g_pg_dlog = false;
+    close(c.fd);
+    unserve(db, s);
+}
+
 #define OVER_PG_TLS(name)                                                                                     \
     static void name##_tls(void)                                                                                       \
     {                                                                                                                  \
@@ -8472,6 +8923,15 @@ OVER_PG_TLS(t_server_pg_bin)
 OVER_PG_TLS(t_server_pg_susp)
 OVER_PG_TLS(t_server_pg_lifetimes)
 OVER_PG_TLS(t_server_pg_cancel)
+/* PGCOPY: COPY through the v3 front end over TCP and TLS too */
+OVER_PG_TLS(t_server_pg_copy_in)
+OVER_PG_TLS(t_server_pg_copy_errors)
+OVER_PG_TLS(t_server_pg_copy_ext)
+OVER_PG_TLS(t_server_pg_copy_block)
+OVER_PG_TLS(t_server_pg_copy_priv)
+OVER_PG_TLS(t_server_pg_copy_kill)
+OVER_PG_TLS(t_server_pg_copy_out)
+OVER_PG_TLS(t_server_pg_copy_text) /* integ I2 */
 const test_case server_tests[] = {
     {"server_pg_basic", t_server_pg_basic},
     {"server_pg_pieces", t_server_pg_pieces},
@@ -8520,6 +8980,14 @@ const test_case server_tests[] = {
     {"server_pg_tls_startup", t_server_pg_startup_tls},
     {"server_pg_tls_startup_group", t_server_pg_startup_group_tls},
     {"server_pg_tls_ext_kill", t_server_pg_ext_kill_tls},
+    {"server_pg_copy_in", t_server_pg_copy_in}, {"server_pg_tls_copy_in", t_server_pg_copy_in_tls}, /* PGCOPY */
+    {"server_pg_copy_errors", t_server_pg_copy_errors}, {"server_pg_tls_copy_errors", t_server_pg_copy_errors_tls},
+    {"server_pg_copy_ext", t_server_pg_copy_ext}, {"server_pg_tls_copy_ext", t_server_pg_copy_ext_tls},
+    {"server_pg_copy_block", t_server_pg_copy_block}, {"server_pg_tls_copy_block", t_server_pg_copy_block_tls},
+    {"server_pg_copy_priv", t_server_pg_copy_priv}, {"server_pg_tls_copy_priv", t_server_pg_copy_priv_tls},
+    {"server_pg_copy_kill", t_server_pg_copy_kill}, {"server_pg_tls_copy_kill", t_server_pg_copy_kill_tls},
+    {"server_pg_copy_out", t_server_pg_copy_out}, {"server_pg_tls_copy_out", t_server_pg_copy_out_tls},
+    {"server_pg_copy_text", t_server_pg_copy_text}, {"server_pg_tls_copy_text", t_server_pg_copy_text_tls}, /* integ I2 */
     {"server_pg_tls_bin", t_server_pg_bin_tls},
     {"server_pg_tls_susp", t_server_pg_susp_tls},
     {"server_pg_tls_lifetimes", t_server_pg_lifetimes_tls},

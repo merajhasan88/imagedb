@@ -281,6 +281,11 @@ typedef struct sql_stmt {
     char copy_delim;
     uint32_t copy_batch;
     uint64_t copy_skip;
+    bool copy_text;                       /* f2next task 6: FORMAT text, PostgreSQL's (csv.h imdb_csv_init_text) */
+    uint8_t copy_null_len;                /* its NULL string (\N by default) */
+    char copy_null[IMDB_COPY_NULL_MAX];
+    bool copy_fmt_given, copy_delim_given, copy_null_given; /* integ I2: FORMAT, DELIMITER and NULL written: a session's
+                                                             * default format (copy_text_default) applies to a bare COPY alone */
     char set_cols[IMDB_MAX_COLS][IMDB_MAX_IDENT + 1]; /* UPDATE; P2 S7: CREATE VIEW's column list (nset of them), its
                                                  * query in src, the query's text in body_off, body_len */
     sql_lit set_vals[IMDB_MAX_COLS];
@@ -395,6 +400,9 @@ int imdb_sql_lex(const char *s, size_t n, sql_tok **toks, uint32_t *ntok, imdb_e
 /* P1 M2: the shape of statement s for the event log (literals as ?, comments dropped, cut to cap on a token) */
 size_t imdb_sql_shape(const char *s, size_t n, char *out, size_t cap);
 int imdb_sql_parse(const char *s, size_t n, sql_stmt *st, imdb_err *e);
+/* integ I2: FORMAT text's defaults (a tab, \N) for what was not written, and its rules (sql_parse.c's copy_opts_check and the
+ * executor's session default alike) */
+int imdb_copy_text_opts(bool header, char *delim, bool delim_given, char *null, uint8_t *null_len, bool null_given, imdb_err *e);
 void imdb_sql_stmt_free(sql_stmt *st);
 bool imdb_sql_has_agg(const sql_stmt *st, uint16_t k); /* the tree at k holds an aggregate */
 
@@ -471,6 +479,11 @@ bool imdb_x_comparable(imdb_xty a, imdb_xty b); /* both numbers, or one type (an
 int imdb_x_cmp(const imdb_xval *a, const imdb_xval *b);
 /* a value stored into a column: the assignment's conversions, then imdb_value_check (TEXT points into v) */
 int imdb_x_assign(const imdb_column *c, const imdb_xval *v, imdb_value *out, imdb_err *e);
+/* a row write's assignment (INSERT's values and query, UPDATE's and ON CONFLICT's SET): imdb_x_assign, after PostgreSQL's
+ * assignment cast between TIMESTAMP and TIMESTAMPTZ in the writing session's zone (env's: imdb_x_cast's rule). Never a
+ * CHECK's, a generated column's, a predicate's or a DEFAULT's: nothing a replica recomputes is converted by a zone */
+struct imdb_xenv;
+int imdb_x_assign_env(const imdb_column *c, const imdb_xval *v, struct imdb_xenv *env, imdb_value *out, imdb_err *e);
 /* a DECIMAL literal's digits ([-]d+.d*) as an exact value at its written scale */
 int imdb_x_parse_decimal(const char *s, size_t n, imdb_xval *out, imdb_err *e);
 /* a value that is a BOOL and TRUE: what WHERE keeps (FALSE and UNKNOWN, a NULL, are not) */

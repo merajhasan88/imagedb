@@ -6,7 +6,8 @@
  * body (Parse, Bind, Describe or Close, Execute) through its decoder: each name UTF-8 within its bound, every value inside the
  * body, and a Parse, a Describe or an Execute taken encodes back to its bytes. 8 (slice 2b): a binary value by a drawn OID: whatever
  * is taken encodes back (a fixed width to its bytes, a numeric to its value and scale, a string to its bytes). No block of the wire's is left
- * (imdbw_live_blocks). A disagreement aborts. */
+ * (imdbw_live_blocks). A disagreement aborts. PGCOPY: mode 2's copy-in messages (CopyData streamed a piece at a time, the
+ * codec's one state): the COPY_DATA bytes framed a prefix of the CopyData bodies joined, by a walk of the lengths alone. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -144,6 +145,13 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     uint8_t cl[4] = {'S', 's', 0};
     o = put_msg(s, o, 'C', cl, 3), o = put_msg(s, o, 'X', NULL, 0);
     put_seed(dir, "stream", 2, s, o);
+    /* PGCOPY: copy-in's messages in pieces of 3: CopyData cutting a row, Flush, Sync, an empty CopyData, CopyDone, CopyFail */
+    o = 0;
+    s[o++] = 2;
+    o = put_msg(s, o, 'd', (const uint8_t *)"1,one\n2,t", 9), o = put_msg(s, o, 'd', (const uint8_t *)"wo\n", 3);
+    o = put_msg(s, o, 'H', NULL, 0), o = put_msg(s, o, 'S', NULL, 0), o = put_msg(s, o, 'd', NULL, 0);
+    o = put_msg(s, o, 'c', NULL, 0), o = put_msg(s, o, 'f', (const uint8_t *)"why", 4), o = put_msg(s, o, 'X', NULL, 0);
+    put_seed(dir, "stream-copy", 2, s, o);
     /* 3: a server's IMDBWIR1 stream in pieces of 5: DONE, ERROR, READY */
     imdbw_buf w;
     imdbw_buf_init(&w);
@@ -288,6 +296,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             size_t t = pgfe_in_take(f, tmp, sizeof tmp);
             imdbw_put(&got, tmp, t);
         }
+        imdbw_buf cd; /* PGCOPY: the COPY_DATA frames' bytes joined: a prefix of the stream's CopyData bodies joined */
+        imdbw_buf_init(&cd);
         size_t at = 0; /* every frame it made: a client's, decoded and encoded back the same */
         while (!got.err && at < got.len) {
             uint32_t len;
@@ -310,9 +320,28 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             imdbw_msg_put(&again, &m, NULL);
             if (again.err || again.len != IMDBW_HEAD + len - 1 || memcmp(again.p, got.p + at, again.len)) abort();
             imdbw_buf_free(&again);
+            if (type == IMDBW_COPY_DATA) imdbw_put(&cd, m.data, m.dlen);
             imdbw_msg_free(&m);
             at += IMDBW_HEAD + len - 1;
         }
+        { /* PGCOPY: the stream walked by its lengths alone (each type's bound pgfe's), its CopyData bodies joined: what pgfe
+           * framed is a prefix of them (it stops at a malformed message, the walk at a length past its bound alone) */
+            imdbw_buf ref;
+            imdbw_buf_init(&ref);
+            for (size_t w = 1; n - w >= 5 && !got.err && !cd.err;) {
+                uint8_t ty = p[w];
+                uint32_t len = (uint32_t)p[w + 1] << 24 | (uint32_t)p[w + 2] << 16 | (uint32_t)p[w + 3] << 8 | p[w + 4];
+                uint32_t max = ty == 'Q' || ty == 'P' || ty == 'B' ? PGFE_MSG_MAX : ty == 'd' ? PGFE_COPY_DATA_MAX : PGFE_SMALL_MAX;
+                if (len < 4 || len - 4 > max) break;
+                size_t have = n - w - 5 < (size_t)len - 4 ? n - w - 5 : (size_t)len - 4;
+                if (ty == 'd') imdbw_put(&ref, p + w + 5, have); /* (a CopyData streamed: its arrived part framed) */
+                if (have < (size_t)len - 4) break;
+                w += 1 + (size_t)len;
+            }
+            if (!got.err && !cd.err && !ref.err && (cd.len > ref.len || (cd.len && memcmp(cd.p, ref.p, cd.len)))) abort();
+            imdbw_buf_free(&ref);
+        }
+        imdbw_buf_free(&cd);
         size_t on;
         const uint8_t *op = pgfe_out_peek(f, &on);
         v3_whole(op, on); /* its errors (the FATAL of a malformed stream) whole messages */

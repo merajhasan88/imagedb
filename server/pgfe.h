@@ -18,6 +18,8 @@
 #define PGFE_STARTUP_MAX 10000u            /* a startup packet's bytes: PostgreSQL's MAX_STARTUP_PACKET_LENGTH */
 #define PGFE_MSG_MAX (IMDBW_SQL_MAX + 1u)  /* a message's body: a Q's text and its NUL the longest */
 #define PGFE_SMALL_MAX 65536u              /* every other message's body (slice 1 takes none past it) */
+#define PGFE_COPY_DATA_MAX 0x3ffffffau     /* PGCOPY: a CopyData's body (PostgreSQL's PQ_LARGE_MESSAGE_LIMIT less its length
+                                            * word): streamed a piece at a time, never held whole */
 #define PGFE_SASL_MAX 1024u                /* a SASL message's data */
 #define PGFE_OUT_CAP (256u << 10)          /* v3 bytes held before more of the reply is taken */
 #define PGFE_NONCE_MAX 128u                /* a SCRAM nonce's characters (the client's; the combined one twice that) */
@@ -81,7 +83,11 @@ typedef struct pgfe pgfe;
 pgfe *pgfe_new(uint32_t pid, uint32_t key, const char *user, const char *application_name, bool super);
 void pgfe_free(pgfe *f);
 /* inbound: v3 bytes read from the client in (as many as pgfe_in_room takes), IMDBWIR1 request bytes out for pull; a
- * message a slice does not take (or a malformed one) ends the stream: its ErrorResponse queued out, pgfe_in_closed true */
+ * message a slice does not take (or a malformed one) ends the stream: its ErrorResponse queued out, pgfe_in_closed true.
+ * PGCOPY: CopyData is COPY_DATA frames, a piece each as it arrives (its body never held whole), CopyDone COPY_DONE (no
+ * body), CopyFail COPY_FAIL with its text (one NUL-terminated UTF-8 string, cut to IMDBW_MESSAGE_MAX at a character),
+ * whatever mode the connection is in: the server decides (srv.c: spooled in copy-in, dropped outside it, PostgreSQL's);
+ * outbound, COPY_IN a CopyInResponse */
 size_t pgfe_in_room(const pgfe *f);
 void pgfe_in_feed(pgfe *f, const uint8_t *p, size_t n);
 size_t pgfe_in_take(pgfe *f, uint8_t *p, size_t n); /* IMDBWIR1 bytes served to pull */
@@ -104,7 +110,7 @@ enum { PGI_PARSE = 40, PGI_BIND, PGI_DESCRIBE, PGI_EXECUTE, PGI_SYNC, PGI_CLOSE,
  * ROWS carry the instant alone), u32 n then n i32 seconds east, little-endian, each within a zone's bounds (RFC 8536's
  * -89999 to 93599): the engine thread's (imdbw_rows_of), immediately before its ROWS frame, which takes one a non-NULL
  * TIMESTAMPTZ value, text or binary, in order, all of them */
-enum { PGO_RAW = 120, PGO_NOT = 121, PGO_FMT = 122, PGO_TZ = 123 }; /* PGO_FMT (slice 2b): the next rows' result formats, u16 n then n codes */
+enum { PGO_RAW = 120, PGO_NOT = 121, PGO_FMT = 122, PGO_TZ = 123, PGO_COPY = 124 }; /* PGO_COPY (integ I2): the next CopyInResponse's or CopyOutResponse's column count, u16 */ /* PGO_FMT (slice 2b): the next rows' result formats, u16 n then n codes */
 void pgfe_put_frame(imdbw_buf *b, uint8_t type, const void *body, size_t n); /* IMDBWIR1's head (u32 length, u8 type) */
 void pgfe_put_rowdesc(imdbw_buf *b, const imdbw_msg *cols);             /* RowDescription of COLUMNS' columns */
 /* slice 2b: RowDescription with result format codes (n 0: text; 1: that code for every column; else one a column) */

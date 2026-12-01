@@ -202,9 +202,19 @@ chmod 0400 "$WORK/fuzz-backup.key"
 rm -f "$OUT/backup/full.bak" # a backup never writes over a name: a second make fuzz-run would stop here
 "$BIN" backup "$D" --key "$WORK/fuzz-backup.key" --out "$OUT/backup/full.bak" >/dev/null
 # P2 S10: CSV streams for fuzz_csv (its first byte a read's size less one, its second the delimiter: 0 a comma, 1 a
-# semicolon, 2 a tab, 3 a bar), each a rule of src/csv.h: quotes, "" inside them, CR LF, a newline and a \\. line
-# inside quotes, a trailing delimiter at the end, the refusals
+# semicolon, 2 a tab, 3 a bar; bit 2 PostgreSQL's text format (f2next task 6), bits 3-4 its NULL string (\N, '', NULL),
+# bit 5 the delimiter A instead), each a rule of src/csv.h: quotes, "" inside them, CR LF, a newline and a \\. line
+# inside quotes, a trailing delimiter at the end, the refusals; integ: the text format's escapes, NULL strings, the \.
+# line, CR LF, a delimiter that is a hex digit, its refusals
 mkdir -p "$OUT/csv"
+printf '\006\006id\ts\n1\tplain\n2\t\\N\n3\t\n4\ttab\\there\\\\x\\nnl\n\\.\n' > "$OUT/csv/text-tab"
+printf '\002\006a\\101\\x42\\x4z\t\\b\\f\\r\\v\\\t\n\\.' > "$OUT/csv/text-escapes"
+printf '\001\017''1||\n|x\n' > "$OUT/csv/text-null-empty"
+printf '\003\024''1,NULL\n2,a\\,b\n' > "$OUT/csv/text-null-word"
+printf '\000\044''3A\\x4AAr\n' > "$OUT/csv/text-a"
+printf '\004\006''1\tSECRET\\q\n' > "$OUT/csv/text-bad-escape"
+printf '\004\006''1\ta\n\\.\n2\tb\n' > "$OUT/csv/text-after-end"
+printf '\004\006''1\ta\r\n\\.\r\n' > "$OUT/csv/text-crlf"
 printf '\006\000id,s,d\n1,plain,1.50\n2,"a, ""q""\nline",-0.01\n3,,\n4,"",0' > "$OUT/csv/lf"
 printf '\002\000a,b\r\n"x\r\ny",2\r\n,\r\n' > "$OUT/csv/crlf"
 printf '\377\001a;"b;c";\n"\\.";1;\n' > "$OUT/csv/semicolon"

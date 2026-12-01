@@ -837,7 +837,7 @@ static int xpin_row(xctx *x, imdb_value *v, uint16_t n, imdb_err *e)
     return IMDB_OK;
 }
 
-static int bind_const_tree(xctx *x, const sql_stmt *st, uint16_t k, const imdb_column *c, imdb_value *out, imdb_err *e);
+static int bind_const_tree(xctx *x, const sql_stmt *st, uint16_t k, const imdb_column *c, bool row, imdb_value *out, imdb_err *e);
 
 /* F3f: what groups or matches values by equality refuses an INTERVAL this slice: SQL's equality is its span, and
  * '1 mon' and '30 days' are two values of one span, so a group's or a match's value would be whichever came first
@@ -1012,7 +1012,7 @@ static int bind_lit(xctx *x, const sql_lit *l, const imdb_column *c, bool compar
     memset(out, 0, sizeof *out);
     out->type = c->type;
     out->scale = c->scale;
-    if (l->kind == LIT_EXPR) return bind_const_tree(x, x->st, l->ex, c, out, e); /* VALUES (1 + 2): computed, assigned */
+    if (l->kind == LIT_EXPR) return bind_const_tree(x, x->st, l->ex, c, false, out, e); /* VALUES (1 + 2): computed, assigned */
     if (l->kind == LIT_PARAM) {
         if (dparam_of(x, l)) { /* N2a: the column's type, and a placeholder of it (dparam_zero) */
             dparam_note(x, l->param, c->type, c->scale, c->type == IMDB_T_INT64 ? c->precision : 0, c->eid);
@@ -1161,6 +1161,38 @@ static int bind_lit(xctx *x, const sql_lit *l, const imdb_column *c, bool compar
         return imdb_value_check(&any, out, e);
     }
     return imdb_value_check(c, out, e);
+}
+
+/* a row write's value (INSERT's VALUES, UPDATE's and ON CONFLICT's SET, UPDATE ... FROM's): bind_lit's, but a value of
+ * the other of TIMESTAMP and TIMESTAMPTZ (a typed literal, a parameter, a tree of constants) taken by PostgreSQL's
+ * assignment cast in the writing session's zone (imdb_x_assign_env), so a parameter answers as its literal (N1b). A
+ * predicate's, a DEFAULT's (fixed at its CREATE, where PostgreSQL converts at each insert) and an EXECUTE's arguments
+ * keep bind_lit's refusal. A describe converts as the run does (N2a: its verdict the run's; integ: a typed literal and a
+ * $n declared of the other type, its placeholder, converted alike; an undeclared $n typed by the column, dparam_of) */
+static int bind_row_lit(xctx *x, const sql_lit *l, const imdb_column *c, imdb_value *out, imdb_err *e)
+{
+    uint8_t other = c->type == IMDB_T_TIMESTAMP ? IMDB_T_TIMESTAMPTZ : c->type == IMDB_T_TIMESTAMPTZ ? IMDB_T_TIMESTAMP : 0;
+    if (!other) return bind_lit(x, l, c, false, out, e);
+    if (l->kind == LIT_EXPR) return bind_const_tree(x, x->st, l->ex, c, true, out, e);
+    imdb_xval v;
+    memset(&v, 0, sizeof v);
+    v.type = other;
+    if (l->kind == (other == IMDB_T_TIMESTAMPTZ ? LIT_TSTZ : LIT_TS)) { /* TIMESTAMPTZ '...' or TIMESTAMP '...': read as written */
+        imdb_column oc = *c;
+        oc.type = other;
+        imdb_value lv;
+        if (bind_lit(x, l, &oc, false, &lv, e)) return e->code;
+        v.i = lv.i;
+        return imdb_x_assign_env(c, &v, &x->env, out, e);
+    }
+    if (l->kind == LIT_PARAM && !dparam_of(x, l)) {
+        const imdb_value *pv = param_at(x, l);
+        if (pv && pv->type == other && !pv->null && param_value_ok(pv)) {
+            v.i = pv->i;
+            return imdb_x_assign_env(c, &v, &x->env, out, e);
+        }
+    }
+    return bind_lit(x, l, c, false, out, e);
 }
 
 /* ---- expressions: binding (docs/plan-p0.md 1b; sql_expr.c computes) ------------------------------------------
@@ -2186,8 +2218,9 @@ static int xbind(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
     return xbind_node(x, sc, k, e);
 }
 
-/* a tree of constants (VALUES) bound, computed and stored by assignment into column c */
-static int bind_const_tree(xctx *x, const sql_stmt *st, uint16_t k, const imdb_column *c, imdb_value *out, imdb_err *e)
+/* a tree of constants (VALUES) bound, computed and stored by assignment into column c (row: a row write's, through
+ * imdb_x_assign_env) */
+static int bind_const_tree(xctx *x, const sql_stmt *st, uint16_t k, const imdb_column *c, bool row, imdb_value *out, imdb_err *e)
 {
     xscope sc = {.st = st, .group_col = -1};
     imdb_xval v;
@@ -2198,7 +2231,7 @@ static int bind_const_tree(xctx *x, const sql_stmt *st, uint16_t k, const imdb_c
         return IMDB_OK;
     }
     if (xnodes(x, st, e) || xbind(x, &sc, k, e) || imdb_x_eval(st, x->xn, k, NULL, NULL, &x->env, &v, e)) return e->code;
-    return imdb_x_assign(c, &v, out, e);
+    return row ? imdb_x_assign_env(c, &v, &x->env, out, e) : imdb_x_assign(c, &v, out, e);
 }
 
 /* ---- predicates ------------------------------------------------------------------ */
@@ -2774,6 +2807,9 @@ typedef struct sink {
     const int *cmap;         /* its columns, in COPY's order */
     uint16_t cwidth;
     char cdelim;
+    bool ctext;              /* f2next task 6: FORMAT text: cnull[0..cnulllen) a NULL's field */
+    const char *cnull;
+    uint8_t cnulllen;
     imdb_buf *ctmp;          /* one value's text */
     uint64_t crows;
     /* P2 S18 (the 2026-11-05 review's O3, materialize's step): a row statement's sort keys taken in its walk, as the
@@ -12402,7 +12438,7 @@ static int ups_prepare(xctx *x, const sql_stmt *st, imdb_table *t, ups *u, imdb_
             if (u->cols[j] == c) return imdb_fail(e, IMDB_ERR_INVALID, "column %s is set twice", st->set_cols[k]);
         if (st->set_vals[k].kind == LIT_EXPR) {
             if (xnodes(x, st, e) || xbind(x, &sc, st->set_vals[k].ex, e)) return e->code;
-        } else if (bind_lit(x, &st->set_vals[k], &t->s.cols[c], false, &u->lit[k], e)) {
+        } else if (bind_row_lit(x, &st->set_vals[k], &t->s.cols[c], &u->lit[k], e)) {
             return e->code;
         }
     }
@@ -12460,7 +12496,7 @@ static int write_row(xctx *x, const sql_stmt *st, imdb_table *t, imdb_value *val
         imdb_xval v;
         if (st->set_vals[k].kind != LIT_EXPR) set[k] = u->lit[k];
         else if ((rc = imdb_x_eval(st, x->xn, st->set_vals[k].ex, both, NULL, &x->env, &v, e)) ||
-                 (rc = imdb_x_assign(&t->s.cols[u->cols[k]], &v, &set[k], e)))
+                 (rc = imdb_x_assign_env(&t->s.cols[u->cols[k]], &v, &x->env, &set[k], e)))
             go = false;
     }
     if (go) {
@@ -12563,7 +12599,7 @@ static int insert_query(xctx *x, const sql_stmt *st, imdb_table *t, const int *m
             imdb_xval v;
             cell_xval(&q.cells[row * q.ncols + i], q.ctype[i], q.cscale[i], q.ceid[i], &v);
             imdb_err e2 = {0};
-            if (imdb_x_assign(&t->s.cols[map[i]], &v, &vals[map[i]], &e2))
+            if (imdb_x_assign_env(&t->s.cols[map[i]], &v, &x->env, &vals[map[i]], &e2))
                 rc = imdb_fail_from(e, &e2, "row %llu: %s", (unsigned long long)(row + 1), e2.msg);
         }
         if (rc) break;
@@ -12698,7 +12734,7 @@ static int exec_insert(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e)
                     return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_NOT_NULL_VIOLATION, "row %u: column %s needs a value: it is NOT NULL", row + 1, c->name);
                 continue;
             }
-            if (bind_lit(x, lv, c, false, &vals[map[i]], &e2))
+            if (bind_row_lit(x, lv, c, &vals[map[i]], &e2))
                 return imdb_fail_from(e, &e2, "row %u: %s", row + 1, e2.msg);
         }
         if (x->dpar) continue; /* N2a: a describe binds every row's values (their $n typed) and writes none */
@@ -12940,9 +12976,32 @@ static int copy_header(imdb_table *t, const imdb_csv *c, const int *map, uint16_
 /* COPY t [(cols)] FROM STDIN: each record a row, inserted as INSERT inserts one (the statement's salts, the table's
  * keys); BATCH n commits every n rows (autocommit only), and a failure then says what earlier batches committed and
  * the SKIP that resumes after them */
+/* integ I2 (the coordinator's 16:5x decision): a COPY's format as it runs. Its own options, or, for a bare COPY (no FORMAT
+ * written) in a session whose default is text (the PostgreSQL front end's: copy_text_default), FORMAT text's defaults over
+ * what it wrote, held to text's rules. The parser has already held a bare COPY to CSV's rules, so such a session's bare COPY
+ * names a NULL string or a quote delimiter only with FORMAT text written (a difference from PostgreSQL, narrow) */
+typedef struct copyfmt {
+    bool text, header;
+    char delim;
+    uint8_t nlen;
+    char null[IMDB_COPY_NULL_MAX];
+} copyfmt;
+
+static int copy_fmt(const imdb_session *ss, const sql_stmt *st, copyfmt *f, imdb_err *e)
+{
+    memset(f, 0, sizeof *f);
+    f->text = st->copy_text, f->header = st->copy_header, f->delim = st->copy_delim, f->nlen = st->copy_null_len;
+    memcpy(f->null, st->copy_null, sizeof f->null);
+    if (st->copy_text || st->copy_fmt_given || !ss->copy_text_default) return IMDB_OK;
+    f->text = true;
+    return imdb_copy_text_opts(f->header, &f->delim, st->copy_delim_given, f->null, &f->nlen, st->copy_null_given, e);
+}
+
 static int exec_copy_from(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e)
 {
     if (gate_write(x, st, e)) return e->code; /* N1e: Gate C, before anything the statement runs */
+    copyfmt cf; /* integ I2 */
+    if (copy_fmt(x->ss, st, &cf, e)) return e->code;
     imdb_session *ss = x->ss;
     if (!ss->copy_rd)
         return imdb_fail(e, IMDB_ERR_STATE, "COPY ... FROM STDIN reads the client's stream, and this session has none "
@@ -12958,12 +13017,14 @@ static int exec_copy_from(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err 
     uint64_t rsnap, rpend; /* F3g: the read point whose labels an ENUM field takes */
     if (snapshot_of(x, st, &rsnap, &rpend, e)) return e->code;
     if (copy_columns(t, st, map, &width, vals, &x->env, &f, e)) return e->code;
-    imdb_csv c;
-    if (imdb_csv_init(&c, ss->copy_rd, ss->copy_arg, st->copy_delim, e)) return e->code;
+    imdb_csv c; /* f2next task 6: PostgreSQL's text format, or CSV */
+    if (cf.text ? imdb_csv_init_text(&c, ss->copy_rd, ss->copy_arg, cf.delim, cf.null, cf.nlen, e)
+                : imdb_csv_init(&c, ss->copy_rd, ss->copy_arg, cf.delim, e))
+        return e->code;
     uint64_t done = 0, committed = 0, skipped = 0;
     uint32_t inbatch = 0;
     int rc = IMDB_OK;
-    if (st->copy_header) {
+    if (cf.header) {
         rc = imdb_csv_next(&c, e);
         if (rc == 0) rc = imdb_fail(e, IMDB_ERR_INVALID, "COPY ... HEADER: the data is empty, with no header line");
         else if (rc > 0) rc = copy_header(t, &c, map, width, e);
@@ -12984,7 +13045,10 @@ static int exec_copy_from(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err 
         for (uint16_t i = 0; i < width && !rc; i++) {
             const imdb_column *col = &t->s.cols[map[i]];
             imdb_err e2 = {0};
-            if (copy_value(col, imdb_csv_field(&c, i), c.flen[i], c.fquoted[i], &x->env, &vals[map[i]], &e2))
+            if (c.text && !c.fquoted[i] && !(col->flags & IMDB_COL_NULLABLE)) /* f2next task 6: the NULL string's words */
+                rc = imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_NOT_NULL_VIOLATION, "COPY line %llu, column %s: NULL (the NULL "
+                                 "string) in a NOT NULL column", line, col->name);
+            else if (copy_value(col, imdb_csv_field(&c, i), c.flen[i], c.fquoted[i], &x->env, &vals[map[i]], &e2))
                 rc = imdb_fail_from(e, &e2, "COPY line %llu, column %s: %s", line, col->name, e2.msg);
         }
         if (rc) break;
@@ -13066,6 +13130,56 @@ static int out_field(copy_out *o, const char *s, size_t n, char delim, imdb_err 
     return out_put(o, "\"", 1, e);
 }
 
+/* f2next task 6: a byte's escape in PostgreSQL's text format (CopyAttributeOutText's): a backslash, the six control bytes
+ * it names and the delimiter; NULL for a byte written as it is */
+static const char *text_escape_of(unsigned char ch, char delim, char two[3])
+{
+    switch (ch) {
+    case '\\': return "\\\\";
+    case '\b': return "\\b";
+    case '\f': return "\\f";
+    case '\n': return "\\n";
+    case '\r': return "\\r";
+    case '\t': return "\\t";
+    case '\v': return "\\v";
+    default: break;
+    }
+    if (ch != (unsigned char)delim) return NULL;
+    two[0] = '\\', two[1] = delim, two[2] = 0;
+    return two;
+}
+
+/* f2next task 6: a field in the text format. A value whose written form is the NULL string (a NULL '' or NULL 'x' an
+ * empty or an x matches; \N never can, a backslash being written \\) would read back as NULL: refused, never lost */
+static int out_field_text(copy_out *o, const char *s, size_t n, char delim, const char *null, size_t nulllen, imdb_err *e)
+{
+    char two[3];
+    if (n <= nulllen) { /* each byte is written as one byte or two: only so short a value can be the NULL string */
+        size_t m = 0;
+        bool same = true;
+        for (size_t k = 0; k < n && same; k++) {
+            const char *x = text_escape_of((unsigned char)s[k], delim, two);
+            size_t xl = x ? strlen(x) : 1;
+            same = m + xl <= nulllen && !memcmp(null + m, x ? x : s + k, xl);
+            m += xl;
+        }
+        if (same && m == nulllen)
+            return imdb_fail(e, IMDB_ERR_INVALID, "COPY ... TO STDOUT: a value is written as the NULL string, which reads back as "
+                                                  "NULL: give COPY another NULL");
+    }
+    size_t run = 0; /* bytes written as they are, put in one call */
+    for (size_t k = 0; k < n; k++) {
+        const char *x = text_escape_of((unsigned char)s[k], delim, two);
+        if (!x) {
+            run++;
+            continue;
+        }
+        if ((run && out_put(o, s + k - run, run, e)) || out_put(o, x, strlen(x), e)) return e->code;
+        run = 0;
+    }
+    return run && out_put(o, s + n - run, run, e) ? e->code : IMDB_OK;
+}
+
 /* P2 S17: SINK_COPY's row, its columns in COPY's order as CSV into the output, which goes to the client every 64 KiB:
  * nothing is kept but the output's buffer, so a table's COPY holds no row. A value is written as a result's cell is
  * (cell_text on the value's own cell), so the two forms write it alike */
@@ -13075,12 +13189,18 @@ static void copy_row(sink *k, const imdb_value *vals)
     for (uint16_t c = 0; c < k->cwidth; c++) {
         const imdb_value *v = &vals[k->cmap[c]];
         if (c && out_put(o, &k->cdelim, 1, k->e)) goto fail;
-        if (v->null) continue; /* NULL: the empty unquoted field */
+        if (v->null) { /* NULL: CSV's empty unquoted field, text's NULL string (f2next task 6) */
+            if (k->ctext && out_put(o, k->cnull, k->cnulllen, k->e)) goto fail;
+            continue;
+        }
         imdb_cell cl = {.v = *v};
         if (v->type == IMDB_T_TIMESTAMPTZ) cl.tz_off = imdb_x_tz_off(&k->x->env, k->x->env.zone, v->i); /* P2: as SELECT shows it */
         k->ctmp->len = 0;
         cell_text(&cl, v->type == IMDB_T_ENUM ? imdb_enum_def(k->x->db, v->eid) : NULL, k->ctmp, false); /* F3g */
-        if (imdb_buf_check(k->ctmp, k->e) || out_field(o, (const char *)k->ctmp->p, k->ctmp->len, k->cdelim, k->e)) goto fail;
+        if (imdb_buf_check(k->ctmp, k->e) ||
+            (k->ctext ? out_field_text(o, (const char *)k->ctmp->p, k->ctmp->len, k->cdelim, k->cnull, k->cnulllen, k->e)
+                      : out_field(o, (const char *)k->ctmp->p, k->ctmp->len, k->cdelim, k->e)))
+            goto fail;
     }
     if (out_put(o, "\n", 1, k->e)) goto fail;
     k->crows++;
@@ -13090,12 +13210,12 @@ fail:
 }
 
 /* COPY's header under HEADER: the columns' names */
-static int out_header(copy_out *o, const sql_stmt *st, char names[][IMDB_MAX_IDENT + 8], uint16_t n, imdb_err *e)
+static int out_header(copy_out *o, const copyfmt *cf, char names[][IMDB_MAX_IDENT + 8], uint16_t n, imdb_err *e)
 {
-    char d = st->copy_delim;
-    for (uint16_t c = 0; st->copy_header && c < n; c++)
+    char d = cf->delim; /* integ I2: the format as it runs (text never has a HEADER: imdb_copy_text_opts) */
+    for (uint16_t c = 0; cf->header && c < n; c++)
         if ((c && out_put(o, &d, 1, e)) || out_field(o, names[c], strlen(names[c]), d, e)) return e->code;
-    return st->copy_header && out_put(o, "\n", 1, e) ? e->code : IMDB_OK;
+    return cf->header && out_put(o, "\n", 1, e) ? e->code : IMDB_OK;
 }
 
 /* COPY t [(cols)] TO STDOUT (P2 S17, deferred.md D10): the table's rows walked at the statement's snapshot and written
@@ -13116,6 +13236,8 @@ static int copy_to_table(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *
     int map[IMDB_MAX_COLS];
     uint16_t width;
     if (copy_columns(t, st, map, &width, NULL, NULL, NULL, e)) return e->code;
+    copyfmt cf; /* integ I2 */
+    if (copy_fmt(x->ss, st, &cf, e)) return e->code;
     qspec q;
     memset(&q, 0, sizeof q);
     q.t = t;
@@ -13126,7 +13248,7 @@ static int copy_to_table(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *
     int rc = IMDB_OK;
     char names[IMDB_MAX_COLS][IMDB_MAX_IDENT + 8];
     for (uint16_t c = 0; c < width; c++) snprintf(names[c], sizeof names[c], "%s", t->s.cols[map[c]].name);
-    if (!(o.b = imdb_alloc(IMDB_COPY_BUF, e)) || out_header(&o, st, names, width, e)) {
+    if (!(o.b = imdb_alloc(IMDB_COPY_BUF, e)) || out_header(&o, &cf, names, width, e)) {
         rc = e->code;
         goto done;
     }
@@ -13140,7 +13262,10 @@ static int copy_to_table(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *
     k.co = &o;
     k.cmap = map;
     k.cwidth = width;
-    k.cdelim = st->copy_delim;
+    k.cdelim = cf.delim; /* integ I2: the format as it runs */
+    k.ctext = cf.text; /* f2next task 6 */
+    k.cnull = cf.null;
+    k.cnulllen = cf.nlen;
     k.ctmp = &tmp;
     x->release = !x->nested; /* never nested (COPY is a statement of its own): the guard states the rule */
     rc = run_path(x, IMDB_PATH_SCAN, &q, &k, e);
@@ -13167,6 +13292,8 @@ static int exec_copy_to(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e
         return imdb_fail(e, IMDB_ERR_STATE, "COPY ... TO STDOUT writes the client's stream, and this session has none "
                                             "(the CLI's -c or a script, imdb_session_copy_io)");
     if (!st->src) return copy_to_table(x, st, r, e);
+    copyfmt cf; /* integ I2 */
+    if (copy_fmt(x->ss, st, &cf, e)) return e->code;
     imdb_result res;
     imdb_result_init(&res);
     copy_out o = {.ss = ss};
@@ -13175,20 +13302,25 @@ static int exec_copy_to(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e
     int rc;
     if ((rc = run_nested(x, st->src, &res, NEST_SOURCE, NULL, NULL, NULL, NULL, e))) goto done;
     res_zone(&res, &x->env); /* P2: its TIMESTAMPTZ cells in the session's zone, as SELECT's */
-    if (!(o.b = imdb_alloc(IMDB_COPY_BUF, e)) || out_header(&o, st, res.names, res.ncols, e)) {
+    if (!(o.b = imdb_alloc(IMDB_COPY_BUF, e)) || out_header(&o, &cf, res.names, res.ncols, e)) {
         rc = e->code;
         goto done;
     }
-    char d = st->copy_delim;
+    char d = cf.delim;
     for (uint64_t i = 0; i < res.nrows && !rc; i++) {
         if ((rc = xtick(x, 1, e))) break;
         for (uint16_t c = 0; c < res.ncols && !rc; c++) {
             const imdb_cell *cl = &res.cells[i * res.ncols + c];
             if (c && out_put(&o, &d, 1, e)) rc = e->code;
-            else if (!cl->null) {
+            else if (cl->null) { /* f2next task 6: text's NULL string (CSV's NULL the empty field) */
+                if (cf.text && out_put(&o, cf.null, cf.nlen, e)) rc = e->code;
+            } else {
                 tmp.len = 0;
                 cell_text(cl, cl->v.type == IMDB_T_ENUM ? imdb_enum_def(x->db, cl->v.eid) : NULL, &tmp, false); /* F3g */
-                if (imdb_buf_check(&tmp, e) || out_field(&o, (const char *)tmp.p, tmp.len, d, e)) rc = e->code;
+                if (imdb_buf_check(&tmp, e) ||
+                    (cf.text ? out_field_text(&o, (const char *)tmp.p, tmp.len, d, cf.null, cf.nlen, e)
+                             : out_field(&o, (const char *)tmp.p, tmp.len, d, e)))
+                    rc = e->code;
             }
         }
         if (!rc && out_put(&o, "\n", 1, e)) rc = e->code;
@@ -13238,6 +13370,8 @@ bool imdb_copy_in_open(imdb_session *ss, const char *sql, size_t len)
     bool in = !imdb_sql_parse(sql, len, st, &e) && st->kind == ST_COPY_FROM;
     if (in && !imdb_table_by_name(ss->db, st->table)) in = false; /* no table (or a view): refused unrun, no data asked */
     if (in && ro_now(ss)) in = false; /* N2a slice 3a: a read-only transaction's (its run refuses it, 25006): no data asked */
+    copyfmt cf; /* integ I2 (the 19:5x review): the session's format and its rules before any data is asked, as the run will */
+    if (in && copy_fmt(ss, st, &cf, &e)) in = false;
     if (in && ss->enforce) {
         xctx x = {.ss = ss, .db = ss->db, .sql = sql, .st = st};
         in = !gate_kind(ss, st, &e) && !gate_write(&x, st, &e);
@@ -13245,6 +13379,33 @@ bool imdb_copy_in_open(imdb_session *ss, const char *sql, size_t len)
     imdb_sql_stmt_free(st);
     imdb_free(st);
     return in;
+}
+
+/* integ I2 (pgcopy's copycols, PGCOPY.md (a), (h)): a COPY statement's direction (1 FROM STDIN, 2 TO STDOUT; 0 not a COPY) and
+ * the columns it reads or writes as this session's catalog stands: its column list, else its table's columns but the
+ * generated ones (copy_columns' rule). A COPY (query) TO's count needs its query bound: 0 here (the front end then lists
+ * none). For the PostgreSQL front end's CopyInResponse and CopyOutResponse alone: what it reports never decides a run */
+int imdb_copy_shape(imdb_session *ss, const char *sql, size_t len, int *dir, uint16_t *ncols)
+{
+    imdb_err e = {0};
+    *dir = 0, *ncols = 0;
+    sql_stmt *st = imdb_alloc(sizeof *st, &e);
+    if (!st) return e.code;
+    memset(st, 0, sizeof *st);
+    if (!imdb_sql_parse(sql, len, st, &e) && (st->kind == ST_COPY_FROM || st->kind == ST_COPY_TO)) {
+        *dir = st->kind == ST_COPY_FROM ? 1 : 2;
+        const imdb_table *t = !st->src && st->table[0] ? imdb_table_by_name(ss->db, st->table) : NULL;
+        if (t && st->ncols) {
+            *ncols = st->ncols;
+        } else if (t) {
+            uint16_t w = 0;
+            for (uint16_t c = 0; c < t->s.ncols; c++) w += !imdb_col_generated(t, c);
+            *ncols = w;
+        }
+    }
+    imdb_sql_stmt_free(st);
+    imdb_free(st);
+    return IMDB_OK;
 }
 /* P2 S8: a pair's place in t's key order (UPDATE ... FROM, DELETE ... USING) */
 typedef struct pkrow {
@@ -13363,7 +13524,7 @@ static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r
             if (cols[j] == cols[k]) return imdb_fail(e, IMDB_ERR_INVALID, "column %s is set twice", st->set_cols[k]);
         if (st->set_vals[k].kind == LIT_EXPR) {
             if (xnodes(x, st, e) || xbind(x, &sc, st->set_vals[k].ex, e)) return e->code;
-        } else if (bind_lit(x, &st->set_vals[k], &t->s.cols[cols[k]], false, &lit[k], e)) {
+        } else if (bind_row_lit(x, &st->set_vals[k], &t->s.cols[cols[k]], &lit[k], e)) {
             return e->code;
         }
     }
@@ -13424,7 +13585,7 @@ static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r
             imdb_xval v;
             if (st->set_vals[k].kind != LIT_EXPR) set[k] = lit[k];
             else if (!(rc = imdb_x_eval(st, x->xn, st->set_vals[k].ex, both, NULL, &x->env, &v, e)))
-                rc = imdb_x_assign(&t->s.cols[cols[k]], &v, &set[k], e);
+                rc = imdb_x_assign_env(&t->s.cols[cols[k]], &v, &x->env, &set[k], e);
         }
         for (uint16_t k = 0; upd && !rc && k < st->nset; k++) both[cols[k]] = set[k];
         if (upd && !rc && t->hist.ngen) rc = imdb_gen_compute(x->db, t, both, &x->arena, e); /* F2c: the row as updated */
@@ -13477,7 +13638,7 @@ static int exec_update(xctx *x, const sql_stmt *st, imdb_result *r, xplain *xp, 
         if (st->set_vals[i].kind == LIT_EXPR) { /* computed per row, from the row's old values */
             if (xnodes(x, st, e) || xbind(x, &sc, st->set_vals[i].ex, e)) return e->code;
             trees = true;
-        } else if (bind_lit(x, &st->set_vals[i], &t->s.cols[cols[i]], false, &newv[i], e)) {
+        } else if (bind_row_lit(x, &st->set_vals[i], &t->s.cols[cols[i]], &newv[i], e)) {
             return e->code;
         }
     }
@@ -13497,7 +13658,7 @@ static int exec_update(xctx *x, const sql_stmt *st, imdb_result *r, xplain *xp, 
             imdb_xval v;
             if (st->set_vals[k].kind != LIT_EXPR) continue;
             if ((rc = imdb_x_eval(st, x->xn, st->set_vals[k].ex, vals, NULL, &x->env, &v, e))) break;
-            rc = imdb_x_assign(&t->s.cols[cols[k]], &v, &newv[k], e);
+            rc = imdb_x_assign_env(&t->s.cols[cols[k]], &v, &x->env, &newv[k], e);
         }
         if (rc) break;
         for (uint16_t k = 0; k < st->nset; k++) vals[cols[k]] = newv[k];

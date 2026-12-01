@@ -801,7 +801,7 @@ Command-line options (`imagedb` with no arguments prints the commands):
 | `--root KEY` | init | a root key that may certify a promotion | none |
 | `--identity FILE` | init-replica | a replica from a primary's identity file | |
 | `--after N` | ship | the commits after N | 0 |
-| `--batch N` | dump | each table's `COPY ... FROM STDIN (BATCH N)`: rows a restore commits at once | 10000 |
+| `--batch N` | dump | each table's `COPY ... FROM STDIN (FORMAT csv, BATCH N)`: rows a restore commits at once | 10000 |
 | `--role-passwords` | dump | each role's SCRAM-SHA-256 verifier in its `CREATE ROLE` (an offline-guessing target: keep such a dump as a secret); without it the roles come without passwords | off |
 | `--after PREV` | backup | an incremental backup after backup PREV | a full one |
 | `--follow` | ship | keeps shipping new commits | stops at the end |
@@ -1809,7 +1809,7 @@ SELECT COUNT(*) FROM orders;
   `YYYY-MM-DD HH:MM:SS[.ffffff]`. A byte-order mark is refused. An error names the line and the column, never a value.
   A script's data ends at a line that is exactly `\.` (a quoted `"\."` is data, and `\. ` with a space is data too).
 - Options: `HEADER [TRUE | FALSE]` (the first record names the columns, in order, any case: checked, never used to
-  reorder); `DELIMITER 'c'` (one ASCII byte, not a quote, CR or LF); `FORMAT CSV` (the one); `BATCH n` and `SKIP n`
+  reorder); `DELIMITER 'c'` (one ASCII byte, not a quote, CR or LF); `FORMAT csv | text` (PostgreSQL's text format: a tab, `\N`, its escapes, and `NULL 's'`; a bare COPY is CSV, but text through the PostgreSQL front end, PostgreSQL's default); `BATCH n` and `SKIP n`
   (FROM).
 - One transaction by default, inside BEGIN ... COMMIT the transaction's own rows. A load larger than one transaction
   (1,048,576 rows, 768 MiB) needs `BATCH n`: a commit every n rows, outside a transaction; a failure then says how many
@@ -1835,7 +1835,7 @@ imagedb init NEW && imagedb sql NEW -f dump.sql
 ```
 
 - The first line names the commit (and its head and the database's digest algorithm); then each live table by name:
-  its `CREATE TABLE` (types, PRIMARY KEY, SUBJECT, NOT NULL, RETENTION), its rows as `COPY t FROM STDIN (BATCH n)` data
+  its `CREATE TABLE` (types, PRIMARY KEY, SUBJECT, NOT NULL, RETENTION), its rows as `COPY t FROM STDIN (FORMAT csv, BATCH n)` data
   ended by `\.` (walked, as COPY TO's), its indexes; after the tables, each live view by id (`CREATE VIEW v (cols) AS
   query`, its text as written); the last line the totals. A dump cut short has no totals line.
 - A dump holds the tables' current rows: no history, no dropped table, no key, no retention clock. A replica's dump at
@@ -1843,6 +1843,10 @@ imagedb init NEW && imagedb sql NEW -f dump.sql
 - `--batch N` (default 10,000) is each table's `BATCH`: a restore commits every N rows, so a table larger than one
   transaction restores; a batch must fit one (1,048,576 rows, 768 MiB). A restore that fails part way leaves the
   batches it committed: remove the database and start again.
+- The `COPY` lines name `FORMAT csv` (from 2026-11-30): a bare `COPY` (no `FORMAT`) is CSV in `imagedb sql`, through
+  IMDBWIR1 and at the API, but PostgreSQL's text format through the PostgreSQL front end (psql, pgbench, any v3 client),
+  as PostgreSQL's own default. A dump written before then has bare `COPY` lines: restore it with `imagedb sql -f`, never
+  through psql, where its CSV NULLs (an empty field) would read as empty strings.
 - Refused: a table whose retention is not a whole number of seconds (an API's may be finer; `RETENTION` cannot spell it).
 
 ## Validation
