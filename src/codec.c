@@ -88,11 +88,12 @@ const char *imdb_type_name(uint8_t t)
     case IMDB_T_BYTEA: return "BYTEA";
     case IMDB_T_INTERVAL: return "INTERVAL";
     case IMDB_T_ENUM: return "ENUM";
+    case IMDB_T_CHAR: return "CHAR"; /* format 2 */
     }
     return "?";
 }
 
-bool imdb_type_bytes(uint8_t t) { return t == IMDB_T_TEXT || t == IMDB_T_UUID || t == IMDB_T_BYTEA; }
+bool imdb_type_bytes(uint8_t t) { return t == IMDB_T_TEXT || t == IMDB_T_UUID || t == IMDB_T_BYTEA || t == IMDB_T_CHAR; }
 
 bool imdb_type_is_int(uint8_t t) { return !imdb_type_bytes(t); }
 
@@ -200,6 +201,12 @@ int imdb_schema_check(const imdb_schema *s, int format, imdb_err *e)
         } else if (c->precision || c->scale) {
             return imdb_fail(e, IMDB_ERR_INVALID, "column %s: precision/scale only valid for DECIMAL", c->name);
         }
+        if (c->type == IMDB_T_CHAR) { /* format 2, slice 5: a format-2 container's alone, n 1..IMDB_MAX_TEXT characters */
+            if (format < 2)
+                return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "column %s: CHAR(n) is a type of format 2",
+                                 c->name);
+            if (c->vlen < 1) return imdb_fail(e, IMDB_ERR_INVALID, "column %s: CHAR(n) needs 1 <= n <= %u", c->name, IMDB_MAX_TEXT);
+        }
         if (c->type == IMDB_T_ENUM ? !c->eid : c->eid != 0) /* F3g: an ENUM column names its type, no other column does */
             return imdb_fail(e, IMDB_ERR_INVALID, "column %s: an ENUM names its type, no other type does", c->name);
         if (c->flags & ~(IMDB_COL_PK | IMDB_COL_SUBJECT | IMDB_COL_NULLABLE))
@@ -249,9 +256,10 @@ void imdb_schema_encode(const imdb_schema *s, imdb_buf *b)
         imdb_buf_put_u8(b, (uint8_t)cl);
         imdb_buf_put(b, c->name, cl);
         imdb_buf_put_u8(b, c->type);
-        imdb_buf_put_u8(b, c->type == IMDB_T_TEXT ? (uint8_t)(c->vlen & 0xff) /* F3c: a VARCHAR's length; F3g: an ENUM's type */
+        bool vl = c->type == IMDB_T_TEXT || c->type == IMDB_T_CHAR; /* format 2: a CHAR's n where a VARCHAR's length is */
+        imdb_buf_put_u8(b, vl ? (uint8_t)(c->vlen & 0xff) /* F3c: a VARCHAR's length; F3g: an ENUM's type */
                            : c->type == IMDB_T_ENUM ? (uint8_t)(c->eid & 0xff) : c->precision);
-        imdb_buf_put_u8(b, c->type == IMDB_T_TEXT ? (uint8_t)(c->vlen >> 8) : c->type == IMDB_T_ENUM ? (uint8_t)(c->eid >> 8) : c->scale);
+        imdb_buf_put_u8(b, vl ? (uint8_t)(c->vlen >> 8) : c->type == IMDB_T_ENUM ? (uint8_t)(c->eid >> 8) : c->scale);
         imdb_buf_put_u8(b, c->flags);
     }
     /* the key, in key order (the format design's slice 1; F4: up to IMDB_MAX_KEY_COLS columns; each keeps its flag) */
@@ -287,7 +295,8 @@ int imdb_schema_decode(imdb_rd *r, imdb_schema *s, int format, imdb_err *e)
         c->precision = imdb_rd_u8(r);
         c->scale = imdb_rd_u8(r);
         c->flags = imdb_rd_u8(r);
-        if (c->type == IMDB_T_TEXT) { /* F3c: the two bytes a VARCHAR's length; a TEXT's precision and scale 0 */
+        if (c->type == IMDB_T_TEXT || c->type == IMDB_T_CHAR) { /* F3c: the two bytes a VARCHAR's length; a TEXT's
+                                                                 * precision and scale 0; format 2: a CHAR's n */
             c->vlen = (uint16_t)(c->precision | c->scale << 8);
             c->precision = c->scale = 0;
         }
@@ -392,6 +401,17 @@ int imdb_value_check(const imdb_column *c, const imdb_value *v, imdb_err *e)
     case IMDB_T_UUID: /* F3d: 16 bytes always */
         if (v->len != IMDB_UUID_LEN || !v->s) return imdb_fail(e, IMDB_ERR_INVALID, "column %s: a UUID is 16 bytes", c->name);
         return IMDB_OK;
+    case IMDB_T_CHAR: { /* format 2: padded to exactly n characters, the one encoding (every write path pads: sql_exec.c char_pad_row) */
+        if (v->len > IMDB_MAX_TEXT) return imdb_fail(e, IMDB_ERR_LIMIT, "column %s: CHAR longer than %u bytes", c->name, IMDB_MAX_TEXT);
+        if (v->len && !v->s) return imdb_fail(e, IMDB_ERR_INVALID, "column %s: a CHAR without its bytes", c->name);
+        size_t bad;
+        if (v->len && !imdb_utf8_valid(v->s, v->len, &bad))
+            return imdb_fail(e, IMDB_ERR_INVALID, "column %s: invalid UTF-8 at byte %zu", c->name, bad);
+        if (c->vlen && imdb_utf8_chars(v->s, v->len) != c->vlen) /* never 22001: a write path that did not pad shows as this (a
+                                                                   * row set's column, of no n, any of its values) */
+            return imdb_fail(e, IMDB_ERR_INVALID, "column %s: a CHAR(%u) value not padded to %u characters", c->name, c->vlen, c->vlen);
+        return IMDB_OK;
+    }
     case IMDB_T_ENUM: /* F3g: its ordinal a u32, its type the column's (the count of labels is the catalog's check) */
         if (v->wide || !c->eid || v->eid != c->eid || v->i < 0 || v->i > (int64_t)UINT32_MAX)
             return imdb_fail(e, IMDB_ERR_INVALID, "column %s: not a value of its ENUM", c->name);
@@ -442,6 +462,7 @@ int imdb_row_encode(const imdb_schema *s, const imdb_value *vals, imdb_buf *out,
         if (v->null) continue;
         switch (s->cols[i].type) {
         case IMDB_T_TEXT:
+        case IMDB_T_CHAR: /* format 2: its padded bytes, as TEXT's */
         case IMDB_T_BYTEA:
             imdb_buf_put_u32(out, v->len);
             imdb_buf_put(out, v->s, v->len);
@@ -496,6 +517,7 @@ int imdb_row_decode(const imdb_schema *s, const uint8_t *row, size_t len, imdb_v
         }
         switch (c->type) {
         case IMDB_T_TEXT:
+        case IMDB_T_CHAR: /* format 2: its padded bytes, as TEXT's */
         case IMDB_T_BYTEA:
             v->len = imdb_rd_u32(&r);
             if (v->len > IMDB_MAX_TEXT) return imdb_fail(e, IMDB_ERR_CORRUPT, "row: %s length out of range", imdb_type_name(c->type));
@@ -548,7 +570,7 @@ void imdb_row_get(const imdb_schema *s, const uint8_t *row, size_t len, int col,
         }
         if (i < col) {
             if (isnull) continue;
-            if (t == IMDB_T_TEXT || t == IMDB_T_BYTEA) {
+            if (t == IMDB_T_TEXT || t == IMDB_T_BYTEA || t == IMDB_T_CHAR) { /* format 2: a CHAR as TEXT */
                 uint32_t n = imdb_rd_u32(&r);
                 (void)imdb_rd_bytes(&r, n);
             } else {
@@ -560,7 +582,7 @@ void imdb_row_get(const imdb_schema *s, const uint8_t *row, size_t len, int col,
         v->scale = c->scale;
         if (isnull) {
             v->null = true;
-        } else if (t == IMDB_T_TEXT || t == IMDB_T_BYTEA) {
+        } else if (t == IMDB_T_TEXT || t == IMDB_T_BYTEA || t == IMDB_T_CHAR) {
             v->len = imdb_rd_u32(&r);
             v->s = imdb_rd_bytes(&r, v->len);
             if (!v->s) v->len = 0;
@@ -590,10 +612,14 @@ int imdb_value_cmp(const imdb_value *a, const imdb_value *b)
 {
     if (a->null || b->null) return a->null == b->null ? 0 : a->null ? 1 : -1; /* NULLS LAST */
     if (imdb_type_bytes(a->type)) { /* F3d: TEXT, UUID and BYTEA alike: memcmp, then the shorter first */
-        uint32_t n = a->len < b->len ? a->len : b->len;
+        /* format 2: a CHAR stripped of its trailing blanks (PostgreSQL's bpcharcmp), so CHAR(3) meets CHAR(5) and the
+         * order is the stripped one ('ab' before 'ab\t', where the padded bytes would put it after) */
+        uint32_t la = a->type == IMDB_T_CHAR ? imdb_char_strip(a->s, a->len) : a->len;
+        uint32_t lb = b->type == IMDB_T_CHAR ? imdb_char_strip(b->s, b->len) : b->len;
+        uint32_t n = la < lb ? la : lb;
         int c = n ? memcmp(a->s, b->s, n) : 0;
         if (c) return c < 0 ? -1 : 1;
-        return a->len < b->len ? -1 : a->len > b->len;
+        return la < lb ? -1 : la > lb;
     }
     if (a->type == IMDB_T_ENUM) { /* F3g: one type's ordinals; two types never meet (a checked build stops: a tripwire) */
 #ifdef IMDB_STORE_CHECKS
@@ -652,6 +678,8 @@ uint64_t imdb_siphash24(const uint8_t *in, size_t n, uint64_t k0, uint64_t k1)
 uint64_t imdb_value_hash(const imdb_value *v, uint64_t seed)
 {
     if (v->null) return imdb_siphash24((const uint8_t *)"", 0, seed, 0x6a09e667f3bcc909ull);
+    if (v->type == IMDB_T_CHAR) /* format 2: stripped, as it compares (imdb_value_cmp): equal values hash alike */
+        return imdb_siphash24(v->s, imdb_char_strip(v->s, v->len), seed, 0x9e3779b97f4a7c15ull);
     if (imdb_type_bytes(v->type)) return imdb_siphash24(v->s, v->len, seed, 0x9e3779b97f4a7c15ull);
     if (v->type == IMDB_T_INTERVAL) { /* F3f: the triple, its identity (no map groups intervals by their span) */
         uint8_t t[16];
@@ -1551,7 +1579,8 @@ void imdb_format_value(const imdb_value *v, imdb_buf *out)
     case IMDB_T_TIME: imdb_format_time(v->i, out); break;
     case IMDB_T_TIMESTAMPTZ: imdb_format_timestamptz(v->i, 0, out); break; /* no zone here: UTC (the renderer has its cell's offset) */
     case IMDB_T_FLOAT64: imdb_format_float64(v->i, out); break;
-    case IMDB_T_TEXT: imdb_buf_put(out, v->s, v->len); break;
+    case IMDB_T_TEXT:
+    case IMDB_T_CHAR: imdb_buf_put(out, v->s, v->len); break; /* format 2: its padded bytes */
     case IMDB_T_UUID: imdb_format_uuid(v->s, out); break;
     case IMDB_T_BYTEA: imdb_format_bytea(v->s, v->len, out); break;
     case IMDB_T_INTERVAL: imdb_format_interval(v->iv.mon, v->iv.day, v->i, out); break;
@@ -1568,7 +1597,7 @@ void imdb_format_value(const imdb_value *v, imdb_buf *out)
  * are shown as escapes so stored data cannot spoof the display (cf. CVE-2024-10977). */
 void imdb_format_value_safe(const imdb_value *v, imdb_buf *out)
 {
-    if (v->type != IMDB_T_TEXT) {
+    if (v->type != IMDB_T_TEXT && v->type != IMDB_T_CHAR) { /* format 2: a CHAR escaped as TEXT */
         imdb_format_value(v, out);
         return;
     }
@@ -1623,9 +1652,10 @@ size_t imdb_key_len(const imdb_schema *s, const imdb_value *kv)
             n += 1;
         } else if (v->type == IMDB_T_UUID) { /* F3d: its 16 bytes, fixed: memcmp order */
             n += IMDB_UUID_LEN;
-        } else if (v->type == IMDB_T_TEXT || v->type == IMDB_T_BYTEA) {
+        } else if (v->type == IMDB_T_TEXT || v->type == IMDB_T_BYTEA || v->type == IMDB_T_CHAR) {
             n += 2; /* the terminator */
-            for (uint32_t i = 0; i < v->len; i++) n += v->s[i] == 0 ? 2 : 1;
+            uint32_t l = v->type == IMDB_T_CHAR ? imdb_char_strip(v->s, v->len) : v->len; /* format 2: stripped */
+            for (uint32_t i = 0; i < l; i++) n += v->s[i] == 0 ? 2 : 1;
         } else if (v->type == IMDB_T_DECIMAL && imdb_dec_wide(s->cols[s->key[k]].precision)) {
             n += 16; /* F3e: by the column's precision, whatever form the value came in */
         } else {
@@ -1645,8 +1675,9 @@ void imdb_key_write(const imdb_schema *s, const imdb_value *kv, uint8_t *out)
         } else if (v->type == IMDB_T_UUID) {
             memcpy(out + o, v->s, IMDB_UUID_LEN);
             o += IMDB_UUID_LEN;
-        } else if (v->type == IMDB_T_TEXT || v->type == IMDB_T_BYTEA) { /* 0x00 written 0x00 0xFF, then 0x00 0x00: a prefix sorts first */
-            for (uint32_t i = 0; i < v->len; i++) {
+        } else if (v->type == IMDB_T_TEXT || v->type == IMDB_T_BYTEA || v->type == IMDB_T_CHAR) { /* 0x00 written 0x00 0xFF, then 0x00 0x00: a prefix sorts first */
+            uint32_t l = v->type == IMDB_T_CHAR ? imdb_char_strip(v->s, v->len) : v->len; /* format 2: TEXT's of the stripped bytes */
+            for (uint32_t i = 0; i < l; i++) {
                 out[o++] = (uint8_t)v->s[i];
                 if (v->s[i] == 0) out[o++] = 0xFF;
             }

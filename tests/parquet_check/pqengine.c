@@ -43,7 +43,8 @@ static void dtype(const imdb_column *c, char *out, size_t cap)
     switch (c->type) {
     case IMDB_T_INT64: snprintf(out, cap, "%s", c->precision == 16 ? "SMALLINT" : c->precision == 32 ? "INTEGER" : "BIGINT"); break;
     case IMDB_T_DECIMAL: snprintf(out, cap, "DECIMAL(%u,%u)", c->precision, c->scale); break;
-    case IMDB_T_TEXT: snprintf(out, cap, "VARCHAR"); break;
+    case IMDB_T_TEXT:
+    case IMDB_T_CHAR: snprintf(out, cap, "VARCHAR"); break; /* format 2: CHAR(n) a STRING */
     case IMDB_T_BYTEA: snprintf(out, cap, "BLOB"); break;
     case IMDB_T_BOOL: snprintf(out, cap, "BOOLEAN"); break;
     case IMDB_T_TIMESTAMP: snprintf(out, cap, "TIMESTAMP"); break;
@@ -112,7 +113,8 @@ static bool same(const imdb_column *c, duckdb_result *r, idx_t k, idx_t row, con
         duckdb_free(got);
         return ok;
     }
-    case IMDB_T_TEXT: {
+    case IMDB_T_TEXT:
+    case IMDB_T_CHAR: { /* format 2: the padded value, byte for byte */
         char *got = duckdb_value_varchar(r, k, row);
         bool ok = strlen(got) == v->len && !memcmp(got, v->s, v->len);
         duckdb_free(got);
@@ -160,11 +162,17 @@ int main(int argc, char **argv)
         return 2;
     }
     imdb_session_init(&s, db);
+    setenv("IMDB_FORMAT2_TESTS", "1", 1); /* format 2, slice 5: a CHAR(n) column (format 2's type) */
+    if (imdb_upgrade(db, 2, &e)) {
+        fprintf(stderr, "pqengine: the upgrade to format 2: %s\n", e.msg);
+        return 2;
+    }
+    unsetenv("IMDB_FORMAT2_TESTS");
     run("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
     run("CREATE TABLE t (id BIGINT PRIMARY KEY, sub BIGINT SUBJECT, n INTEGER NOT NULL, i INTEGER, s SMALLINT, b BIGINT, "
         "d DECIMAL(10,2), d1 DECIMAL(1,0), d18 DECIMAL(18,18), w DECIMAL(38,6), w19 DECIMAL(19,0), x TEXT, v VARCHAR(5), "
         "bya BYTEA, bo BOOLEAN, ts TIMESTAMP, tz TIMESTAMPTZ, dt DATE, tm TIME, u UUID, f FLOAT64, iv INTERVAL, e mood, "
-        "w30 DECIMAL(30,4), d9 DECIMAL(9,9))");
+        "w30 DECIMAL(30,4), d9 DECIMAL(9,9), ch CHAR(4))"); /* format 2: ch, a STRING of its padded value */
     for (int r = 1; r <= 400; r++) {
         if (r == 301) {
             run("CHECKPOINT");
@@ -180,10 +188,10 @@ int main(int argc, char **argv)
         snprintf(x, sizeof x, "'text %d with ''quote'''", r);
         snprintf(ts, sizeof ts, "'%04d-0%d-1%d 12:34:56.%06d'", 1900 + r, r % 9 + 1, r % 10, r * 1009 % 1000000);
         snprintf(q, sizeof q,
-                 "INSERT INTO t (id, sub, n, i, s, b, d, d1, d18, w, w19, x, v, bya, bo, ts, tz, dt, tm, u, f, iv, e, w30, d9%s) "
+                 "INSERT INTO t (id, sub, n, i, s, b, d, d1, d18, w, w19, x, v, bya, bo, ts, tz, dt, tm, u, f, iv, e, w30, d9, ch%s) "
                  "VALUES (%d, %d, %d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TIMESTAMP %s, TIMESTAMPTZ %s, "
                  "DATE '%04d-12-31', TIME '23:59:%02d.999999', '%08x-1111-4222-8333-444455556666', %s, INTERVAL '%d mons %d "
-                 "days %d microseconds', %s, %s, %s%s%s)",
+                 "days %d microseconds', %s, %s, %s, %s%s%s)",
                  r > 300 ? ", z" : "", r, r % 10, r % 2 ? 2147483647 : -2147483647 - 1, NV(1, r % 2 ? "2147483647" : "-2147483648"),
                  NV(2, r % 2 ? "32767" : "-32768"), NV(3, "9223372036854775807"), NV(4, d), NV(5, r % 2 ? "9" : "-9"),
                  NV(6, "0.999999999999999999"), NV(0, w), NV(1, r % 2 ? "9999999999999999999" : "-9999999999999999999"),
@@ -191,7 +199,8 @@ int main(int argc, char **argv)
                  1 + r % 9999, r % 60, r * 2654435761u, NV(6, r % 5 ? "-1.25e300" : "0"), r % 1000 - 500, r % 61 - 30,
                  r * 1000003, NV(0, r % 3 ? "'happy'" : "'sad'"),
                  NV(2, r % 2 ? "99999999999999999999999999.9999" : r % 5 ? "-99999999999999999999999999.9999" : "-0.0001"),
-                 NV(3, r % 2 ? "0.999999999" : r % 5 ? "-0.999999999" : "0.000000001"), r > 300 ? ", " : "",
+                 NV(3, r % 2 ? "0.999999999" : r % 5 ? "-0.999999999" : "0.000000001"),
+                 NV(4, r % 3 == 0 ? "'ab'" : r % 3 == 1 ? "'ab\t'" : "'xyzw'"), r > 300 ? ", " : "",
                  r > 300 ? (r % 4 ? "77" : "NULL") : "");
         run(q);
     }

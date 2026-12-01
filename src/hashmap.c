@@ -40,7 +40,10 @@ static void ikey_halves(const imdb_value *k, int64_t *lo, int64_t *hi)
 
 static bool keq(const imdb_hmap *m, const imdb_hslot *s, const imdb_value *k)
 {
-    if (m->ktype != IMDB_T_INT64) return s->slen == k->len && (k->len == 0 || memcmp(s->skey, k->s, k->len) == 0);
+    if (m->ktype != IMDB_T_INT64) { /* format 2: a CHAR key stripped at the map's door, as it hashes */
+        uint32_t kl = k->type == IMDB_T_CHAR ? imdb_char_strip(k->s, k->len) : k->len;
+        return s->slen == kl && (kl == 0 || memcmp(s->skey, k->s, kl) == 0);
+    }
     int64_t lo, hi;
     ikey_halves(k, &lo, &hi);
     return s->ikey == lo && s->ikey_hi == hi;
@@ -119,11 +122,12 @@ int imdb_hmap_put(imdb_hmap *m, const imdb_value *k, uint64_t val, imdb_err *e)
     while (m->slots[i].hash) i = (i + 1) & mask;
     s = &m->slots[i];
     if (m->ktype != IMDB_T_INT64) { /* TEXT and byte-string keys: an owned copy */
-        s->skey = imdb_alloc(k->len ? k->len : 1, e);
+        uint32_t kl = k->type == IMDB_T_CHAR ? imdb_char_strip(k->s, k->len) : k->len; /* format 2: stripped */
+        s->skey = imdb_alloc(kl ? kl : 1, e);
         if (!s->skey) return e->code;
-        if (k->len) memcpy(s->skey, k->s, k->len);
-        s->slen = k->len;
-        m->key_bytes += k->len ? k->len : 1;
+        if (kl) memcpy(s->skey, k->s, kl);
+        s->slen = kl;
+        m->key_bytes += kl ? kl : 1;
     } else {
         ikey_halves(k, &s->ikey, &s->ikey_hi);
     }

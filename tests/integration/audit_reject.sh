@@ -931,7 +931,7 @@ must_fail "META says format 2" "$BIN" verify "$PF4"
 must_fail "META says format 2" "$AUD" verify "$PF4"
 echo "   FS1-FS4 each refused by the engine's open and by the auditor, in their rules' words"
 echo "== FS5-FS8: format 2's keys forged, each signed: ADD PRIMARY KEY over a live duplicate and over a live NULL, a DROP of a key"
-echo "   a FOREIGN KEY references, op 40 carrying its default name"
+echo "   a FOREIGN KEY references, a keyed version-4 CREATE without its op 40 (f2keys Q2; its control, op 40 of the default name, taken)"
 f2_fresh() { IMDB_FORMAT2_TESTS=1 "$BIN" init "$1" --format 2 >/dev/null; }
 PF5=$WORK/fs5; f2_fresh "$PF5"
 IMDB_FORMAT2_TESTS=1 "$BIN" sql "$PF5" --nosync -c "CREATE TABLE g (a INT64, b TEXT); INSERT INTO g VALUES (1, 'x'), (1, 'y');" >/dev/null
@@ -950,9 +950,14 @@ must_fail "because FOREIGN KEY" "$BIN" verify "$PF7"
 must_fail "which a live FOREIGN KEY references" "$AUD" verify "$PF7"
 PF8=$WORK/fs8; f2_fresh "$PF8"
 IMDB_FORMAT2_TESTS=1 "$BIN" sql "$PF8" --nosync -c "CREATE TABLE k0 (a INT64 PRIMARY KEY);" >/dev/null
-"$FORGE" index-lie "$PF8" keyname-default
-must_fail "or its default name" "$BIN" verify "$PF8"
-must_fail "twice, or its default" "$AUD" verify "$PF8"
+"$FORGE" index-lie "$PF8" keyname-missing # f2keys Q2: a signed version-4 keyed CREATE without its op 40
+must_fail "a keyed CREATE_TABLE in a version-4 commit without its TABLE_KEY_NAME" "$BIN" verify "$PF8"
+must_fail "a keyed CREATE_TABLE in a version-4 commit without its TABLE_KEY_NAME" "$AUD" verify "$PF8"
+PF8B=$WORK/fs8b; f2_fresh "$PF8B" # its control: op 40 carrying the default name, now the one encoding: taken by both
+IMDB_FORMAT2_TESTS=1 "$BIN" sql "$PF8B" --nosync -c "CREATE TABLE k0 (a INT64 PRIMARY KEY);" >/dev/null
+"$FORGE" index-lie "$PF8B" keyname-default
+IMDB_FORMAT2_TESTS=1 "$BIN" sql "$PF8B" -c "SELECT COUNT(*) FROM kn;" >/dev/null || fail "FS8's control must replay"
+"$BIN" verify "$PF8B" >/dev/null && "$AUD" verify "$PF8B" >/dev/null || fail "FS8's control: op 40 of the default name must verify"
 echo "   FS5-FS8 each refused by the engine's replay and by the auditor, in their rules' words"
 echo "== FS9: format 2's manifest 22 naming version 1's key otherwise than the log's op 40 (re-hashed)"
 PF9=$WORK/fs9; f2_fresh "$PF9"
@@ -963,5 +968,97 @@ IMDB_FORMAT2_TESTS=1 "$BIN" sql "$PF9" --nosync -c "CREATE TABLE kq (a INT64, CO
 must_fail "manifest schema of table kq differs from the log" "$BIN" verify "$PF9"
 must_fail "the manifest's key name differs from the log's" "$AUD" verify "$PF9"
 echo "   FS9 refused by VERIFY and by the auditor"
+echo "== FK1, FK2 (f2keys K1): a signed format-2 CREATE TABLE, and a CREATE INDEX, named as a live key (k0_pkey): format 2's"
+echo "   writer refuses each (42P07), a rule of the writer's alone, so the replay, VERIFY and the auditor take each: one verdict"
+for kind in relname-key-table relname-key-index; do
+  d=$WORK/$kind; f2_fresh "$d"
+  IMDB_FORMAT2_TESTS=1 "$BIN" sql "$d" --nosync -c "CREATE TABLE k0 (a INT64 PRIMARY KEY);" -c "INSERT INTO k0 VALUES (1);" >/dev/null
+  IMDB_FORMAT2_TESTS=1 "$BIN" sql "$d" --nosync -c "CREATE TABLE k0_pkey (a INT64 PRIMARY KEY);" >/dev/null 2>&1 &&
+    fail "the writer must refuse a relation named as a key"
+  "$FORGE" index-lie "$d" "$kind"
+  IMDB_FORMAT2_TESTS=1 "$BIN" sql "$d" -c "SELECT COUNT(*) FROM k0;" >/dev/null || fail "$kind: the forged commit must replay"
+  "$BIN" verify "$d" >/dev/null || fail "$kind: VERIFY must take it"
+  "$AUD" verify "$d" >/dev/null || fail "$kind: the auditor must take it"
+done
+echo "   FK1, FK2 each taken by the replay, VERIFY and the auditor"
+echo "== FC1: format 2's CHAR(n) (slice 5) broken, signed: an INSERT whose CHAR(3) holds 2 characters (not padded)"
+PFC1=$WORK/fc1; IMDB_FORMAT2_TESTS=1 "$BIN" init "$PFC1" --format 2 >/dev/null
+IMDB_FORMAT2_TESTS=1 "$BIN" sql "$PFC1" --nosync -c "CREATE TABLE fc (id INT64 PRIMARY KEY, c CHAR(3) NOT NULL);" \
+  -c "INSERT INTO fc VALUES (1, 'ab');" >/dev/null
+"$BIN" verify "$PFC1" >/dev/null && "$AUD" verify "$PFC1" >/dev/null || fail "the honest format-2 directory must verify"
+"$FORGE" index-lie "$PFC1" char-short
+must_fail "a CHAR(3) value not padded to 3 characters" "$BIN" verify "$PFC1"   # the replay's row decode refuses it
+must_fail "a value not padded to CHAR(3)'s characters in column c" "$AUD" verify "$PFC1"
+echo "   FC1 refused by the engine's replay and by the auditor, each at its row decode"
+echo "== FC2-FC4: a CHAR(n) column in a format-1 container (format 1 never writes one), signed: a CREATE, an ADD COLUMN, a view's"
+PFC2=$WORK/fc2; make_db "$PFC2"
+"$FORGE" index-lie "$PFC2" char-f1-create
+must_fail "CHAR(n) is a type of format 2" "$BIN" verify "$PFC2"   # the commit's schema decode: CORRUPT
+must_fail "schema: a CHAR(n) column outside format 2" "$AUD" verify "$PFC2"
+PFC3=$WORK/fc3; make_db "$PFC3"
+"$FORGE" index-lie "$PFC3" char-f1-add
+must_fail "commit: bad added column" "$BIN" verify "$PFC3"
+must_fail "header: bad added column" "$AUD" verify "$PFC3"
+PFC4=$WORK/fc4; make_db "$PFC4"
+"$BIN" sql "$PFC4" --nosync -c "CREATE VIEW tv AS SELECT id FROM t;" >/dev/null
+"$FORGE" view-lie "$PFC4" char-f1
+must_fail "a view's CHAR column outside format 2" "$BIN" verify "$PFC4"
+must_fail "a view's CHAR column outside format 2" "$AUD" verify "$PFC4"
+echo "   FC2-FC4 each refused by the engine's decoder and by the auditor's (CORRUPT: never written by format 1)"
+echo "== FC5: a segment whose CHAR(3) value holds two characters (its page and chunks made again, the lake re-hashed, the log re-signed)"
+PFC5=$WORK/fc5; IMDB_FORMAT2_TESTS=1 "$BIN" init "$PFC5" --format 2 >/dev/null
+IMDB_FORMAT2_TESTS=1 "$BIN" sql "$PFC5" --nosync -c "CREATE TABLE fs (id INT64 PRIMARY KEY, c CHAR(3) NOT NULL);" \
+  -c "INSERT INTO fs VALUES (1, 'ab'), (2, 'xyz');" -c "CHECKPOINT;" >/dev/null
+"$BIN" verify "$PFC5" >/dev/null && "$AUD" verify "$PFC5" >/dev/null || fail "the honest format-2 directory must verify"
+"$FORGE" lie-char-short "$PFC5"
+must_fail "a value not of CHAR(3)'s 3 characters in column c" "$BIN" sql "$PFC5" --nosync -c "SELECT COUNT(*) FROM fs;" # the load
+must_fail "a value not of CHAR(3)'s 3 characters in column c" "$BIN" verify "$PFC5"
+must_fail "a value not padded to CHAR(3)'s characters in column c" "$AUD" verify "$PFC5"
+echo "   FC5 refused by the engine's segment parse (the open's load, VERIFY) and by the auditor's segment reader"
+echo "== FC6: a format-1 manifest (21) whose schema holds a CHAR(3) column (re-hashed)"
+PFC6=$WORK/fc6; "$BIN" init "$PFC6" >/dev/null
+"$BIN" sql "$PFC6" --nosync -c "CREATE TABLE fm (id INT64 PRIMARY KEY, fcc VARCHAR(3));" -c "INSERT INTO fm VALUES (1, 'ab');" \
+  -c "CHECKPOINT;" >/dev/null
+"$BIN" verify "$PFC6" >/dev/null && "$AUD" verify "$PFC6" >/dev/null || fail "the honest directory must verify"
+"$FORGE" manifest-lie "$PFC6" char-f1
+must_fail "manifest" "$BIN" verify "$PFC6"
+must_fail "schema: a CHAR(n) column outside format 2" "$AUD" verify "$PFC6"
+echo "   FC6 refused by VERIFY and by the auditor's manifest decode"
+echo "== FC7: a view's CHAR(3) column logged as CHAR(5) (op 20's n against its text), signed"
+PFC7=$WORK/fc7; IMDB_FORMAT2_TESTS=1 "$BIN" init "$PFC7" --format 2 >/dev/null
+IMDB_FORMAT2_TESTS=1 "$BIN" sql "$PFC7" --nosync -c "CREATE TABLE fv (id INT64 PRIMARY KEY, c CHAR(3));" \
+  -c "INSERT INTO fv VALUES (1, 'ab');" -c "CREATE VIEW fvv AS SELECT c FROM fv;" >/dev/null
+"$BIN" verify "$PFC7" >/dev/null && "$AUD" verify "$PFC7" >/dev/null || fail "the honest format-2 directory must verify"
+"$FORGE" view-lie "$PFC7" char-n
+must_fail "yields other columns or dependencies than it logged" "$BIN" verify "$PFC7"   # the replay's re-bind
+must_fail "by its text and" "$AUD" verify "$PFC7"
+echo "   FC7 refused by the engine's re-bind and by the auditor's binder (one rule for the n)"
+echo "== FC8-FC10: format 2's refusals of this slice as rules, each signed in a format-2 copy: a CHECK reading a CHAR, a FOREIGN"
+echo "   KEY of a CHAR column, SET TYPE to a CHAR (its type byte made 14 after the encoder wrote a VARCHAR(4))"
+for kind in char-check char-fk char-settype; do
+  P=$WORK/fc-$kind; IMDB_FORMAT2_TESTS=1 "$BIN" init "$P" --format 2 >/dev/null
+  IMDB_FORMAT2_TESTS=1 "$BIN" sql "$P" --nosync -c "CREATE TABLE fp (k CHAR(3) PRIMARY KEY);" \
+    -c "CREATE TABLE fq (id INT64 PRIMARY KEY, r CHAR(3), w VARCHAR(3));" -c "INSERT INTO fp VALUES ('abc');" \
+    -c "INSERT INTO fq VALUES (1, 'abc', 'xy');" >/dev/null
+  "$BIN" verify "$P" >/dev/null && "$AUD" verify "$P" >/dev/null || fail "the honest format-2 directory must verify ($kind)"
+  "$FORGE" index-lie "$P" $kind
+  case $kind in
+    char-check) we="reads no CHAR(n) value yet"; wa="a CHECK reads no CHAR(n) value yet" ;;
+    char-fk) we="a FOREIGN KEY of a CHAR column is not in imagedb yet"; wa="column r is a CHAR(n): not taken yet" ;;
+    char-settype) we="SET TYPE to a CHAR(n): not in imagedb yet"; wa="SET TYPE to a CHAR" ;;
+  esac
+  must_fail "$we" "$BIN" verify "$P"   # the replay's rule (imdb_alter_check's compile, fk_char_refused, imdb_alter_get)
+  must_fail "$wa" "$AUD" verify "$P"   # the auditor's (abind's CHECK binder, afk_def, alter_body)
+done
+echo "   FC8 (char-check), FC9 (char-fk), FC10 (char-settype) refused by the engine's replay and by the auditor, each in its rule's words"
+echo "== FC11: a format-1 manifest (21) whose view's ENUM column is made a CHAR (re-hashed)"
+PFC11=$WORK/fc11; "$BIN" init "$PFC11" >/dev/null
+"$BIN" sql "$PFC11" --nosync -c "CREATE TYPE fe AS ENUM ('a', 'b');" -c "CREATE TABLE fm (id INT64 PRIMARY KEY, e fe);" \
+  -c "INSERT INTO fm VALUES (1, 'a');" -c "CREATE VIEW fmv AS SELECT e AS fve FROM fm;" -c "CHECKPOINT;" >/dev/null
+"$BIN" verify "$PFC11" >/dev/null && "$AUD" verify "$PFC11" >/dev/null || fail "the honest directory must verify (FC11)"
+"$FORGE" manifest-lie "$PFC11" char-f1-view
+must_fail "manifest: a view's CHAR column outside format 2" "$BIN" verify "$PFC11"   # lake.c's manifest parse
+must_fail "manifest: a view's CHAR column outside format 2" "$AUD" verify "$PFC11"   # the auditor's manifest decode
+echo "   FC11 refused by VERIFY's manifest parse and by the auditor's, in one rule's words"
 
 echo "ALL REJECTION CHECKS PASSED"

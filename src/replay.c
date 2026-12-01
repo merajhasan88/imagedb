@@ -339,12 +339,10 @@ static int apply_commit_body(imdb_db *db, imdb_commit_rec *c, const imdb_commit_
             if (!rc) rc = imdb_hist_create_fks(&t->hist, o->fk, o->nfk, e);
             break;
         }
-        case IMDB_OP_TABLE_KEY_NAME: { /* format 2: version 1's key named, never its default (one encoding: the default is no op) */
-            char dn[IMDB_MAX_IDENT + 1];
-            imdb_key_default_name(t->s.name, dn);
-            if (!t->s.npk || t->hist.nvers != 1 || t->hist.kname0[0] || !strcmp(dn, o->aname))
+        case IMDB_OP_TABLE_KEY_NAME: { /* format 2: version 1's key named, its default too (f2keys Q2: a keyed CREATE always names it) */
+            if (!t->s.npk || t->hist.nvers != 1 || t->hist.kname0[0])
                 rc = imdb_fail(e, IMDB_ERR_CORRUPT, "commit %llu: TABLE_KEY_NAME of table %s: a keyless table, a later version, or "
-                               "its default name", (unsigned long long)seq, t->s.name);
+                               "twice", (unsigned long long)seq, t->s.name);
             else
                 snprintf(t->hist.kname0, sizeof t->hist.kname0, "%s", o->aname);
             break;

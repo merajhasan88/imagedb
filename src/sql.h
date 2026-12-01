@@ -159,7 +159,8 @@ typedef struct imdb_result {
     char names[IMDB_MAX_COLS + 4][IMDB_MAX_IDENT + 8];
     uint8_t ctype[IMDB_MAX_COLS + 4], cscale[IMDB_MAX_COLS + 4]; /* P2 S4: a SELECT's column types as its statement bound
                                                                 * them (0: not known), a nested SELECT's schema */
-    uint16_t ceid[IMDB_MAX_COLS + 4];      /* F3g: an ENUM column's type id beside its ctype (0: another type) */
+    uint16_t ceid[IMDB_MAX_COLS + 4];      /* F3g: an ENUM column's type id beside its ctype (0: another type); format 2: a
+                                            * CHAR's n where every source agrees on one (0: none) */
     uint32_t corel[IMDB_MAX_COLS + 4];     /* s101 (D40 #22): a column's origin, PostgreSQL's RowDescription table OID (imdb_pg_oid of a base
                                             * table) and attribute number (its position + 1), for a plain column of one base table: 0
                                             * for an expression, an aggregate, a row set's or a join's (set by the bind-only pass: a describe's) */
@@ -263,7 +264,7 @@ int imdb_execute(imdb_session *s, const char *name, const imdb_value *params, ui
 typedef struct imdb_param_desc {
     uint8_t type;  /* 0: no use decides it (PostgreSQL's "could not determine data type": a client sends text) */
     uint8_t scale; /* a DECIMAL's */
-    uint8_t width; /* an INT64 column's precision: 16, 32, 0 (64) */
+    uint8_t width; /* an INT64 column's precision: 16, 32, 0 (64); format 2: 1 on a TEXT, a VARCHAR (beside a CHAR a CHAR) */
     uint16_t eid;  /* an ENUM's type */
 } imdb_param_desc;
 int imdb_describe(imdb_session *s, const char *name, imdb_result *res, imdb_param_desc params[IMDB_MAX_PARAMS],

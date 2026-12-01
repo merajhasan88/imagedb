@@ -35,8 +35,11 @@ typedef enum imdb_type {
                              * iv.day the others; SQL compares the span (imdb_iv_span), identity is the triple */
     IMDB_T_ENUM = 13,       /* F3g: a label's ordinal (0-based, declaration order) in i, u32 in a row; its type's id in
                              * the column (eid) and, a tripwire, in the value (eid in s's place) */
+    IMDB_T_CHAR = 14,       /* format 2, slice 5: CHAR(n), n in the column's vlen; a value its bytes padded with blanks to
+                             * exactly n characters (one encoding); compared, hashed and keyed stripped of trailing blanks
+                             * (PostgreSQL's bpchar: imdb_char_strip); a format-2 container's alone */
 } imdb_type;
-#define IMDB_T_LAST IMDB_T_ENUM /* the highest tag a schema may hold */
+#define IMDB_T_LAST IMDB_T_CHAR /* the highest tag a schema may hold (a format-1 container's IMDB_T_ENUM) */
 #define IMDB_UUID_LEN 16
 
 #define IMDB_COL_PK       0x01
@@ -50,7 +53,8 @@ typedef struct imdb_column {
     uint8_t scale;     /* DECIMAL only: 0..precision */
     uint8_t flags;
     uint16_t vlen;     /* F3c: a TEXT's VARCHAR length in characters, 0 unbounded; written in the precision and scale
-                        * bytes (little-endian) of the schema's encoding, its precision and scale in memory 0 */
+                        * bytes (little-endian) of the schema's encoding, its precision and scale in memory 0; format 2:
+                        * a CHAR's n (1..IMDB_MAX_TEXT), written alike */
     uint16_t eid;      /* F3g: an ENUM column's type id (1..IMDB_MAX_ENUMS), written in the precision and scale bytes as
                         * a VARCHAR's length is; 0 for every other type */
 } imdb_column;
@@ -142,6 +146,7 @@ static inline uint32_t imdb_fixed_width(const imdb_column *c)
 {
     switch (c->type) {
     case IMDB_T_TEXT:
+    case IMDB_T_CHAR: /* format 2: a u32 length and its padded bytes, as TEXT's */
     case IMDB_T_BYTEA: return 0;
     case IMDB_T_BOOL: return 1;
     case IMDB_T_ENUM: return 4;
@@ -208,6 +213,14 @@ const char *imdb_int_name(uint8_t width);
 uint32_t imdb_text_max(const imdb_column *c);
 void imdb_text_set_max(imdb_column *c, uint32_t n);
 uint32_t imdb_utf8_chars(const uint8_t *s, uint32_t n); /* code points of valid UTF-8 */
+/* format 2, slice 5: a CHAR column's n (its vlen; 0 for every other type), and a CHAR value's length without its trailing
+ * blanks (U+0020 alone: PostgreSQL's bpchar strips those, never a tab), the bytes every comparison, hash and key reads */
+static inline uint32_t imdb_char_len(const imdb_column *c) { return c->type == IMDB_T_CHAR ? c->vlen : 0; }
+static inline uint32_t imdb_char_strip(const uint8_t *s, uint32_t n)
+{
+    while (n && s[n - 1] == ' ') n--;
+    return n;
+}
 
 /* ---- FLOAT64 -------------------------------------------------------- */
 /* The order-preserving key of a finite double (-0.0 is taken as +0.0): key order is

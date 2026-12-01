@@ -60,11 +60,21 @@ const imdb_sver *imdb_sver_at(const imdb_table *t, uint64_t at);
 int imdb_alter_check(imdb_db *db, imdb_table *t, const imdb_op *o, imdb_err *e);
 int imdb_alter_prepare(imdb_table *t, imdb_op *o, imdb_err *e);
 void imdb_alter_install(imdb_table *t, const imdb_op *o, uint64_t seq);
-/* format 2: a PRIMARY KEY's name (the last ADD PRIMARY KEY's, else PostgreSQL's default <table>_pkey from version 1), and the
- * default's rule */
-bool imdb_key_name(const imdb_table *t, char out[IMDB_MAX_IDENT + 1]);
+/* format 2: a PRIMARY KEY's name (f2keys K1: the stored one, an ADD's or op 40's, else the catalogs' <table now>_pkey numbered
+ * past the relations as they stand: QUESTIONS.md Q2), and the default's rule */
+bool imdb_key_name(const imdb_db *db, const imdb_table *t, char out[IMDB_MAX_IDENT + 1]); /* f2keys K1: the catalogs' name now */
 uint64_t imdb_key_since(const imdb_table *t); /* format 2: the key's first commit (0: the CREATE's) */
 void imdb_key_default_name(const char *table, char out[IMDB_MAX_IDENT + 1]);
+/* f2keys K1 (format 2, the writer's at a statement's entry): a live table's key by its name; a relation's name (a table, view,
+ * sequence, index or key); PostgreSQL's choice of a key's name past them, every table's CHECK and FOREIGN KEY names and taken[] */
+imdb_table *imdb_key_named(const imdb_db *db, const char *name);
+const char *imdb_key_stored(const imdb_table *t, uint64_t snap); /* f2keys K5: an ADD's or op 40's name at a read point, or NULL */
+/* f2keys K3: ON CONFLICT's arbiter on a keyless table: unique index ix's live version holding row's key, the view's or a CONFLICT */
+int imdb_unique_lookup(imdb_db *db, imdb_table *t, uint32_t ix, const imdb_value *row, uint64_t snap, uint64_t pend, uint64_t *vid,
+                       imdb_err *e);
+bool imdb_relation_named(const imdb_db *db, const char *name);
+void imdb_key_choose_name(const imdb_db *db, const char *tname, const char (*taken)[IMDB_MAX_IDENT + 1], uint16_t ntaken,
+                          char out[IMDB_MAX_IDENT + 1]);
 /* F1: the version op 22 makes of cur by the rules a schema and its positions decide (its since, hash and ALTER fields
  * the caller's), and with h the history's too (DROP DEFAULT wants a default to drop); VERIFY's batch passes no h. A
  * manifest's history is these rules alone: the catalog's (views, indexes, live rows) are imdb_alter_check's */

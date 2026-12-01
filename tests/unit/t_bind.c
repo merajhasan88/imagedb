@@ -291,7 +291,7 @@ static void t_bind_malformed(void)
     bad[4].type = IMDB_T_FLOAT64, bad[4].i = imdb_f64_key(__builtin_nan(""));
     bad[5].type = IMDB_T_FLOAT64, bad[5].i = imdb_f64_key(__builtin_inf());
     bad[6].type = IMDB_T_FLOAT64, bad[6].i = -1; /* the key -0 would have: the engine's one zero is 0 */
-    bad[7].type = 14;                            /* no such type */
+    bad[7].type = IMDB_T_LAST + 1;               /* no such type (format 2: 14 is CHAR(n)) */
     static const char *const pre[] = {"INSERT INTO m", "UPDATE m", "SELECT x FROM m", "SELECT x FROM m", "SELECT x FROM m",
                                       "SELECT x FROM m", "DELETE FROM m", "SELECT $1 FROM m"};
     static const char *const suf[] = {" VALUES (1, $1, 1)", " SET x = 1 WHERE c = $1", " WHERE c = $1",

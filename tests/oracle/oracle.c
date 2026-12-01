@@ -4169,6 +4169,7 @@ static void imdb_down(eng *e)
 }
 
 static bool g_kl; /* format 2 (f2probe): --keyless (kl_battery): each fresh directory upgraded to format 2 */
+static bool g_cn; /* format 2, slice 5: --charn (cn_battery): each fresh directory upgraded to format 2 too */
 
 /* imagedb's directory opened (made first when fresh), its session up with cross_check on: every query answered by a
  * second plan too, a disagreement failing it */
@@ -4182,7 +4183,7 @@ static void imdb_up(eng *e, bool fresh)
         fprintf(stderr, "oracle: imagedb: %s: %s\n", e->dir, er.msg);
         exit(2);
     }
-    if (fresh && g_kl && imdb_upgrade(e->idb, 2, &er)) { /* format 2 (f2probe): before anything is written to it */
+    if (fresh && (g_kl || g_cn) && imdb_upgrade(e->idb, 2, &er)) { /* format 2 (f2probe): before anything is written to it */
         fprintf(stderr, "oracle: imagedb: %s: the upgrade to format 2: %s\n", e->dir, er.msg);
         exit(2);
     }
@@ -4582,17 +4583,28 @@ static struct {
 static char g_audit_bin[512] = "build/imagedb-audit";
 static bool g_view_audit = true;
 
+static int view_audit_text(unsigned seed, int step, const char *text, int nty);
+
 static int view_audit(unsigned seed, int step, const stmt *q, int nty)
 {
-    static sb t, v;
+    static sb t;
     eng *e = &g_eng[D_IMDB];
     if (nty < 1 || nty > 64 || !e->ses_open || e->ses.txn.open) return 0; /* CREATE VIEW commits alone: outside a transaction */
     print_stmt(&t, D_IMDB, q); /* written out: never the prepared form */
+    return view_audit_text(seed, step, t.p, nty);
+}
+
+/* format 2, slice 5: the view of a SELECT's text (view_audit's, and --charn's battery's, each of its SELECTs imagedb answered) */
+static int view_audit_text(unsigned seed, int step, const char *text, int nty)
+{
+    static sb v;
+    eng *e = &g_eng[D_IMDB];
+    if (nty < 1 || nty > 64 || !e->ses_open || e->ses.txn.open) return 0; /* CREATE VIEW commits alone: outside a transaction */
     sb_reset(&v);
     sb_str(&v, "CREATE VIEW oracle_av (");
     for (int c = 0; c < nty; c++) sb_printf(&v, "%sc%d", c ? ", " : "", c + 1);
     sb_str(&v, ") AS ");
-    sb_str(&v, t.p);
+    sb_str(&v, text);
     imdb_result r;
     imdb_err er = {0};
     if (!imdb_exec_one(&e->ses, v.p, v.n, NULL, 0, &r, &er)) {
@@ -5224,6 +5236,7 @@ static bool g_iv;
 static unsigned long g_iv_compared, g_iv_unit_compared, g_iv_text_compared, g_iv_text_refused;
 static bool g_en;                  /* F3g: --enum (en_battery) */
 static int kl_battery(unsigned seed); /* format 2 (f2probe): --keyless */
+static int cn_battery(unsigned seed); /* format 2, slice 5: --charn */
 static bool g_cat;                 /* E4: --catalog (cat_battery) */
 static bool g_scram;               /* L: --scram (scram_battery) */
 static int scram_battery(unsigned seed);
@@ -5965,6 +5978,7 @@ static int run_seed(unsigned seed, int steps)
     if (g_iv && iv_battery(seed)) return -1;      /* F3f: likewise */
     if (g_en && en_battery(seed)) return -1;     /* F3g: likewise */
     if (g_kl && kl_battery(seed)) return -1;     /* format 2 (f2probe): likewise */
+    if (g_cn && cn_battery(seed)) return -1;     /* format 2, slice 5: likewise */
     if (g_cat && cat_battery(seed)) return -1;   /* E4: likewise */
     if (g_scram && scram_battery(seed)) return -1; /* L: likewise (PostgreSQL alone) */
     if (g_privs && privs_battery(seed)) return -1; /* N1e: last but the chains, so every battery's draws before it are unchanged */
@@ -6133,6 +6147,129 @@ static int en_battery(unsigned seed)
 
 
 
+
+/* ---- format 2, slice 5, --charn: CHAR(n) against every engine, a battery per seed (f2char; CHARN.md) -------------------
+ * A table x4 (id, c CHAR(5), v VARCHAR(5), a CHAR(3)) a seed in every engine (imagedb's directory format 2: imdb_upgrade on
+ * each fresh one, as --keyless's), its strings drawn from 'a', 'b' and a blank, none ending in a blank (SQLite keeps what
+ * it is given, MySQL and MariaDB strip on read: so each engine's stored value means one stripped string), NULLs among c.
+ * Asked of all five (CHARN.md's agreements): equality and IN with a literal, c = v, c = a (two lengths), COUNT(DISTINCT
+ * c), a prefix LIKE, the stripped length (CHAR_LENGTH; SQL Server LEN; SQLite length), the order of the stripped values
+ * (ties by id). Of PostgreSQL, MariaDB and SQL Server (PAD SPACE: MySQL 8.4's NO PAD and SQLite's bytes answer otherwise):
+ * equality with a literal holding trailing blanks. Of PostgreSQL and SQL Server (stored padded, read padded): the values as
+ * returned and octet_length (DATALENGTH). Of PostgreSQL alone: || (its blanks dropped), MIN and MAX, LIKE of a pattern
+ * holding the padding. Every answer its rows' text */
+/* g_cn: declared beside g_kl (imdb_up reads it) */
+static unsigned long g_cn_all, g_cn_pad, g_cn_padded, g_cn_pg;
+
+static void cn_draw(char *s, int max)
+{
+    int len = (int)rr(0, max);
+    for (int k = 0; k < len; k++) s[k] = "ab "[rr(0, 2)];
+    while (len && s[len - 1] == ' ') len--; /* none ends in a blank (above) */
+    s[len] = 0;
+}
+
+static int cn_battery(unsigned seed)
+{
+    enum { NR = 16 };
+    char c[NR][6], v[NR][6], a[NR][4];
+    bool cnull[NR];
+    int nrow = (int)rr(8, NR);
+    for (int i = 0; i < nrow; i++) {
+        cn_draw(c[i], 5);
+        cnull[i] = chance(10);
+        if (chance(50)) memcpy(v[i], c[i], sizeof v[i]);
+        else cn_draw(v[i], 5);
+        cn_draw(a[i], 3);
+    }
+    for (int d = 0; d < ND; d++) {
+        if (!g_eng[d].on) continue;
+        if (bx_exec(seed, d, "DROP TABLE IF EXISTS x4")) return -1;
+        const char *idt = d == D_IMDB ? "INT64" : d == D_SQLITE ? "INTEGER" : "BIGINT";
+        sb ddl = {0};
+        sb_printf(&ddl, "CREATE TABLE x4 (id %s%s PRIMARY KEY, c CHAR(5), v VARCHAR(5), a CHAR(3))", idt, d == D_MS ? " NOT NULL" : "");
+        int drc = bx_exec(seed, d, ddl.p);
+        free(ddl.p);
+        if (drc) return -1;
+        sb ins = {0};
+        sb_str(&ins, "INSERT INTO x4 VALUES ");
+        for (int i = 0; i < nrow; i++) {
+            sb_printf(&ins, "%s(%d, ", i ? ", " : "", i + 1);
+            if (cnull[i]) sb_str(&ins, "NULL");
+            else sb_printf(&ins, "'%s'", c[i]);
+            sb_printf(&ins, ", '%s', '%s')", v[i], a[i]);
+        }
+        int irc = bx_exec(seed, d, ins.p);
+        free(ins.p);
+        if (irc) return -1;
+    }
+    char lit[6], lit2[6];
+    memcpy(lit, c[rr(0, nrow - 1)], sizeof lit);
+    memcpy(lit2, v[rr(0, nrow - 1)], sizeof lit2);
+    char pre = "ab"[rr(0, 1)];
+    enum { NQ = 15 };
+    for (int qn = 0; qn < NQ; qn++) {
+        static res out[ND];
+        int ty[4], nty = 0;
+        /* who: 0 all five; 1 PostgreSQL, MariaDB, SQL Server; 2 PostgreSQL and SQL Server; 3 PostgreSQL alone */
+        int who = qn < 9 ? 0 : qn < 10 ? 1 : qn < 12 ? 2 : 3;
+        char sql[ND][400];
+        for (int d = 0; d < ND; d++) {
+            bool asked = g_eng[d].on && (d == D_IMDB || who == 0 || d == D_PG || (who == 1 && (d == D_MA || d == D_MS)) ||
+                                        (who == 2 && d == D_MS));
+            if (!asked) continue;
+            sb s = {0};
+            const char *clen = d == D_MS ? "LEN(c)" : d == D_SQLITE ? "length(c)" : "CHAR_LENGTH(c)";
+            const char *olen = d == D_MS ? "DATALENGTH(c)" : "octet_length(c)";
+            switch (qn) {
+            case 0: sb_printf(&s, "SELECT id FROM x4 WHERE c = '%s' ORDER BY id", lit); ty[0] = TY(CT_INT, 0), nty = 1; break;
+            case 1: sb_printf(&s, "SELECT id FROM x4 WHERE c IN ('%s', '%s') ORDER BY id", lit, lit2); ty[0] = TY(CT_INT, 0), nty = 1; break;
+            case 2: sb_str(&s, "SELECT id FROM x4 WHERE c = v ORDER BY id"); ty[0] = TY(CT_INT, 0), nty = 1; break;
+            case 3: sb_str(&s, "SELECT id FROM x4 WHERE c = a ORDER BY id"); ty[0] = TY(CT_INT, 0), nty = 1; break;
+            case 4: sb_str(&s, "SELECT COUNT(DISTINCT c), COUNT(c), COUNT(*) FROM x4"); ty[0] = ty[1] = ty[2] = TY(CT_INT, 0), nty = 3; break;
+            case 5: sb_printf(&s, "SELECT id FROM x4 WHERE c LIKE '%c%%' ORDER BY id", pre); ty[0] = TY(CT_INT, 0), nty = 1; break;
+            case 6: sb_printf(&s, "SELECT id, %s FROM x4 WHERE c IS NOT NULL ORDER BY id", clen); ty[0] = ty[1] = TY(CT_INT, 0), nty = 2; break;
+            case 7: sb_str(&s, "SELECT id FROM x4 WHERE c IS NOT NULL ORDER BY c, id"); ty[0] = TY(CT_INT, 0), nty = 1; break;
+            case 8: sb_printf(&s, "SELECT id FROM x4 WHERE c <> '%s' ORDER BY id", lit); ty[0] = TY(CT_INT, 0), nty = 1; break;
+            case 9: sb_printf(&s, "SELECT id FROM x4 WHERE c = '%s  ' ORDER BY id", lit); ty[0] = TY(CT_INT, 0), nty = 1; break;
+            case 10: sb_str(&s, "SELECT id, c FROM x4 ORDER BY id"); ty[0] = TY(CT_INT, 0), ty[1] = TY(CT_TXT, 0), nty = 2; break;
+            case 11: sb_printf(&s, "SELECT id, %s FROM x4 WHERE c IS NOT NULL ORDER BY id", olen); ty[0] = ty[1] = TY(CT_INT, 0), nty = 2; break;
+            case 12: sb_str(&s, "SELECT id, c || '|' FROM x4 ORDER BY id"); ty[0] = TY(CT_INT, 0), ty[1] = TY(CT_TXT, 0), nty = 2; break;
+            case 13: sb_str(&s, "SELECT MIN(c), MAX(c), MIN(a), MAX(a) FROM x4"); for (int k = 0; k < 4; k++) ty[k] = TY(CT_TXT, 0); nty = 4; break;
+            default: sb_printf(&s, "SELECT id FROM x4 WHERE c LIKE '%s%%  ' ORDER BY id", lit); ty[0] = TY(CT_INT, 0), nty = 1; break;
+            }
+            snprintf(sql[d], sizeof sql[d], "%s", s.p ? s.p : "");
+            free(s.p);
+            exec_eng(&g_eng[d], sql[d], true, ty, nty, &out[d]);
+        }
+        const res *base = &out[D_IMDB];
+        for (int d = 1; d < ND; d++) {
+            bool asked = g_eng[d].on && (who == 0 || d == D_PG || (who == 1 && (d == D_MA || d == D_MS)) || (who == 2 && d == D_MS));
+            if (!asked) continue;
+            if (who == 0) g_cn_all++;
+            else if (who == 1) g_cn_pad++;
+            else if (who == 2) g_cn_padded++;
+            else g_cn_pg++;
+            const res *o = &out[d];
+            const char *why = base->err != o->err ? "one refused it" : base->err ? NULL : base->n != o->n ? "another number of rows" : NULL;
+            size_t at = 0;
+            for (at = 0; !why && !base->err && at < base->n; at++)
+                if (strcmp(base->rows[at], o->rows[at])) why = "another row";
+            if (!why) continue;
+            g_mismatches++;
+            fprintf(stderr, "MISMATCH seed %u (--charn, query %d), imagedb against %s: %s\n  imagedb: %s\n  %s: %s\n", seed, qn,
+                    DNAME[d], why, sql[D_IMDB], DNAME[d], sql[d]);
+            fprintf(stderr, "  imagedb: %s (%zu rows)\n", base->err ? base->msg : "ok", base->n);
+            if (!base->err) show_rows(base, at ? at - 1 : 0);
+            fprintf(stderr, "  %s: %s (%zu rows)\n", DNAME[d], o->err ? o->msg : "ok", o->n);
+            if (!o->err) show_rows(o, at ? at - 1 : 0);
+            return -1;
+        }
+        if (g_view_audit && !out[D_IMDB].err && view_audit_text(seed, 1000 + qn, sql[D_IMDB], nty)) /* S7b: each answered one */
+            return -1;
+    }
+    return 0;
+}
 
 /* ---- format 2, --keyless: tables without a PRIMARY KEY, then ALTER TABLE ADD PRIMARY KEY, against every engine --------
  * (f2probe, 2026-11-29) imagedb's directory is format 2 (--keyless: imdb_upgrade on each fresh directory, under
@@ -7529,6 +7666,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--interval")) g_iv = true; /* F3f */
         else if (!strcmp(argv[i], "--enum")) g_en = true; /* F3g */
         else if (!strcmp(argv[i], "--keyless")) g_kl = true; /* format 2 (f2probe) */
+        else if (!strcmp(argv[i], "--charn")) g_cn = true; /* format 2, slice 5 */
         else if (!strcmp(argv[i], "--catalog")) g_cat = true; /* E4 */
         else if (!strcmp(argv[i], "--scram")) g_scram = true; /* L */
         else if (!strcmp(argv[i], "--privs")) g_privs = true; /* N1e */
@@ -7544,7 +7682,7 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    if (g_kl) setenv("IMDB_FORMAT2_TESTS", "1", 1); /* format 2 (f2probe): imdb_upgrade behind its tests' switch */
+    if (g_kl || g_cn) setenv("IMDB_FORMAT2_TESTS", "1", 1); /* format 2 (f2probe): imdb_upgrade behind its tests' switch */
     if (g_defaults && g_alter) {
         fprintf(stderr, "oracle: --defaults gives t's CREATE TABLE DEFAULTs, --alter makes t by ALTERs: one of them\n");
         return 2;
@@ -7666,6 +7804,10 @@ int main(int argc, char **argv)
                "engine; ADD PRIMARY KEY asked %lu times, refused by all %lu (a duplicate or a NULL); at most %lu rows; %lu ON CONFLICT DO "
                "NOTHING (imagedb, PostgreSQL, SQLite; their equivalents in MySQL, MariaDB and SQL Server)\n",
                g_kl_compared, g_kl_verdicts, g_kl_refused_all, g_kl_add_tries, g_kl_add_refused, g_kl_rows_max, g_kl_upserts);
+    if (g_cn)
+        printf("oracle: format 2 (--charn): %lu comparisons of CHAR(n) against all five engines (a table x4 a seed), %lu "
+               "against PostgreSQL, MariaDB and SQL Server (PAD SPACE), %lu against PostgreSQL and SQL Server (stored padded), "
+               "%lu against PostgreSQL alone\n", g_cn_all, g_cn_pad, g_cn_padded, g_cn_pg);
     if (g_cat)
         printf("oracle: %lu comparisons of E4's catalog views against PostgreSQL, MySQL, MariaDB and SQL Server (one to three "
                "tables a seed: the tables, each column by place and nullability), %lu against PostgreSQL alone (types, lengths, "

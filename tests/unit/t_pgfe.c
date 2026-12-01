@@ -1190,7 +1190,7 @@ static void t_pgfe_binary(void)
 static void t_pgfe_param_oids(void)
 {
     int bad = 0;
-    for (unsigned t = 0; t <= IMDB_T_ENUM + 1u; t++)
+    for (unsigned t = 0; t <= IMDB_T_LAST + 1u; t++) /* format 2: CHAR (14) a type, 15 the unknown one */
         for (unsigned w = 0; w < 3; w++) {
             uint8_t width = w == 0 ? 0 : w == 1 ? 16 : 32;
             if (t != IMDB_T_INT64 && width) continue;
@@ -1207,7 +1207,8 @@ static void t_pgfe_param_oids(void)
             if (got != eng) bad++, fprintf(stderr, "    type %u width %u: front end %u, engine %u\n", t, width, got, eng);
             uint8_t bt, bw;
             pgfe_oid_type(got, &bt, &bw);
-            if (t != IMDB_T_DECIMAL && (bt != t || bw != width))
+            if (t != IMDB_T_DECIMAL && (bt != (t == IMDB_T_CHAR ? IMDB_T_TEXT : t) || bw != (t == IMDB_T_CHAR ? 1 : width))) /* format 2: a bpchar bound as
+                                                                                                                  * text, a VARCHAR's mark */
                 bad++, fprintf(stderr, "    OID %u read back as type %u width %u\n", got, bt, bw);
         }
     CHECK(bad == 0);

@@ -77,7 +77,8 @@ static void itext(const imdb_cell *cl, char *out, size_t cap)
     case IMDB_T_TIMESTAMPTZ: snprintf(out, cap, "%" PRId64, v->i); break;
     case IMDB_T_BOOL: snprintf(out, cap, "%d", v->i != 0); break;
     case IMDB_T_FLOAT64: snprintf(out, cap, "%.17g", imdb_f64_value(v->i)); break;
-    case IMDB_T_TEXT: snprintf(out, cap, "%.*s", (int)v->len, (const char *)v->s); break;
+    case IMDB_T_TEXT:
+    case IMDB_T_CHAR: snprintf(out, cap, "%.*s", (int)v->len, (const char *)v->s); break; /* format 2: padded */
     case IMDB_T_BYTEA: {
         size_t n = 0;
         for (uint32_t k = 0; k < v->len && n + 3 < cap; k++) n += (size_t)snprintf(out + n, cap - n, "%02x", v->s[k]);
@@ -300,6 +301,14 @@ int main(int argc, char **argv)
     imdb_session_init(&s, db);
     const char *lie = getenv("IMDB_ICECHECK_LIE"); /* its own check: the writer's lie (iceberg.h) must fail it */
     if (lie) imdb_iceberg_set_lie(atoi(lie));
+    setenv("IMDB_FORMAT2_TESTS", "1", 1); /* format 2, slice 5: a table of a CHAR(n) (format 2's type) */
+    if (imdb_upgrade(db, 2, &e)) {
+        fprintf(stderr, "upgrade: %s\n", e.msg);
+        return 2;
+    }
+    unsetenv("IMDB_FORMAT2_TESTS");
+    run("CREATE TABLE ct (id BIGINT PRIMARY KEY, c CHAR(4), n INTEGER)");
+    run("INSERT INTO ct VALUES (1, 'ab', 1), (2, NULL, 2), (3, 'ab\t', 3), (4, 'xyzw', 4), (5, '', 5)");
     run("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
     run("CREATE TABLE t (id BIGINT PRIMARY KEY, sub BIGINT SUBJECT, i INTEGER, sm SMALLINT, b BIGINT, d DECIMAL(10,2), "
         "d9 DECIMAL(9,9), w DECIMAL(38,6), x TEXT, y BYTEA, f DOUBLE PRECISION, o BOOLEAN, dt DATE, tm TIME, ts TIMESTAMP, "
@@ -322,6 +331,7 @@ int main(int argc, char **argv)
     run("CHECKPOINT");
     check(db, "t", "first publication");
     want("idle", "first publication", check(db, "idle", "first publication"), 1);
+    check(db, "ct", "first publication"); /* format 2: CHAR(4), an Iceberg string of the padded values */
     run("UPDATE t SET x = 'one, again', i = 5 WHERE id = 1");
     run("DELETE FROM t WHERE id = 2");
     run("INSERT INTO t (id, sub, nn) VALUES (5, 9, 5), (6, 10, 6)");

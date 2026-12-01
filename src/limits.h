@@ -135,6 +135,8 @@
 #define IMDB_MIN_STATEMENT_MEMORY (1ull << 20) /* SET statement_memory's least (P0 R2): a read statement's workspace */
 #define IMDB_MAX_STATEMENT_MEMORY (16ull << 30) /* and its most; the default is IMDB_MAX_RESULT_BYTES or a budget's quarter */
 #define IMDB_MAX_STATEMENT_ROW_LIMIT (1ull << 62) /* SET statement_row_limit: rows a statement may test (0: none) */
+#define IMDB_MAX_SERIES_ROWS    (1ull << 28) /* D42 #6: one generate_series's rows, counted from its arguments before any
+                                              * is made (a row set held whole: its cells under IMDB_MAX_STATEMENT_MEMORY) */
 #define IMDB_STATS_EXPORT_MAX 16384 /* P1 M1: the stats export's file, whole (a fixed buffer in imdb_db: no allocation) */
 #define IMDB_EVENTS_LINE_MAX 8192  /* P1 M2: one event's line, its strings escaped and cut to fit (a fixed buffer) */
 #define IMDB_EVENTS_CAP (64ull << 20) /* P1 M2: the event log's size before it becomes FILE.1 and a new FILE begins */

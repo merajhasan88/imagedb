@@ -2,7 +2,8 @@
  * point from the catalog: nothing stored, logged or replicated. Each view's columns are PostgreSQL 14's (names, meaning:
  * the subset tools read), its rows in the catalog's order (tables then views by id, a table's columns by place, its
  * constraints the key, its CHECKs, its FOREIGN KEYs, its NOT NULLs), so no result depends on a map's iteration. A table
- * is read in its last shape, AS OF too, as every read of it is.
+ * is read in its last shape, AS OF too, as every read of it is, but its key: format 2's ADD or DROP PRIMARY KEY makes the key
+ * the read point's (f2keys K5: key_s; keyless below an ADD, as the engine's own reads take it).
  *
  * What a role sees (an enforced session that is no superuser), PostgreSQL 14.24's rules for a role that owns nothing,
  * probed live (.work/scratch/e4/PLAN.md): tables and views by any privilege; columns and key_column_usage by SELECT,
@@ -122,6 +123,7 @@ typedef struct ib {
     imdb_err *e;
     const char **names; /* the relations' names at the read point, sorted (key_name's: NULL where none is asked) */
     uint32_t nnames;
+    uint64_t snap; /* f2keys K5: the read point (a key's name and columns there: key_s, imdb_key_stored) */
 } ib;
 
 static int ib_row(ib *b)
@@ -218,7 +220,7 @@ static int names_make(imdb_db *db, uint64_t snap, ib *b)
 {
     uint64_t n = 0;
     for (uint32_t i = 0; i < db->nt; i++)
-        if (table_at(db->t[i], snap)) n += 1 + db->t[i]->nidx;
+        if (table_at(db->t[i], snap)) n += 2 + db->t[i]->nidx; /* f2keys K1: and its key's stored name */
     n += db->nviews + db->nseqs;
     b->names = n ? imdb_alloc_array(n, sizeof *b->names, b->e) : NULL;
     if (n && !b->names) return b->e->code;
@@ -228,6 +230,8 @@ static int names_make(imdb_db *db, uint64_t snap, ib *b)
         if (!table_at(t, snap)) continue;
         b->names[k++] = t->s.name;
         for (uint32_t x = 0; x < t->nidx; x++) b->names[k++] = t->idx[x].d.name;
+        const char *sk = imdb_key_stored(t, snap); /* f2keys K1: a stored key's name (a RENAME onto its default numbered) */
+        if (sk) b->names[k++] = sk;
     }
     for (uint32_t i = 0; i < db->nviews; i++)
         if (view_at(&db->views[i], snap)) b->names[k++] = db->views[i].name;
@@ -247,13 +251,12 @@ static int names_make(imdb_db *db, uint64_t snap, ib *b)
  * no two rows of a view name one constraint or index alike */
 static void key_name(const ib *b, const imdb_table *t, char *out, size_t n)
 {
-    if (imdb_key_since(t) || t->hist.kname0[0]) { /* format 2: a key an ADD PRIMARY KEY made carries its name, and a CREATE's
-                                                 * named one (op 40): PostgreSQL's fixed one */
-        char kn[IMDB_MAX_IDENT + 1];
-        if (imdb_key_name(t, kn)) {
-            snprintf(out, n, "%s", kn);
-            return;
-        }
+    const char *sk = imdb_key_stored(t, b->snap); /* format 2: an ADD PRIMARY KEY's name, a CREATE's named one (op 40), or
+                                               * f2keys K1's choice past a name held: PostgreSQL's fixed one, as the read
+                                               * point had it (f2keys K5); an unnamed CREATE's, the rule below */
+    if (sk) {
+        snprintf(out, n, "%s", sk);
+        return;
     }
     /* the table's name cut so that the whole holds in 63 bytes, PostgreSQL's ChooseRelationName (makeObjectName): t_pkey,
      * then t_pkey1, ... each cut for its own label (f2probe's TASK1 b3: a 63-byte name's had shown 68 bytes) */
@@ -270,6 +273,20 @@ static void key_name(const ib *b, const imdb_table *t, char *out, size_t n)
         for (uint16_t f = 0; !taken && f < t->hist.nfk; f++) taken = !strcmp(t->hist.fk[f].name, out);
         if (!taken) return;
     }
+}
+
+/* f2keys K5: the key as the read point held it: a table whose history holds an ADD or a DROP PRIMARY KEY (format 2's) by its
+ * version there, keyless below an ADD as the engine's own reads take it (imdb_key_since); every other table's key its CREATE's at
+ * every read point (format 1's answers unchanged). Its columns' names those of that version; the columns themselves stay in
+ * their last shape */
+static const imdb_schema *key_s(const ib *b, const imdb_table *t)
+{
+    for (uint32_t k = 0; k < t->hist.nvers; k++)
+        if (t->hist.vers[k].akind == IMDB_ALTER_ADD_PRIMARY_KEY || t->hist.vers[k].akind == IMDB_ALTER_DROP_PRIMARY_KEY) {
+            const imdb_sver *v = imdb_sver_at(t, b->snap);
+            return v ? &v->s : &t->s;
+        }
+    return &t->s;
 }
 
 static void notnull_name(const imdb_table *t, uint16_t pos, char *out, size_t n)
@@ -289,6 +306,7 @@ static void type_names(imdb_db *db, const imdb_column *c, const char **dt, const
     case IMDB_T_TEXT:
         *dt = c->vlen ? "character varying" : "text", *udt = c->vlen ? "varchar" : "text";
         return;
+    case IMDB_T_CHAR: *dt = "character", *udt = "bpchar"; return; /* format 2 */
     case IMDB_T_BOOL: *dt = "boolean", *udt = "bool"; return;
     case IMDB_T_FLOAT64: *dt = "double precision", *udt = "float8"; return;
     case IMDB_T_TIMESTAMP: *dt = "timestamp without time zone", *udt = "timestamp"; return;
@@ -329,7 +347,7 @@ static int v_tables(imdb_db *db, uint64_t snap, const imdb_role *role, ib *b)
 /* a column's numbers: character_maximum_length, numeric_precision, numeric_precision_radix, numeric_scale */
 static void col_numbers(ib *b, const imdb_column *c, bool known)
 {
-    ib_int_or_null(b, c->type == IMDB_T_TEXT && c->vlen, c->vlen);
+    ib_int_or_null(b, (c->type == IMDB_T_TEXT || c->type == IMDB_T_CHAR) && c->vlen, c->vlen); /* format 2: a CHAR's n (a view's: none) */
     bool num = c->type == IMDB_T_INT64 || c->type == IMDB_T_DECIMAL || c->type == IMDB_T_FLOAT64;
     int64_t prec = c->type == IMDB_T_INT64 ? (c->precision ? c->precision : 64) : c->type == IMDB_T_FLOAT64 ? 53 : c->precision;
     ib_int_or_null(b, num && (known || c->type != IMDB_T_DECIMAL), prec);
@@ -408,6 +426,7 @@ static int v_columns(imdb_db *db, uint64_t snap, const imdb_role *role, ib *b)
             col.type = v->def->cols[c].type;
             col.scale = v->def->cols[c].scale;
             col.eid = col.type == IMDB_T_ENUM ? v->def->cols[c].eid : 0;
+            col.vlen = col.type == IMDB_T_CHAR ? v->def->cols[c].eid : 0; /* format 2: a view's CHAR column's n (0: none) */
             if ((rc = ib_row(b))) break;
             ib_str(b, "imagedb"), ib_str(b, "public"), ib_str(b, v->name), ib_str(b, v->def->cols[c].name), ib_int(b, c + 1);
             ib_null(b);
@@ -451,11 +470,16 @@ static int v_table_constraints(imdb_db *db, uint64_t snap, const imdb_role *role
     for (uint32_t i = 0; i < db->nt; i++) {
         const imdb_table *t = db->t[i];
         if (!table_at(t, snap) || !(privs(db, role, IMDB_OBJ_TABLE, t->s.id) & SEE_CONS)) continue;
-        if (t->s.npk) {
+        if (key_s(b, t)->npk) { /* f2keys K5: the read point's */
             key_name(b, t, name, sizeof name);
             if (ib_row(b)) return b->e->code;
             con_head(b, name, t), ib_str(b, "PRIMARY KEY"), ib_str(b, "NO"), ib_str(b, "NO");
         }
+        for (uint32_t k = 0; k < t->nidx; k++) /* f2keys K2: format 2's UNIQUE constraints (a CREATE UNIQUE INDEX's is none) */
+            if (t->idx[k].d.flags & IMDB_INDEX_CONSTRAINT) {
+                if (ib_row(b)) return b->e->code;
+                con_head(b, t->idx[k].d.name, t), ib_str(b, "UNIQUE"), ib_str(b, "NO"), ib_str(b, "NO");
+            }
         for (uint16_t k = 0; k < t->hist.nchk; k++) {
             if (ib_row(b)) return b->e->code;
             con_head(b, t->hist.chk[k].name, t), ib_str(b, "CHECK"), ib_str(b, "NO"), ib_str(b, "NO");
@@ -490,9 +514,17 @@ static int v_key_column_usage(imdb_db *db, uint64_t snap, const imdb_role *role,
         const imdb_table *t = db->t[i];
         if (!table_at(t, snap) || !(privs(db, role, IMDB_OBJ_TABLE, t->s.id) & SEE_COLS)) continue;
         key_name(b, t, name, sizeof name);
-        for (int k = 0; k < t->s.npk; k++) {
+        const imdb_schema *ks = key_s(b, t); /* f2keys K5 */
+        for (int k = 0; k < ks->npk; k++) {
             if (ib_row(b)) return b->e->code;
-            con_head(b, name, t), ib_str(b, t->s.cols[t->s.key[k]].name), ib_int(b, k + 1), ib_null(b);
+            con_head(b, name, t), ib_str(b, ks->cols[ks->key[k]].name), ib_int(b, k + 1), ib_null(b);
+        }
+        for (uint32_t x = 0; x < t->nidx; x++) { /* f2keys K2: a UNIQUE constraint's columns, in its order */
+            const imdb_index_def *d = &t->idx[x].d;
+            for (uint8_t k = 0; (d->flags & IMDB_INDEX_CONSTRAINT) && k < d->ncols; k++) {
+                if (ib_row(b)) return b->e->code;
+                con_head(b, d->name, t), ib_str(b, t->s.cols[d->cols[k]].name), ib_int(b, k + 1), ib_null(b);
+            }
         }
         for (uint16_t f = 0; f < t->hist.nfk; f++) {
             const imdb_fk *fk = &t->hist.fk[f];
@@ -610,16 +642,17 @@ static int v_pg_indexes(imdb_db *db, uint64_t snap, ib *b)
     for (uint32_t i = 0; !rc && i < db->nt; i++) {
         const imdb_table *t = db->t[i];
         if (!table_at(t, snap)) continue;
-        for (int32_t k = t->s.npk ? -1 : 0; !rc && k < (int32_t)t->nidx; k++) { /* -1: the key's */
+        const imdb_schema *ks = key_s(b, t); /* f2keys K5: the read point's key */
+        for (int32_t k = ks->npk ? -1 : 0; !rc && k < (int32_t)t->nidx; k++) { /* -1: the key's */
             const imdb_index_def *x = k >= 0 ? &t->idx[k].d : NULL;
             if (x) snprintf(name, sizeof name, "%s", x->name);
             else key_name(b, t, name, sizeof name);
             d.len = 0;
             imdb_buf_printf(&d, "CREATE %sINDEX %s ON public.%s USING btree (", !x || (x->flags & IMDB_INDEX_UNIQUE) ? "UNIQUE " : "",
                             name, t->s.name);
-            uint8_t n = x ? x->ncols : (uint8_t)t->s.npk;
+            uint8_t n = x ? x->ncols : (uint8_t)ks->npk;
             for (uint8_t c = 0; c < n; c++)
-                imdb_buf_printf(&d, "%s%s", c ? ", " : "", t->s.cols[x ? x->cols[c] : t->s.key[c]].name);
+                imdb_buf_printf(&d, "%s%s", c ? ", " : "", x ? t->s.cols[x->cols[c]].name : ks->cols[ks->key[c]].name);
             imdb_buf_put_str(&d, ")");
             if ((rc = imdb_buf_check(&d, b->e)) || (rc = ib_row(b))) break;
             ib_str(b, "public"), ib_str(b, t->s.name), ib_str(b, name), ib_null(b), ib_text(b, (const char *)d.p, d.len);
@@ -663,6 +696,7 @@ uint32_t imdb_pg_type_oid(const imdb_column *c)
     case IMDB_T_INT64: return c->precision == 16 ? 21u : c->precision == 32 ? 23u : 20u;
     case IMDB_T_DECIMAL: return 1700;
     case IMDB_T_TEXT: return c->vlen ? 1043u : 25u;
+    case IMDB_T_CHAR: return 1042u; /* format 2: bpchar */
     case IMDB_T_BOOL: return 16;
     case IMDB_T_FLOAT64: return 701;
     case IMDB_T_TIMESTAMP: return 1114;
@@ -699,7 +733,8 @@ bool imdb_pg_type_named(const char *name, bool sql_names, imdb_column *c)
              {"timestamp", IMDB_T_TIMESTAMP, 0, 0, false}, {"timestamp without time zone", IMDB_T_TIMESTAMP, 0, 0, true},
              {"timestamptz", IMDB_T_TIMESTAMPTZ, 0, 0, false}, {"timestamp with time zone", IMDB_T_TIMESTAMPTZ, 0, 0, true},
              {"interval", IMDB_T_INTERVAL, 0, 0, false},   {"numeric", IMDB_T_DECIMAL, 0, 0, false},
-             {"decimal", IMDB_T_DECIMAL, 0, 0, true},      {"uuid", IMDB_T_UUID, 0, 0, false}};
+             {"decimal", IMDB_T_DECIMAL, 0, 0, true},      {"uuid", IMDB_T_UUID, 0, 0, false},
+             {"bpchar", IMDB_T_CHAR, 0, 1, false},         {"character", IMDB_T_CHAR, 0, 1, true}}; /* format 2 */
     for (size_t i = 0; i < sizeof k / sizeof *k; i++)
         if (!strcmp(name, k[i].name) && (sql_names || !k[i].alias)) {
             memset(c, 0, sizeof *c);
@@ -761,7 +796,7 @@ static int64_t pg_len(const imdb_column *c)
 
 static int64_t pg_typmod(const imdb_column *c)
 {
-    if (c->type == IMDB_T_TEXT && c->vlen) return (int64_t)c->vlen + 4;
+    if ((c->type == IMDB_T_TEXT || c->type == IMDB_T_CHAR) && c->vlen) return (int64_t)c->vlen + 4; /* format 2: bpchar's n + 4 */
     if (c->type == IMDB_T_DECIMAL && c->precision) return (((int64_t)c->precision << 16) | c->scale) + 4;
     return -1;
 }
@@ -821,10 +856,10 @@ static int v_pg_class(imdb_db *db, uint64_t snap, ib *b)
         if (!table_at(t, snap)) continue;
         /* relnatts: PostgreSQL's counts a dropped column's entry too (attnum's greatest): the positions' count */
         rc = pg_class_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 0), t->s.name, "r", t->hist.nvers ? t->hist.ntcol : t->s.ncols,
-                          t->s.npk || t->nidx);
-        if (!rc && t->s.npk) {
+                          key_s(b, t)->npk || t->nidx); /* f2keys K5: the read point's key */
+        if (!rc && key_s(b, t)->npk) {
             key_name(b, t, name, sizeof name);
-            rc = pg_class_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 1), name, "i", t->s.npk, false);
+            rc = pg_class_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 1), name, "i", key_s(b, t)->npk, false);
         }
         for (uint32_t k = 0; !rc && k < t->nidx; k++)
             rc = pg_class_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 2 + k), t->idx[k].d.name, "i", t->idx[k].d.ncols, false);
@@ -884,6 +919,7 @@ static int v_pg_attribute(imdb_db *db, uint64_t snap, ib *b)
             col.type = v->def->cols[c].type;
             col.scale = v->def->cols[c].scale;
             col.eid = col.type == IMDB_T_ENUM ? v->def->cols[c].eid : 0;
+            col.vlen = col.type == IMDB_T_CHAR ? v->def->cols[c].eid : 0; /* format 2: a view's CHAR column's n (0: none) */
             rc = pg_attr_row(b, imdb_pg_oid(IMDB_PGOID_VIEW, v->id, 0), v->def->cols[c].name, &col, c + 1, false, false, "", "");
         }
     }
@@ -904,7 +940,8 @@ static int v_pg_type(imdb_db *db, uint64_t snap, ib *b)
         int64_t len;
         const char *cat;
     } bt[] = {{16, "bool", 1, "B"},         {17, "bytea", -1, "U"},      {20, "int8", 8, "N"},     {21, "int2", 2, "N"},
-              {23, "int4", 4, "N"},         {25, "text", -1, "S"},       {701, "float8", 8, "N"},  {1043, "varchar", -1, "S"},
+              {23, "int4", 4, "N"},         {25, "text", -1, "S"},       {701, "float8", 8, "N"},  {1042, "bpchar", -1, "S"}, /* format 2 */
+              {1043, "varchar", -1, "S"},
               {1082, "date", 4, "D"},       {1083, "time", 8, "D"},      {1114, "timestamp", 8, "D"},
               {1184, "timestamptz", 8, "D"}, {1186, "interval", 16, "T"}, {1700, "numeric", -1, "N"}, {2950, "uuid", 16, "U"}};
     for (size_t i = 0; i < sizeof bt / sizeof *bt; i++) {
@@ -982,7 +1019,7 @@ int imdb_info_build(imdb_db *db, int which, uint64_t snap, const struct imdb_rol
     }
     if (!rows) return IMDB_OK;
     g_builds++;
-    ib b = {.r = r, .e = e};
+    ib b = {.r = r, .e = e, .snap = snap};
     int rc;
     if ((which == IMDB_INFO_TABLE_CONSTRAINTS || which == IMDB_INFO_KEY_COLUMN_USAGE || which == IMDB_INFO_REFERENTIAL_CONSTRAINTS ||
          which == IMDB_INFO_PG_INDEXES || which == IMDB_INFO_PG_CLASS) &&

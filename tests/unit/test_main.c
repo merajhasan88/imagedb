@@ -148,6 +148,8 @@ int main(int argc, char **argv)
         {"pgsyn", pgsyn_tests, &pgsyn_ntests}, /* s97: PostgreSQL's syntax its clients send */
         {"format2", format2_tests, &format2_ntests}, /* format 2: the step (docs/format-2-step.md) */
         {"keyless", keyless_tests, &keyless_ntests}, /* format 2, slice 2: keyless tables */
+        {"charn", charn_tests, &charn_ntests}, /* format 2, slice 5: CHAR(n) */
+        {"srf", srf_tests, &srf_ntests}, /* D42 #6: generate_series in FROM */
         {"describe", describe_tests, &describe_ntests}, /* N2a: imdb_describe */
         {"pgfe", pgfe_tests, &pgfe_ntests}, /* N2a slice 1: PostgreSQL's protocol 3.0 */
         {"pq", pq_tests, &pq_ntests},          /* F5: the canonical Parquet subset's codec */

@@ -131,8 +131,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (ab_bind((const char *)data, size, lookup, NULL, &r, err, sizeof err)) return 0;
     if (r.ncols < 1 || r.ncols > AB_MAX_COLS || r.ndeps > AB_MAX_DEPS) abort();
     for (uint16_t c = 0; c < r.ncols; c++)
-        if (r.cols[c].type < 1 || r.cols[c].type > 13 || (r.cols[c].type == 2 ? r.cols[c].scale > 38 : r.cols[c].scale != 0) ||
-            (r.cols[c].type == 13 ? r.cols[c].eid < 1 || r.cols[c].eid > 2 : r.cols[c].eid != 0)) /* F3f: INTERVAL; F3g: an ENUM's id */
+        if (r.cols[c].type < 1 || r.cols[c].type > 14 || (r.cols[c].type == 2 ? r.cols[c].scale > 38 : r.cols[c].scale != 0) ||
+            (r.cols[c].type == 13 ? r.cols[c].eid < 1 || r.cols[c].eid > 2 : r.cols[c].type != 14 && r.cols[c].eid != 0)) /* F3f: INTERVAL; F3g: an ENUM's id; format 2: a CHAR's n (a CAST's) */
             abort();
     for (uint16_t k = 0; k < r.ndeps; k++) {
         if (r.dep_kind[k] < 1 || r.dep_kind[k] > 3 || (r.dep_kind[k] == 3 ? r.dep_id[k] < 1 || r.dep_id[k] > 2 : r.dep_id[k] > 1)) abort();

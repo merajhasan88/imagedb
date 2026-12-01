@@ -31,7 +31,8 @@
 #include "abind.h"
 
 enum { T_INT64 = 1, T_DECIMAL = 2, T_TEXT = 3, T_BOOL = 4, T_TIMESTAMP = 5, T_FLOAT64 = 6, T_TIMESTAMPTZ = 7, T_DATE = 8, T_TIME = 9,
-       T_UUID = 10, T_BYTEA = 11, T_INTERVAL = 12, T_ENUM = 13 }; /* F3d; F3f; F3g: a label's ordinal, its type's id beside */
+       T_UUID = 10, T_BYTEA = 11, T_INTERVAL = 12, T_ENUM = 13, T_CHAR = 14 }; /* F3d; F3f; F3g: a label's ordinal, its type's id
+                                                                       * beside; format 2: CHAR(n), its n the run's rule */
 enum { DEP_TABLE = 1, DEP_VIEW = 2, DEP_TYPE = 3 }; /* F3g: a CAST's ENUM type */
 
 #define MAX_IDENT 63
@@ -88,6 +89,7 @@ typedef struct xn {
     uint8_t op, h, lit, cmp, fn, agg, wf, subk, ctype, cscale, nargs, sub, win;
     bool neg, dist;
     uint16_t l, r, x3;
+    uint16_t cn;         /* format 2: a CAST to CHAR(n)'s n */
     uint32_t off, len;   /* a literal's token; a column's name token */
     uint32_t qoff, qlen; /* a column's qualifier token (qlen 0: none) */
 } xn;
@@ -586,9 +588,10 @@ static int case_expr(ab *b, uint16_t *out, unsigned d) /* CASE eaten */
     return third(b, *out, els);
 }
 
-static int col_type(ab *b, uint8_t *type, uint8_t *scale) /* a CAST's type, as a column's */
+static int col_type(ab *b, uint8_t *type, uint8_t *scale, uint16_t *cn) /* a CAST's type, as a column's (format 2: a CHAR's n) */
 {
     *scale = 0;
+    *cn = 0;
     if (kw(b, "int64") || kw(b, "bigint") || kw(b, "int8") || kw(b, "int") || kw(b, "integer") || kw(b, "int4") ||
         kw(b, "smallint") || kw(b, "int2"))
         *type = T_INT64; /* F3a: every width an INT64 value (a CAST's range is the run's, not the type's) */
@@ -601,6 +604,24 @@ static int col_type(ab *b, uint8_t *type, uint8_t *scale) /* a CAST's type, as a
                 return fail(b, "VARCHAR(n) needs 1 <= n <= 65535");
             b->i++;
             if (expect(b, K_RP, ")")) return -1;
+        }
+    }
+    else if (kwat(b, b->i, "character") ||
+             ((kwat(b, b->i, "char") || kwat(b, b->i, "bpchar")) && b->t[b->i + 1].k == K_LP)) { /* format 2: CHAR(n), as the
+                                                                * engine: a bare char or bpchar an ENUM type's name, as format 1's */
+        bool bp = kwat(b, b->i, "bpchar");
+        b->i++;
+        *type = T_CHAR;
+        *cn = 1; /* CHAR alone: CHAR(1) */
+        if (tok(b, K_LP)) {
+            const tk *t = &b->t[b->i];
+            if (t->k != K_INT || t->len > 5 || atoi(b->s + t->off) < 1 || atoi(b->s + t->off) > 65535)
+                return fail(b, "CHAR(n) needs 1 <= n <= 65535");
+            *cn = (uint16_t)atoi(b->s + t->off);
+            b->i++;
+            if (expect(b, K_RP, ")")) return -1;
+        } else if (bp) {
+            return fail(b, "BPCHAR without a length is not supported");
         }
     }
     else if (kw(b, "bool") || kw(b, "boolean")) *type = T_BOOL;
@@ -662,13 +683,15 @@ static int cast_expr(ab *b, uint16_t *out, unsigned d) /* CAST eaten */
 {
     uint16_t a;
     uint8_t t = 0, s = 0; /* set by col_type on its every success */
+    uint16_t cn = 0;      /* format 2: a CHAR's n */
     uint32_t tat = 0; /* F3g: the type's name token, an ENUM's */
-    if (expect(b, K_LP, "(") || bexpr(b, &a, d + 1) || expect_kw(b, "as") || ((tat = b->i), col_type(b, &t, &s)) ||
+    if (expect(b, K_LP, "(") || bexpr(b, &a, d + 1) || expect_kw(b, "as") || ((tat = b->i), col_type(b, &t, &s, &cn)) ||
         expect(b, K_RP, ")") || nnew(b, X_CAST, a, 0, out))
         return -1;
     X(*out)->ctype = t;
     X(*out)->cscale = s;
     if (t == T_ENUM) X(*out)->off = b->t[tat].off, X(*out)->len = b->t[tat].len; /* F3g: resolved at binding (cast_type) */
+    X(*out)->cn = cn; /* format 2: CAST to CHAR(n): its n (a view column's, op 20) */
     return 0;
 }
 
@@ -1441,7 +1464,7 @@ static const char *tname(uint8_t t)
 {
     static const char *const N[] = {"NULL", "INT64", "DECIMAL", "TEXT", "BOOL", "TIMESTAMP", "FLOAT64", "TIMESTAMPTZ", "DATE", "TIME",
                                     "UUID", "BYTEA", "INTERVAL"};
-    return t <= T_INTERVAL ? N[t] : t == T_ENUM ? "ENUM" : "?";
+    return t <= T_INTERVAL ? N[t] : t == T_ENUM ? "ENUM" : t == T_CHAR ? "CHAR" : "?";
 }
 
 static int dep_note(ab *b, uint8_t kind, uint32_t id)
@@ -1719,6 +1742,7 @@ static int unify(ab *b, ty *acc, ty v, const char *what)
     if (acc->t == v.t && v.t == T_ENUM && acc->e != v.e) return fail(b, "%s two ENUM types: values are not converted", what); /* F3g */
     if (acc->t == v.t) {
         if (v.t == T_DECIMAL && v.s > acc->s) acc->s = v.s;
+        if (v.t == T_CHAR && v.e != acc->e) acc->e = 0; /* format 2: CHARs of other n: a CHAR of none */
         return 0;
     }
     if ((acc->t == T_INT64 && v.t == T_DECIMAL) || (acc->t == T_DECIMAL && v.t == T_INT64)) {
@@ -1739,14 +1763,16 @@ static int unify_all(ab *b, const scope *sc, const uint16_t *v, unsigned n, cons
     for (unsigned i = 0; i < n; i++) {
         if (type_of(b, sc, v[i], true, &t[i])) return -1;
         if (t[i].t == T_TIMESTAMP || t[i].t == T_TIMESTAMPTZ || t[i].t == T_DATE || t[i].t == T_TIME || t[i].t == T_UUID ||
-            t[i].t == T_BYTEA || t[i].t == T_INTERVAL || t[i].t == T_ENUM) /* F3f: a string literal beside an INTERVAL is one; F3g: an ENUM's label */
+            t[i].t == T_BYTEA || t[i].t == T_INTERVAL || t[i].t == T_ENUM || t[i].t == T_CHAR) /* F3f: a string literal beside an INTERVAL is one; F3g: an ENUM's label; format 2: a CHAR's string */
             ts = t[i].t, tse = t[i].e; /* F3b; F3d: a string literal beside a UUID or a BYTEA is one, as the engine's is_ts */
     }
     *out = (ty){0, 0, 0};
     for (unsigned i = 0; i < n; i++) {
-        ty x = ts && str_lit(sc->q, v[i]) ? (ty){ts, 0, tse} : t[i];
+        ty x = ts && str_lit(sc->q, v[i]) ? (ty){ts, 0, ts == T_CHAR ? 0 : tse} : t[i]; /* format 2: a CHAR literal no n */
         if (unify(b, out, x, what)) return -1;
     }
+    for (unsigned i = 0; out->t == T_CHAR && i < n; i++) /* format 2: a NULL among CHARs: no n (PostgreSQL's typmod -1) */
+        if (!t[i].t) out->e = 0;
     return out->t ? 0 : fail(b, "%s NULL alone has no type", what);
 }
 
@@ -1768,6 +1794,8 @@ static int fn_type(ab *b, const scope *sc, const xn *x, ty *out)
     if (x->fn == F_CONCAT && n == 2) /* F3d: a string literal beside a BYTEA is one, as the engine binds it */
         for (unsigned i = 0; i < 2; i++)
             if (a[1 - i].t == T_BYTEA && str_lit(q, v[i])) a[i] = (ty){T_BYTEA, 0, 0};
+    for (unsigned i = 0; x->fn != F_OCTET_LENGTH && x->fn != F_NULLIF && i < n; i++) /* format 2: a CHAR is its text to a function */
+        if (a[i].t == T_CHAR) a[i] = (ty){T_TEXT, 0, 0};
     *out = (ty){0, 0, 0};
     switch (x->fn) {
     case F_NOW: /* F2a: the clock's types; their values are a run's, never a bind's */
@@ -1817,7 +1845,7 @@ static int fn_type(ab *b, const scope *sc, const xn *x, ty *out)
         return 0;
     case F_OCTET_LENGTH: /* F3d */
         if (fn_args(b, n, 1, 1)) return -1;
-        if (a[0].t != T_TEXT && a[0].t != T_BYTEA) return fail(b, "OCTET_LENGTH takes a TEXT or a BYTEA");
+        if (a[0].t != T_TEXT && a[0].t != T_BYTEA && a[0].t != T_CHAR) return fail(b, "OCTET_LENGTH takes a TEXT or a BYTEA"); /* format 2 */
         *out = (ty){T_INT64, 0, 0};
         return 0;
     case F_REPLACE:
@@ -1915,9 +1943,10 @@ static int cast_type(ab *b, const scope *sc, const xn *x, ty *out)
     bool to_num = num(x->ctype);
     bool fts = a.t == T_TIMESTAMP || a.t == T_TIMESTAMPTZ, tts = x->ctype == T_TIMESTAMP || x->ctype == T_TIMESTAMPTZ;
     bool ts2 = (fts && (tts || x->ctype == T_DATE || x->ctype == T_TIME)) || (a.t == T_DATE && tts); /* P2; F3b: the engine's dt_cast_ok */
-    if (a.t && a.t != T_TEXT && x->ctype != T_TEXT && a.t != x->ctype && !(num(a.t) && to_num) && !ts2)
+    bool str = a.t == T_TEXT || a.t == T_CHAR || x->ctype == T_TEXT || x->ctype == T_CHAR; /* format 2: CHAR as TEXT */
+    if (a.t && !str && a.t != x->ctype && !(num(a.t) && to_num) && !ts2)
         return fail(b, "CAST of %s to %s is not defined", tname(a.t), tname(x->ctype));
-    *out = (ty){x->ctype, x->ctype == T_DECIMAL ? x->cscale : 0, 0};
+    *out = (ty){x->ctype, x->ctype == T_DECIMAL ? x->cscale : 0, x->ctype == T_CHAR ? x->cn : 0}; /* format 2: n */
     return 0;
 }
 
@@ -1934,6 +1963,7 @@ static int agg_type(ab *b, const scope *sc, uint8_t agg, uint16_t arg, ty *out)
     if ((agg == A_SUM || agg == A_AVG) && !num(a.t) && !(agg == A_SUM && a.t == T_INTERVAL)) /* F3f: SUM of an INTERVAL */
         return fail(b, "SUM and AVG need an INT64, DECIMAL or FLOAT64 value");
     *out = a;
+    if (a.t == T_CHAR) out->e = 0; /* format 2: MIN or MAX of a CHAR: no n */
     if (agg == A_AVG && a.t != T_FLOAT64) {
         unsigned s = (a.t == T_DECIMAL ? a.s : 0u) + 6u;
         if (s > MAX_SCALE) return fail(b, "AVG of a DECIMAL past %u decimal places", MAX_SCALE - 6);
@@ -1966,6 +1996,7 @@ static int win_type(ab *b, const scope *sc, const xn *x, ty *out)
         if (x->x3 && (type_of(b, sc, x->x3, true, &d) || unify(b, &v, d, "LAG's and LEAD's value and default are")))
             return -1;
         *out = v.t ? v : (ty){T_TEXT, 0, 0};
+        if (out->t == T_CHAR) out->e = 0; /* format 2: a window's CHAR no n (PostgreSQL's) */
         return 0;
     }
     case W_AGG: return agg_type(b, sc, x->agg, x->l, out);
@@ -2170,7 +2201,7 @@ static int bind_core(ab *b, const aq *q, const scope *up, int mode, ab_col *out,
             item_name(b, q, it, out[i].name);
             out[i].type = t.t;
             out[i].scale = t.t == T_DECIMAL ? t.s : 0;
-            out[i].eid = t.t == T_ENUM ? t.e : 0; /* F3g */
+            out[i].eid = t.t == T_ENUM ? t.e : t.t == T_CHAR && it->shape != 2 ? t.e : 0; /* F3g; format 2: a CHAR's n (an aggregate's none) */
         }
         if (!rc) *nout = q->nitems;
     } else if (!rc) {
@@ -2210,7 +2241,7 @@ static int bind_query(ab *b, const aq *q, const scope *up, int mode, ab_col *out
                 if (!(rc = unify(b, &t, (ty){c[k].type, c[k].scale, c[k].eid}, "a set operation's column is"))) {
                     acc[k].type = t.t;
                     acc[k].scale = t.t == T_DECIMAL ? t.s : 0;
-                    acc[k].eid = t.t == T_ENUM ? t.e : 0; /* F3g */
+                    acc[k].eid = t.t == T_ENUM || t.t == T_CHAR ? t.e : 0; /* F3g; format 2: a CHAR's n */
                 }
             }
         }
@@ -2782,6 +2813,7 @@ static int ck_bind(ck *x, uint16_t k, bool null_ok)
                 if (d->t == T_UUID || d->t == T_BYTEA) return fail(x->b, "a CHECK reads no UUID or BYTEA value yet"); /* F3d */
                 if (d->t == T_INTERVAL) return fail(x->b, "a CHECK reads no INTERVAL value yet"); /* F3f */
                 if (d->t == T_ENUM) return fail(x->b, "a CHECK reads no ENUM value yet"); /* F3g: deferred.md D27 */
+                if (d->t == T_CHAR) return fail(x->b, "a CHECK reads no CHAR(n) value yet"); /* format 2: the engine's rule */
                 return 0;
             }
         return fail(x->b, "no column %s in its table", nm);

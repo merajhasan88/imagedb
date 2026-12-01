@@ -16,8 +16,11 @@ static const struct {
     {IMDB_T_TIMESTAMPTZ, IMDBW_T_TIMESTAMPTZ}, {IMDB_T_DATE, IMDBW_T_DATE},         {IMDB_T_TIME, IMDBW_T_TIME},
     {IMDB_T_UUID, IMDBW_T_UUID},         {IMDB_T_BYTEA, IMDBW_T_BYTEA},             {IMDB_T_INTERVAL, IMDBW_T_INTERVAL},
     {IMDB_T_ENUM, IMDBW_T_ENUM},
+    {IMDB_T_CHAR, IMDBW_T_TEXT}, /* format 2, slice 5: a CHAR(n) goes as a TEXT of VARCHAR length n, its padded value (no
+                                  * wire type of its own yet: imdbw_engine_type_of finds TEXT's row first) */
 };
-_Static_assert(sizeof kTypes / sizeof *kTypes == (int)IMDB_T_LAST && (int)IMDBW_T_LAST == (int)IMDB_T_LAST, "every type, both ways");
+_Static_assert(sizeof kTypes / sizeof *kTypes == (int)IMDB_T_LAST && (int)IMDBW_T_LAST + 1 == (int)IMDB_T_LAST,
+               "every type, both ways (format 2: CHAR the engine's alone)");
 
 uint8_t imdbw_type_of_engine(uint8_t t)
 {
@@ -110,6 +113,7 @@ int imdbw_value_of(const imdb_result *r, uint64_t row, uint16_t col, const imdbw
             break;
         }
         case IMDB_T_TEXT:
+        case IMDB_T_CHAR: /* format 2: its padded bytes */
         case IMDB_T_BYTEA:
         case IMDB_T_UUID:
             v->s = cl->v.s;

@@ -44,6 +44,7 @@ static char g_sock[200];
 static uint64_t g_ckpt; /* the next serve's size-triggered CHECKPOINT (0: the default) */
 static int g_sync;      /* the next serve's sync (0: none) */
 static bool g_nomem;    /* 2c: the next serve's database without a memory budget (superusers alone log in); else 2 GiB */
+static bool g_f2;        /* format 2, slice 5: the next serve's database stepped to format 2 (IMDB_FORMAT2_TESTS for the step) */
 static const char *g_events; /* 2b-2b: the next serve's event log (NULL: none) */
 static const char *g_stats;  /* the counters' export: the next serve's --stats file (NULL: none) */
 static int64_t g_blocks; /* the wire's live blocks before the server: the same after it and every client are gone */
@@ -97,6 +98,13 @@ static imdb_db *serve(imdbs **s, const imdbs_opts *extra)
     g_nomem = false;
     imdb_db *db = NULL;
     if (imdb_open(dbdir, &o, &db, &e)) return NULL;
+    if (g_f2) { /* format 2, slice 5 */
+        g_f2 = false;
+        setenv("IMDB_FORMAT2_TESTS", "1", 1);
+        int up = imdb_upgrade(db, 2, &e);
+        unsetenv("IMDB_FORMAT2_TESTS");
+        if (up) return NULL;
+    }
     static const char *const roles[] = {"CREATE ROLE admin LOGIN SUPERUSER PASSWORD 'pw-admin'",
                                         "CREATE ROLE nologin SUPERUSER PASSWORD 'pw'",
                                         "CREATE ROLE plain LOGIN PASSWORD 'pw'",
@@ -7568,6 +7576,56 @@ static void t_server_pg_errors(void)
     unserve(db, s);
 }
 
+/* format 2, slice 5: a parameter the client declares, through Parse, Bind and Execute, beside a CHAR(5) column (a format-2
+ * copy) and beside a VARCHAR(5) column (format 1 and 2): varchar (1043, pgjdbc's String) and bpchar (1042) beside the
+ * CHAR compared as a bpchar (stripped), text (25) as text; beside the VARCHAR, each as text (PostgreSQL 14's answers,
+ * pg/c2j.out and c2m.out, but its bpchar there: c2m.out's m5 answers 1, 2, imagedb none, a difference recorded) */
+static void t_server_pg_charn(void)
+{
+    for (int f2 = 0; f2 < 2; f2++) {
+        imdbs *s = NULL;
+        g_f2 = f2;
+        imdb_db *db = serve_pg(&s, NULL);
+        CHECK(db);
+        if (!db) return;
+        pgc c;
+        char err[300], code[8];
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+        if (f2) {
+            PGQ(&c, "CREATE TABLE pcn (id INT64 PRIMARY KEY, x CHAR(5), v VARCHAR(5))", "C[CREATE TABLE] Z[I]");
+            PGQ(&c, "INSERT INTO pcn VALUES (1, 'ab', 'ab'), (2, 'ab', 'ab   ')", "C[INSERT 0 2] Z[I]");
+        } else {
+            PGQ(&c, "CREATE TABLE pcn (id INT64 PRIMARY KEY, v VARCHAR(5))", "C[CREATE TABLE] Z[I]");
+            PGQ(&c, "INSERT INTO pcn VALUES (1, 'ab'), (2, 'ab   ')", "C[INSERT 0 2] Z[I]");
+        }
+        static const uint32_t oid[3] = {1043, 1042, 25};
+        const char *ab2[1] = {"ab  "}, *ab3[1] = {"ab   "};
+        for (int k = 0; k < 3; k++) {
+            char nm[16];
+            if (f2) {
+                snprintf(nm, sizeof nm, "x%d", k);
+                px_parse(c.fd, nm, "SELECT id FROM pcn WHERE x = $1 ORDER BY id", 1, &oid[k]);
+                px_bind(c.fd, "", nm, 1, ab2, 0, 0);
+                px_exec(c.fd, "", 0);
+                pg_send(c.fd, 'S', NULL, 0);
+                PGQ(&c, NULL, k < 2 ? "1 2 D[1] D[2] C[SELECT 2] Z[I]" : "1 2 C[SELECT 0] Z[I]"); /* c2j.out, c2m.out m1-m3 */
+            }
+            snprintf(nm, sizeof nm, "v%d", k);
+            px_parse(c.fd, nm, "SELECT id FROM pcn WHERE v = $1 ORDER BY id", 1, &oid[k]);
+            px_bind(c.fd, "", nm, 1, ab2, 0, 0);
+            px_exec(c.fd, "", 0);
+            pg_send(c.fd, 'S', NULL, 0);
+            PGQ(&c, NULL, "1 2 C[SELECT 0] Z[I]"); /* m4, m6: none (m5, bpchar: PostgreSQL 1, 2; imagedb none) */
+            px_bind(c.fd, "", nm, 1, ab3, 0, 0);
+            px_exec(c.fd, "", 0);
+            pg_send(c.fd, 'S', NULL, 0);
+            PGQ(&c, NULL, "2 D[2] C[SELECT 1] Z[I]"); /* m4, m6 with 'ab   ': row 2 */
+        }
+        close(c.fd);
+        unserve(db, s);
+    }
+}
+
 static void t_server_pg_declared(void)
 {
     imdbs *s = NULL;
@@ -8958,6 +9016,7 @@ const test_case server_tests[] = {
     {"server_pg_tz", t_server_pg_tz},
     {"server_pg_tz_paths", t_server_pg_tz_paths},
     {"server_pg_declared", t_server_pg_declared},
+    {"server_pg_charn", t_server_pg_charn}, /* format 2, slice 5 */
     {"server_pg_cached_plan", t_server_pg_cached_plan},
     {"server_pg_explain_ext", t_server_pg_explain_ext},
     {"server_pg_errors", t_server_pg_errors},

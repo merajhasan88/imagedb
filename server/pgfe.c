@@ -1258,7 +1258,9 @@ void pgfe_oid_type(uint32_t oid, uint8_t *type, uint8_t *width)
     case 20: *type = IMDB_T_INT64; break;
     case 21: *type = IMDB_T_INT64, *width = 16; break;
     case 23: *type = IMDB_T_INT64, *width = 32; break;
-    case 25: case 1043: *type = IMDB_T_TEXT; break;
+    case 25: *type = IMDB_T_TEXT; break;
+    case 1042: case 1043: *type = IMDB_T_TEXT, *width = 1; break; /* format 2: a declared bpchar or varchar bound as its text, a VARCHAR's
+                                                                * mark (beside a CHAR a CHAR: PostgreSQL's p(varchar)) */
     case 700: case 701: *type = IMDB_T_FLOAT64; break;
     case 16: *type = IMDB_T_BOOL; break;
     case 1114: *type = IMDB_T_TIMESTAMP; break;

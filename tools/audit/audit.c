@@ -60,12 +60,12 @@
 #define RETAIN_MAX_US (36525ull * 24 * 3600 * 1000000) /* ... to a century, or all ones (FOREVER) */
 
 enum { T_INT64 = 1, T_DECIMAL = 2, T_TEXT = 3, T_BOOL = 4, T_TIMESTAMP = 5, T_FLOAT64 = 6, T_TIMESTAMPTZ = 7, T_DATE = 8, T_TIME = 9,
-       T_UUID = 10, T_BYTEA = 11, T_INTERVAL = 12, T_ENUM = 13 }; /* F3d: UUID 16 bytes, BYTEA any bytes: byte strings as TEXT is
+       T_UUID = 10, T_BYTEA = 11, T_INTERVAL = 12, T_ENUM = 13, T_CHAR = 14 }; /* F3d: UUID 16 bytes, BYTEA any bytes: byte strings as TEXT is
                                                        * (bytes_t); F3f: INTERVAL, months, days, microseconds (16 bytes);
                                                        * F3g: ENUM, a label's ordinal (4 bytes), its type's id the column's */
 #define UUID_LEN 16
-static bool bytes_t(uint8_t t) { return t == T_TEXT || t == T_UUID || t == T_BYTEA; }
-#define T_LAST T_ENUM /* P2: TIMESTAMPTZ an instant (UTC microseconds), its zone only how a session shows it; F3b: DATE (days since
+static bool bytes_t(uint8_t t) { return t == T_TEXT || t == T_UUID || t == T_BYTEA || t == T_CHAR; } /* format 2: CHAR(n), padded */
+#define T_LAST T_CHAR /* format 2, slice 5: CHAR(n), n in the column's two length bytes, a value padded to n characters; P2: TIMESTAMPTZ an instant (UTC microseconds), its zone only how a session shows it; F3b: DATE (days since
                       * 1970-01-01, 0001-01-01 to 9999-12-31) and TIME (microseconds since midnight, below a day) */
 #define MAX_ENUMS 4096u      /* F3g: ENUM types, dropped ones counted (ids 1 to it) */
 #define MAX_ENUM_LABELS 1024u /* a type's labels */
@@ -343,9 +343,10 @@ static aviewdef *decode_viewdef(rd *r)
         const uint8_t *c = rd_bytes(r, cl);
         uint8_t type = rd_u8(r), scale = 0;
         uint16_t eid = 0;
-        if (type == T_ENUM) eid = rd_u16(r); /* F3g: its type's id where another type logs its scale */
+        if (type == T_ENUM || type == T_CHAR) eid = rd_u16(r); /* F3g: its type's id where another type logs its scale; format 2: a CHAR's n */
         else scale = rd_u8(r);
-        if (r->bad || !ident_ok(c, cl) || type < T_INT64 || type > T_LAST || (type == T_DECIMAL ? scale > 38 : scale != 0) || /* F3e */
+        if (r->bad || !ident_ok(c, cl) || type < T_INT64 || type > T_LAST || /* format 2: a CHAR in a format-2 container alone */
+            (type == T_DECIMAL ? scale > 38 : scale != 0) || /* F3e */
             (type == T_ENUM && (eid < 1 || eid > MAX_ENUMS))) /* F3g */
             goto bad;
         memcpy(cn[i], c, cl);
@@ -442,7 +443,7 @@ static int decode_schema(rd *r, schema *s, int format) /* format 2 (a log versio
         c->prec = rd_u8(r);
         c->scale = rd_u8(r);
         c->flags = rd_u8(r);
-        if (c->type == T_TEXT) { /* F3c: the two bytes a VARCHAR's length */
+        if (c->type == T_TEXT || c->type == T_CHAR) { /* F3c: the two bytes a VARCHAR's length (format 2: a CHAR's n) */
             c->vlen = (uint16_t)(c->prec | c->scale << 8);
             c->prec = c->scale = 0;
         }
@@ -452,6 +453,8 @@ static int decode_schema(rd *r, schema *s, int format) /* format 2 (a log versio
             if (c->eid < 1 || c->eid > MAX_ENUMS) return fail("schema: an ENUM column of no type id");
         }
         if (r->bad) return fail("schema: truncated");
+        if (c->type == T_CHAR && (format < 2 || c->vlen < 1)) /* format 2, slice 5: a format-2 container's, n at least 1 */
+            return fail("schema: a CHAR(n) column outside format 2, or of no length");
         if (c->type < T_INT64 || c->type > T_LAST || (c->flags & ~(F_PK | F_SUBJECT | F_NULLABLE)) ||
             ((c->flags & F_NULLABLE) && (c->flags & (F_PK | F_SUBJECT))))
             return fail("schema: bad column type or flags");
@@ -504,7 +507,7 @@ static bool fix16(const col *c) { return dwide(c) || c->type == T_INTERVAL; }
  * a u32 length and its bytes */
 static uint32_t fixed_width(const col *c)
 {
-    if (c->type == T_TEXT || c->type == T_BYTEA) return 0;
+    if (c->type == T_TEXT || c->type == T_BYTEA || c->type == T_CHAR) return 0; /* format 2: a CHAR as a TEXT */
     if (c->type == T_UUID || fix16(c)) return 16;
     if (c->type == T_BOOL) return 1;
     if (c->type == T_ENUM) return 4; /* F3g: its ordinal, u32 */
@@ -559,12 +562,17 @@ static int check_value(const col *c, const val *v)
     if (c->type == T_TIME && (v->i < 0 || v->i > TIME_MAX)) return fail("TIME out of range in column %s", c->name);
     if (c->type == T_BOOL && v->i != 0 && v->i != 1) return fail("bad BOOL in column %s", c->name);
     if (c->type == T_FLOAT64 && !float_key_ok(v->i)) return fail("not a finite FLOAT64 in column %s", c->name);
-    if (c->type == T_TEXT && (v->len > MAX_TEXT || (v->len && !utf8_ok(v->s, v->len))))
+    if ((c->type == T_TEXT || c->type == T_CHAR) && (v->len > MAX_TEXT || (v->len && !utf8_ok(v->s, v->len)))) /* format 2: a CHAR's too */
         return fail("invalid TEXT in column %s", c->name);
     if (c->type == T_UUID && (v->len != UUID_LEN || !v->s)) return fail("a UUID not of 16 bytes in column %s", c->name); /* F3d */
     if (c->type == T_BYTEA && v->len > MAX_TEXT) return fail("BYTEA too long in column %s", c->name);
     if (c->type == T_INTERVAL && v->wide) return fail("not an INTERVAL value in column %s", c->name); /* F3f: every triple */
     if (c->type != T_INTERVAL && (v->mon || v->day)) return fail("a value with an INTERVAL's fields in column %s", c->name);
+    if (c->type == T_CHAR) { /* format 2: padded to exactly n characters, the one encoding */
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < v->len; i++) k += (v->s[i] & 0xC0) != 0x80;
+        if (k != c->vlen) return fail("a value not padded to CHAR(%u)'s characters in column %s", c->vlen, c->name);
+    }
     if (c->type == T_TEXT && c->vlen) { /* F3c: VARCHAR(n) counts characters */
         uint32_t k = 0;
         for (uint32_t i = 0; i < v->len; i++) k += (v->s[i] & 0xC0) != 0x80;
@@ -589,7 +597,7 @@ static int decode_row(const schema *s, const uint8_t *row, size_t n, val *out)
             if (v->null) continue;
         }
         uint8_t t = s->c[i].type;
-        if (t == T_TEXT || t == T_BYTEA) {
+        if (t == T_TEXT || t == T_BYTEA || t == T_CHAR) { /* format 2: a CHAR as a TEXT */
             v->len = rd_u32(&r);
             if (v->len > MAX_TEXT) return fail("row: TEXT or BYTEA too long");
             v->s = rd_bytes(&r, v->len);
@@ -639,7 +647,7 @@ static size_t encode_row(const schema *s, const val *v, uint8_t **buf, size_t *c
     p += (nn + 7) / 8;
     for (int i = 0; i < s->ncols; i++) {
         if (v[i].null) continue;
-        if (s->c[i].type == T_TEXT || s->c[i].type == T_BYTEA) {
+        if (s->c[i].type == T_TEXT || s->c[i].type == T_BYTEA || s->c[i].type == T_CHAR) { /* format 2 */
             put32(p, v[i].len);
             if (v[i].len) memcpy(p + 4, v[i].s, v[i].len);
             p += 4 + v[i].len;
@@ -1597,7 +1605,7 @@ static int alter_body(rd *hr, op *o, int format, const char *what) /* format 2: 
         o->acol.prec = rd_u8(hr);
         o->acol.scale = rd_u8(hr);
         o->acol.flags = rd_u8(hr);
-        if (o->acol.type == T_TEXT) { /* F3c: as the schema's encoding */
+        if (o->acol.type == T_TEXT || o->acol.type == T_CHAR) { /* F3c: as the schema's encoding (format 2: a CHAR's n) */
             o->acol.vlen = (uint16_t)(o->acol.prec | o->acol.scale << 8);
             o->acol.prec = o->acol.scale = 0;
         }
@@ -1610,7 +1618,8 @@ static int alter_body(rd *hr, op *o, int format, const char *what) /* format 2: 
                          (ac->type == T_DECIMAL ? (ac->prec < 1 || ac->prec > 38 || ac->scale > ac->prec) /* F3e */
                           : ac->type == T_INT64  ? !int_width_ok(ac->prec) || ac->scale
                                                 : (ac->prec || ac->scale)) ||
-                         (ac->type == T_ENUM && (ac->eid < 1 || ac->eid > MAX_ENUMS)))) /* F3g */
+                         (ac->type == T_ENUM && (ac->eid < 1 || ac->eid > MAX_ENUMS)) || /* F3g */
+                         (ac->type == T_CHAR && (format < 2 || ac->vlen < 1)))) /* format 2: a CHAR in a version-4 commit */
             return fail("%s: bad added column", what);
         uint8_t has = rd_u8(hr);
         if (!hr->bad && has > 2) return fail("%s: bad DEFAULT", what);
@@ -1649,7 +1658,7 @@ static int alter_body(rd *hr, op *o, int format, const char *what) /* format 2: 
         o->acol.type = rd_u8(hr);
         o->acol.prec = rd_u8(hr);
         o->acol.scale = rd_u8(hr);
-        if (o->acol.type == T_TEXT) { /* F3c: as the schema's encoding */
+        if (o->acol.type == T_TEXT || o->acol.type == T_CHAR) { /* F3c: as the schema's encoding (format 2: a CHAR's n) */
             o->acol.vlen = (uint16_t)(o->acol.prec | o->acol.scale << 8);
             o->acol.prec = o->acol.scale = 0;
         }
@@ -1662,9 +1671,11 @@ static int alter_body(rd *hr, op *o, int format, const char *what) /* format 2: 
                          (ac->type == T_DECIMAL ? (ac->prec < 1 || ac->prec > 38 || ac->scale > ac->prec) /* F3e */
                           : ac->type == T_INT64  ? !int_width_ok(ac->prec) || ac->scale
                                                 : (ac->prec || ac->scale)) ||
-                         (ac->type == T_ENUM && (ac->eid < 1 || ac->eid > MAX_ENUMS)))) /* F3g */
+                         (ac->type == T_ENUM && (ac->eid < 1 || ac->eid > MAX_ENUMS)) || /* F3g */
+                         (ac->type == T_CHAR && (format < 2 || ac->vlen < 1)))) /* format 2: a CHAR in a version-4 commit */
             return fail("%s: bad column type", what);
         if (!hr->bad && o->akind == 9 && ac->type == T_ENUM) return fail("%s: SET TYPE to an ENUM", what); /* F3g: not this slice */
+        if (!hr->bad && o->akind == 9 && ac->type == T_CHAR) return fail("%s: SET TYPE to a CHAR", what); /* format 2: not this slice */
         if (o->akind == 9 || hr->bad) return 0;
         o->has_def = true; /* never NULL: no marker, the row encoding of one NOT NULL value */
         size_t at = hr->o;
@@ -1864,6 +1875,8 @@ static int decode_body(const uint8_t *b, size_t n, const meta *m, keys *ks, comm
         case 20: /* CREATE_VIEW (P2 S7): alone */
             o->vd = decode_viewdef(&hr);
             if (!o->vd) return fail("header: bad view definition");
+            for (uint16_t q = 0; c->lver != LOG_VERSION + 1 && q < o->vd->ncols; q++) /* format 2: a CHAR column's container */
+                if (o->vd->cols[q].type == T_CHAR) return fail("header: a view's CHAR column outside format 2");
             if (nops != 1) return fail("header: a view op must be the only op");
             break;
         case 21: /* DROP_VIEW: u32 view, alone */
@@ -2017,6 +2030,15 @@ static int decode_body(const uint8_t *b, size_t n, const meta *m, keys *ks, comm
     for (uint32_t i = 0; i < nops; i++)
         if (c->ops[i].code == 1 && (i + 1 == nops || c->ops[i + 1].code != 16 || c->ops[i + 1].table != c->ops[i].table))
             return fail("header: CREATE_TABLE without its SET_RETENTION");
+    /* f2keys (Q2): a keyed CREATE_TABLE of a version-4 commit is followed, last after its group (16, then any 23, 28, 29 of its
+     * table), by its TABLE_KEY_NAME (40), its default name too: one encoding */
+    for (uint32_t i = 0; i < nops; i++) {
+        if (c->ops[i].code != 1 || c->lver != LOG_VERSION + 1 || !c->ops[i].sch || !c->ops[i].sch->npk) continue;
+        uint32_t j = i + 2;
+        while (j < nops && c->ops[j].table == c->ops[i].table && (c->ops[j].code == 23 || c->ops[j].code == 28 || c->ops[j].code == 29)) j++;
+        if (j >= nops || c->ops[j].code != 40 || c->ops[j].table != c->ops[i].table)
+            return fail("header: a keyed CREATE_TABLE in a version-4 commit without its TABLE_KEY_NAME");
+    }
     /* a commit with an EXPIRE (17) holds only EXPIREs, one a table at most, by table */
     for (uint32_t i = 0; i < nops; i++)
         if ((c->ops[i].code == 17) != (c->ops[0].code == 17) ||
@@ -2470,9 +2492,9 @@ static void schema_reencode(schema *s)
         memcpy(b + o, s->c[c].name, cl);
         o += cl;
         b[o++] = s->c[c].type;
-        b[o++] = s->c[c].type == T_TEXT ? (uint8_t)(s->c[c].vlen & 0xff) /* F3c: as the engine writes it; F3g: an ENUM's id */
+        b[o++] = (s->c[c].type == T_TEXT || s->c[c].type == T_CHAR) ? (uint8_t)(s->c[c].vlen & 0xff) /* F3c: as the engine writes it; F3g: an ENUM's id */
                  : s->c[c].type == T_ENUM ? (uint8_t)(s->c[c].eid & 0xff) : s->c[c].prec;
-        b[o++] = s->c[c].type == T_TEXT ? (uint8_t)(s->c[c].vlen >> 8) : s->c[c].type == T_ENUM ? (uint8_t)(s->c[c].eid >> 8) : s->c[c].scale;
+        b[o++] = (s->c[c].type == T_TEXT || s->c[c].type == T_CHAR) ? (uint8_t)(s->c[c].vlen >> 8) : s->c[c].type == T_ENUM ? (uint8_t)(s->c[c].eid >> 8) : s->c[c].scale;
         b[o++] = s->c[c].flags;
     }
     b[o++] = (uint8_t)s->npk;
@@ -2832,7 +2854,7 @@ static bool cat_lookup(void *arg, const char *name, ab_rel *out)
             snprintf(c->cols[k].name, sizeof c->cols[k].name, "%s", s->c[k].name);
             c->cols[k].type = s->c[k].type;
             c->cols[k].scale = s->c[k].type == T_DECIMAL ? s->c[k].scale : 0;
-            c->cols[k].eid = s->c[k].eid; /* F3g */
+            c->cols[k].eid = s->c[k].type == T_CHAR ? s->c[k].vlen : s->c[k].eid; /* F3g; format 2: a CHAR's n */
         }
         *out = (ab_rel){1, i, (uint16_t)s->ncols, c->cols};
         return true;
@@ -3830,6 +3852,8 @@ static int afk_def(const state *S, const table *t, uint32_t tid, const afk *f, u
         const col *a = &t->s.c[c], *b = &p->s.c[pk];
         if (a->type != b->type || (a->type == T_DECIMAL && a->scale != b->scale) || (a->type == T_ENUM && a->eid != b->eid)) /* F3g */
             return fail("commit %llu: foreign key %s: column %s of another type than the key column it references", sq, f->name, a->name);
+        if (a->type == T_CHAR) /* format 2, slice 5: the engine's rule (fk_char_refused) */
+            return fail("commit %llu: foreign key %s: column %s is a CHAR(n): not taken yet", sq, f->name, a->name);
         if (dwide(a) != dwide(b)) /* F3e: DECIMALs of one form (the engine's rule: deferred.md D25) */
             return fail("commit %llu: foreign key %s: column %s a DECIMAL of another form than the key column it references", sq,
                         f->name, a->name);
@@ -4101,16 +4125,13 @@ static int apply_op(state *S, const op *o, uint64_t seq)
         live_rebuild(t);
         return 0;
     }
-    if (o->code == 40) { /* format 2: TABLE_KEY_NAME, version 1's key named, never its default (<table>_pkey, the table's name cut
-                          * to 58 bytes: PostgreSQL's rule in its own words here) */
+    if (o->code == 40) { /* format 2: TABLE_KEY_NAME, version 1's key named, its default too (f2keys Q2: every keyed CREATE of a
+                          * version-4 commit names it, the header's rule) */
         if (o->table >= S->nt || S->t[o->table].created_at != seq)
             return fail("commit %llu: TABLE_KEY_NAME of a table not created there", (unsigned long long)seq);
         table *t = &S->t[o->table];
-        char dn[80];
-        size_t tl = strlen(t->s.name);
-        snprintf(dn, sizeof dn, "%.*s_pkey", (int)(tl < 58 ? tl : 58), t->s.name);
-        if (!t->s.npk || t->kname0[0] || !strcmp(dn, o->aname))
-            return fail("commit %llu: TABLE_KEY_NAME of table %s: keyless, twice, or its default", (unsigned long long)seq, t->s.name);
+        if (!t->s.npk || t->kname0[0])
+            return fail("commit %llu: TABLE_KEY_NAME of table %s: keyless, or twice", (unsigned long long)seq, t->s.name);
         snprintf(t->kname0, sizeof t->kname0, "%s", o->aname);
         return 0;
     }
@@ -5229,7 +5250,8 @@ static void seg_shapes_a(const struct aver *v, apq_shape *sh)
             p->phys = dwide(cc) ? APQ_FIXED : cc->prec <= 9 ? APQ_INT32 : APQ_INT64; /* F5b: Iceberg's int32 to 9 digits */
             p->tlen = dwide(cc) ? dec_bytes_a(cc->prec) : 0;
             break;
-        case T_TEXT: p->phys = APQ_BYTES, p->logical = APQ_L_STRING; break;
+        case T_TEXT:
+        case T_CHAR: p->phys = APQ_BYTES, p->logical = APQ_L_STRING; break; /* format 2: a STRING of the padded value */
         case T_BYTEA: p->phys = APQ_BYTES; break;
         case T_BOOL: p->phys = APQ_BOOLEAN; break;
         case T_TIMESTAMP:
@@ -6009,6 +6031,8 @@ static int parse_manifest(const uint8_t *b, size_t len, manifest *m)
         if (v->dropped_at) continue;
         if (!(v->def = decode_viewdef(&r)) || v->def->id != i || strcmp(v->def->name, v->name) != 0)
             return fail("manifest: bad view definition");
+        for (uint16_t q = 0; m->format < 2 && q < v->def->ncols; q++) /* format 2: a CHAR column in a manifest 22 alone */
+            if (v->def->cols[q].type == T_CHAR) return fail("manifest: a view's CHAR column outside format 2");
         for (uint16_t k = 0; k < v->def->ndeps; k++) { /* what a live view names is live */
             uint32_t di = v->def->dep_id[k];
             if (v->def->dep_kind[k] == 3) continue; /* F3g: checked after the types' section */
@@ -7226,7 +7250,8 @@ static const char *ice_type_a(const col *c, char *buf, size_t cap)
     switch (c->type) {
     case T_INT64: return c->prec == 16 || c->prec == 32 ? "int" : "long";
     case T_DECIMAL: snprintf(buf, cap, "decimal(%u,%u)", (unsigned)c->prec, (unsigned)c->scale); return buf;
-    case T_TEXT: return "string";
+    case T_TEXT:
+    case T_CHAR: return "string"; /* format 2: a CHAR the padded string */
     case T_BYTEA: return "binary";
     case T_BOOL: return "boolean";
     case T_FLOAT64: return "double";
@@ -7352,7 +7377,7 @@ static int ice_schemas(const mtable *t, const aj *sc, uint32_t cur)
                 int ty2 = v->s.c[c].type;
                 bool ok = ty2 == T_INT64   ? fd->kind == AJ_INT && fd->i == mv->i
                           : ty2 == T_BOOL  ? fd->kind == AJ_BOOL && fd->i == (mv->i != 0)
-                          : ty2 == T_TEXT  ? fd->kind == AJ_STR && strlen(fd->s) == mv->len && !memcmp(fd->s, mv->s, mv->len)
+                          : ty2 == T_TEXT || ty2 == T_CHAR ? fd->kind == AJ_STR && strlen(fd->s) == mv->len && !memcmp(fd->s, mv->s, mv->len) /* format 2 */
                           : ty2 == T_FLOAT64 ? fd->kind == AJ_NUM
                           : ty2 == T_DECIMAL && mv->wide ? fd->kind == AJ_STR /* past 18 digits: its kind alone */
                                              : fd->kind == AJ_STR && ice_default_ok(&v->s.c[c], mv, fd->s);
@@ -7690,7 +7715,8 @@ static void jw_value(jw *w, const col *c, const val *v)
     switch (c->type) {
     case T_INT64: jw_i64(w, v->i); return;
     case T_BOOL: jw_raw(w, v->i ? "true" : "false"); return;
-    case T_TEXT: jw_str(w, v->s, v->len); return;
+    case T_TEXT:
+    case T_CHAR: jw_str(w, v->s, v->len); return; /* format 2 */
     case T_FLOAT64: { /* the shortest of 15, 16 and 17 digits that reads back, a fraction or an exponent always */
         double d = float_value(v->i);
         for (int prec = 15; prec <= 17; prec++) {

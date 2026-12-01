@@ -20,7 +20,8 @@ enum {
 enum { PGX_QUOTED = 1, /* "name": an output column's alias, an ORDER BY key naming one */
        PGX_QCALL = 2,  /* pg_catalog.f(...) */
        PGX_REGEX = 4,  /* ~, ~*, !~, !~* */
-       PGX_SCHEMAS = 8 }; /* = ANY (current_schemas(b)), (current_schemas(b))[k] */
+       PGX_SCHEMAS = 8,   /* = ANY (current_schemas(b)), (current_schemas(b))[k] */
+       PGX_SERIES = 16 }; /* D42 #6: generate_series(...) in FROM (a set-returning function: no binder of format 1 has one) */
 
 typedef struct sql_tok {
     uint8_t kind;
@@ -65,6 +66,8 @@ typedef struct sql_expr {
     uint8_t fn, nargs;       /* EX_FN (P2 S1): FN_*, and its arguments' count */
     uint8_t ctype, cscale, cprec; /* EX_CAST (P2 S1): the target type, scale and precision (a DECIMAL's) */
     uint16_t cvlen;          /* EX_CAST to VARCHAR(n) (F3c): n, else 0 */
+    bool cvarchar;           /* format 2: EX_CAST to VARCHAR, with or without n (beside a CHAR a CHAR: PostgreSQL's varchar);
+                              * read in a format-2 copy alone, never by the trees' equality */
     bool dcolon;             /* EX_CAST (s97): written x::type, PostgreSQL's (its item named by PostgreSQL's rule) */
     uint8_t oidk;            /* EX_CAST (s100): x::regclass 1, x::regtype 2: a name's OID, an INT64 constant of its bind */
     bool dist;               /* EX_AGG (P2 S2): agg(DISTINCT x); its FILTER (WHERE c) is x3 */
@@ -332,6 +335,9 @@ typedef struct sql_stmt {
     bool bcomment;                              /* s89 (M5): a block comment anywhere in its text (a stored text holds none) */
     bool dcast;                                 /* s97 (D40 #20): a :: cast anywhere in its text (a stored text holds none) */
     uint8_t pgx;                                /* s100: the front ends' forms it takes (PGX_*: a stored text holds none) */
+    uint8_t srf;                                /* D42 #6: a FROM's generate_series(start, stop [, step]): this nested
+                                                 * statement is SELECT of its arguments alone (no FROM, no column), whose
+                                                 * one row rset_prepare makes the series of (srf_rows); 0 for any other */
     uint8_t overriding;                         /* F2a-2: INSERT ... OVERRIDING SYSTEM VALUE (1), USER VALUE (2) */
     bool default_values;                        /* F2a-2: INSERT ... DEFAULT VALUES */
     uint8_t nchecks;                            /* F2b-1: CREATE TABLE's CHECKs in order (ALTER TABLE ... ADD CHECK: one): each its
@@ -484,6 +490,12 @@ int imdb_x_assign(const imdb_column *c, const imdb_xval *v, imdb_value *out, imd
  * CHECK's, a generated column's, a predicate's or a DEFAULT's: nothing a replica recomputes is converted by a zone */
 struct imdb_xenv;
 int imdb_x_assign_env(const imdb_column *c, const imdb_xval *v, struct imdb_xenv *env, imdb_value *out, imdb_err *e);
+/* format 2, slice 5: a string into CHAR(n)'s form (sql_expr.c): imdb_char_fit cuts excess blanks or refuses 22001 (a cast
+ * cuts silently); imdb_char_make pads too, into ar when anything is added */
+struct imdb_xarena;
+int imdb_char_fit(uint32_t n, const uint8_t *s, uint32_t len, bool cast, uint32_t *keep, uint32_t *pad, imdb_err *e);
+int imdb_char_make(uint32_t n, const uint8_t *s, uint32_t len, bool cast, struct imdb_xarena *ar, const uint8_t **os,
+                   uint32_t *ol, imdb_err *e);
 /* a DECIMAL literal's digits ([-]d+.d*) as an exact value at its written scale */
 int imdb_x_parse_decimal(const char *s, size_t n, imdb_xval *out, imdb_err *e);
 /* a value that is a BOOL and TRUE: what WHERE keeps (FALSE and UNKNOWN, a NULL, are not) */

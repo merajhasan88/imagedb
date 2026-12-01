@@ -31,6 +31,8 @@
  *                                          zero, so that only the VALID rule refuses it (the file
  *                                          decoded and written again: pq_mark)
  *   imdb-forge lie-stub-text|-bool|-cell <dir> F5: the same, a NOT NULL TEXT, BOOL or UUID holding a value at the stub
+ *   imdb-forge lie-char-short <dir>        format 2: a segment's NOT NULL CHAR(n) value of n - 1 characters (pq_mark), the
+ *                                          lake re-hashed and the log re-signed
  *   imdb-forge durable-rewind <dir>        DURABLE as a writer that crashed during its last append
  *                                          left it (naming the commit before the last frame)
  *   imdb-forge rotate-foreign <dir>         append a key rotation signed by a key that is not the writer's
@@ -342,8 +344,8 @@ static uint8_t *pq_mark(const imdb_sver *v, const uint8_t *f, size_t len, uint32
     imdb_seg_shapes(v, sh);
     uint32_t nc = IMDB_SEG_NSYS + v->s.ncols, ci = IMDB_SEG_NSYS + c;
     if (imdb_pq_footer(f, len, &ft, &e) || imdb_pq_read(f, len, &ft, sh, nc, r, &e)) die("segment", &e);
-    static const int want[4] = {PQ_INT64, PQ_BYTE_ARRAY, PQ_BOOLEAN, PQ_FLBA};
-    if (kind < 0 || kind > 3 || (int)sh[ci].phys != want[kind] || (kind == 0) != (r[ci].c.present != NULL)) {
+    static const int want[5] = {PQ_INT64, PQ_BYTE_ARRAY, PQ_BOOLEAN, PQ_FLBA, PQ_BYTE_ARRAY}; /* format 2: 4, a value cut */
+    if (kind < 0 || kind > 4 || (int)sh[ci].phys != want[kind] || (kind == 0) != (r[ci].c.present != NULL)) {
         fputs("imdb-forge: pq_mark: the column is not of its kind\n", stderr);
         exit(1);
     }
@@ -361,7 +363,7 @@ static uint8_t *pq_mark(const imdb_sver *v, const uint8_t *f, size_t len, uint32
         imdb_le64(fx + 8 * (size_t)row, (uint64_t)val);
         cols[ci].present = pr;
         cols[ci].fixed = fx;
-    } else if (kind == 1) {
+    } else if (kind == 1 || kind == 4) {
         of = malloc((n + 1) * sizeof *of);
         dt = malloc(cols[ci].off[n] + 1);
         uint64_t at = 0;
@@ -369,7 +371,8 @@ static uint8_t *pq_mark(const imdb_sver *v, const uint8_t *f, size_t len, uint32
             of[i] = at;
             memcpy(dt + at, cols[ci].data + cols[ci].off[i], cols[ci].off[i + 1] - cols[ci].off[i]);
             at += cols[ci].off[i + 1] - cols[ci].off[i];
-            if (i == row) dt[at++] = 'q';
+            if (i == row && kind == 1) dt[at++] = 'q';
+            if (i == row && kind == 4 && at) at--; /* format 2: a CHAR(n)'s padded value one byte (an ASCII blank) short */
         }
         of[n] = at;
         cols[ci].off = of;
@@ -711,7 +714,7 @@ static void lie_tombstone(const char *dir)
  * than its missing one (the readers would read it): wants an INT64 column added by an ALTER and a segment built after it
  * holding a row from before it. F5 (stub true): an erased row (a stub keeps vid, begin and commitment alone) holding a
  * value where a NOT NULL INT64 column's placeholder, zero, must stand: wants an ERASE's segment. */
-static void lie_row(const char *dir, int mode) /* 0 F1 missing; F5 stubs: 1 NOT NULL INT64, 2 nullable INT64, 3 TEXT, 4 BOOL, 5 UUID */
+static void lie_row(const char *dir, int mode) /* 0 F1 missing; F5 stubs: 1 NOT NULL INT64, 2 nullable INT64, 3 TEXT, 4 BOOL, 5 UUID; format 2: 6, a NOT NULL CHAR(n)'s kept value of n - 1 characters */
 {
     char p[1200];
     snprintf(p, sizeof p, "%s/LAKE_HEAD", dir);
@@ -751,12 +754,15 @@ static void lie_row(const char *dir, int mode) /* 0 F1 missing; F5 stubs: 1 NOT 
             uint32_t row = UINT32_MAX;
             int64_t old = 0;
             uint32_t col = 0;
-            for (uint32_t r = 0; mode && r < g->nrows && row == UINT32_MAX; r++)
+            for (uint32_t r = 0; mode && mode != 6 && r < g->nrows && row == UINT32_MAX; r++)
                 for (uint16_t c = 0; (gi->flags[r] & IMDB_SEG_STUB) && c < gv->s.ncols && row == UINT32_MAX; c++)
                     if (stub_col(gv, gi, c, mode)) {
                         row = r, old = gi->ocol[c].i64 ? gi->ocol[c].i64[r] : 0; /* the placeholder, 0: it becomes 1000 */
                         col = c;
                     }
+            for (uint32_t r = 0; mode == 6 && r < g->nrows && row == UINT32_MAX; r++) /* format 2: a data row's CHAR */
+                for (uint16_t c = 0; !gi->flags[r] && c < gv->s.ncols && row == UINT32_MAX; c++)
+                    if (gv->s.cols[c].type == IMDB_T_CHAR && !gi->ocol[c].valid) row = r, col = c;
             for (uint32_t r = 0; !mode && r < g->nrows && row == UINT32_MAX; r++) {
                 const imdb_sver *rv = imdb_hist_at(&mt->hist, gi->begin[r]);
                 for (uint16_t c = 0; !gi->flags[r] && c < gv->s.ncols && row == UINT32_MAX; c++)
@@ -774,7 +780,8 @@ static void lie_row(const char *dir, int mode) /* 0 F1 missing; F5 stubs: 1 NOT 
             uint8_t mv[8]; /* another value than its missing one: its page, statistics and chunk list (pq_patch) */
             imdb_le64(mv, (uint64_t)(old + 1000));
             size_t nl;
-            uint8_t *ns = mode >= 2 ? pq_mark(gv, raw, sn, col, row, mode - 2, mode == 2 ? 0 : old + 1000, &nl) : pq_patch(gv, raw, sn, col, row, mv, 8, false, &nl);
+            uint8_t *ns = mode == 6 ? pq_mark(gv, raw, sn, col, row, 4, 0, &nl) /* format 2 */
+                        : mode >= 2 ? pq_mark(gv, raw, sn, col, row, mode - 2, mode == 2 ? 0 : old + 1000, &nl) : pq_patch(gv, raw, sn, col, row, mv, 8, false, &nl);
             imdb_segment_free(g);
             char nseg[80], nman[80];
             if (obj_rename(ofd, sname, ns, nl, ".seg", nseg)) exit(1);
@@ -814,7 +821,8 @@ static void lie_row(const char *dir, int mode) /* 0 F1 missing; F5 stubs: 1 NOT 
                                            "no erased row in a segment with a nullable INT64 column",
                                            "no erased row in a segment with a NOT NULL TEXT column",
                                            "no erased row in a segment with a NOT NULL BOOL column",
-                                           "no erased row in a segment with a NOT NULL UUID column"};
+                                           "no erased row in a segment with a NOT NULL UUID column",
+                                           "no data row in a segment with a NOT NULL CHAR column"};
         fprintf(stderr, "imdb-forge: %s\n", none[mode]);
         exit(1);
     }
@@ -1197,6 +1205,7 @@ static imdb_db *open_ro(const char *dir)
 static const uint8_t *g_find;
 static size_t g_find_len, g_at;
 static uint8_t g_to;
+static size_t g_drop_tail; /* f2keys (FS8): the last op's bytes cut from the header, the op count one less, before signing */
 
 static void append_commit_digest(const char *dir, imdb_db *db, imdb_op *ops, uint32_t nops, const imdb_signer *key,
                                  const uint8_t *ext, const uint8_t *digest)
@@ -1224,6 +1233,13 @@ static void append_commit_digest(const char *dir, imdb_db *db, imdb_op *ops, uin
             g_find = NULL;
         }
     if (g_find) exit(1); /* the lie's bytes were not found: nothing written */
+    if (g_drop_tail) { /* after the ops come the 32 bytes of the digest; the op count at offset 50 */
+        if (h.len < 54 + 32 + g_drop_tail) exit(1);
+        memmove(h.p + h.len - 32 - g_drop_tail, h.p + h.len - 32, 32);
+        h.len -= g_drop_tail;
+        imdb_le32(h.p + 50, imdb_get_le32(h.p + 50) - 1);
+        g_drop_tail = 0;
+    }
     if (h.err || pl.err) exit(1);
     imdb_commit_hash(h.p, h.len, c.hash);
     uint8_t m[IMDB_SIGMSG_LEN];
@@ -1411,6 +1427,26 @@ static void manifest_lie(const char *dir, const char *kind)
             if (memcmp(nb.p + i, pat, sizeof pat) == 0) at = i + 3;
         if (!at) exit(1);
         nb.p[at] = 39;
+    } else if (strcmp(kind, "char-f1") == 0 && imdb_get_le32(man + 8) == IMDB_MANIFEST_VERSION) {
+        /* format 2, slice 5: a format-1 manifest (21) whose schema's VARCHAR(3) column fcc (u8 3, "fcc", type, its two
+         * length bytes, flags) is made CHAR(3): tag 14, which format 1 never writes */
+        imdb_buf_put(&nb, man, mn);
+        static const uint8_t pat[] = {3, 'f', 'c', 'c', IMDB_T_TEXT, 3, 0, IMDB_COL_NULLABLE};
+        size_t at = 0;
+        for (size_t i = 0; i + sizeof pat <= mn && !at; i++)
+            if (memcmp(nb.p + i, pat, sizeof pat) == 0) at = i + 4;
+        if (!at) exit(1);
+        nb.p[at] = IMDB_T_CHAR;
+    } else if (strcmp(kind, "char-f1-view") == 0 && imdb_get_le32(man + 8) == IMDB_MANIFEST_VERSION) {
+        /* format 2, slice 5 (FC11): a format-1 manifest whose view's ENUM column fve (u8 3, "fve", type 13, its type id 1
+         * in a u16) is made a CHAR (14), its u16 then n = 1: tag 14 in a view where format 1 never writes one */
+        imdb_buf_put(&nb, man, mn);
+        static const uint8_t pat[] = {3, 'f', 'v', 'e', IMDB_T_ENUM, 1, 0};
+        size_t at = 0;
+        for (size_t i = 0; i + sizeof pat <= mn && !at; i++)
+            if (memcmp(nb.p + i, pat, sizeof pat) == 0) at = i + 4;
+        if (!at) exit(1);
+        nb.p[at] = IMDB_T_CHAR;
     } else if (strcmp(kind, "create-default") == 0 && imdb_get_le32(man + 8) == IMDB_MANIFEST_VERSION) {
         /* F2a: version 1's DEFAULTs (manifest 9) of a table with no ALTER whose column 2 is an INT64 DEFAULT 77: u32 0
          * (no ALTER), u16 1, u16 column 2, u8 kind 1, then the u64 value, made 78: the history still ends at the schema */
@@ -1428,6 +1464,7 @@ static void manifest_lie(const char *dir, const char *kind)
               " another in the history) | create-default (a CREATE's DEFAULT 77 of column 2 another) | seq-state (fu_seq's last on)"
               " | check-text (z_a_check's 'a > 0' another) | gen-text (w's 'a * 2' another) | fk-def (c_pid_fkey's CASCADE another)"
               " | dec-precision (a DECIMAL(30,2) w made DECIMAL(39,2))"
+              " | char-f1 (a VARCHAR(3) fcc made CHAR(3) in a manifest 21) | char-f1-view (a view's ENUM column fve made CHAR)"
               " | enum-label (an ENUM label kc made kd) | grant-bits (staff's SELECT on t made SELECT and INSERT)\n", stderr);
         exit(1);
     }
@@ -1501,13 +1538,15 @@ static void index_lie(const char *dir, const char *kind)
         op.table = t->s.id;
         op.akind = IMDB_ALTER_DROP_PRIMARY_KEY;
         op.iname = NULL;
-    } else if (strcmp(kind, "keyname-default") == 0) { /* format 2: a CREATE of table kn (the last table's schema) whose op 40
-                                                       * carries the default name, kn_pkey: the one encoding is no op */
+    } else if (strcmp(kind, "keyname-default") == 0 || strcmp(kind, "keyname-missing") == 0) {
+        /* format 2: a CREATE of table kn (the last table's schema): keyname-default its op 40 carrying the default name, kn_pkey
+         * (f2keys Q2: taken, the one encoding); keyname-missing (FS8) the same commit without its op 40, the op's bytes cut
+         * from the encoded header and the op count one less before it is signed (the encoder refuses to write it) */
         static imdb_schema ks;
         static char kname[] = "kn_pkey";
         ks = db->t[db->nt - 1]->s;
         if (!ks.npk) {
-            fputs("imdb-forge: keyname-default: the last table keyed\n", stderr);
+            fputs("imdb-forge: keyname-*: the last table keyed\n", stderr);
             exit(1);
         }
         ks.id = db->nt;
@@ -1523,10 +1562,50 @@ static void index_lie(const char *dir, const char *kind)
         k3[2].code = IMDB_OP_TABLE_KEY_NAME;
         k3[2].table = ks.id;
         k3[2].aname = kname;
+        if (!strcmp(kind, "keyname-missing")) g_drop_tail = 1 + 4 + 1 + strlen(kname);
         append_commit(dir, db, k3, 3, &sg, NULL);
         imdb_close(db);
         imdb_signer_wipe(&sg);
         return;
+    } else if (strcmp(kind, "relname-key-table") == 0 || strcmp(kind, "relname-key-index") == 0) {
+        /* f2keys K1 (FK1, FK2): a signed format-2 CREATE TABLE, or CREATE INDEX on it, named as the last table's key
+         * (<table>_pkey), which format 2's writer refuses (42P07: PostgreSQL's one name space) and replay, VERIFY and the
+         * auditor take (the rule is the writer's alone: a format-1 log holds such names honestly) */
+        static imdb_schema ks;
+        static char kname[IMDB_MAX_IDENT + 1];
+        imdb_table *t = db->t[db->nt - 1];
+        if (!t->s.npk || strlen(t->s.name) > IMDB_MAX_IDENT - 5) {
+            fputs("imdb-forge: relname-key-*: the last table keyed, its name of 58 bytes at most\n", stderr);
+            exit(1);
+        }
+        snprintf(kname, sizeof kname, "%.58s_pkey", t->s.name);
+        if (!strcmp(kind, "relname-key-index")) {
+            op.code = IMDB_OP_CREATE_INDEX;
+            op.table = t->s.id;
+            op.icols[0] = t->s.key[0];
+            op.iname = kname;
+        } else {
+            ks = t->s;
+            ks.id = db->nt;
+            snprintf(ks.name, sizeof ks.name, "%s", kname);
+            imdb_op k2[3]; /* (f2keys Q2: its op 40, the default name of its own key) */
+            static char k2n[IMDB_MAX_IDENT + 1];
+            memset(k2, 0, sizeof k2);
+            k2[0].code = IMDB_OP_CREATE_TABLE;
+            k2[0].table = ks.id;
+            k2[0].schema = &ks;
+            k2[1].code = IMDB_OP_SET_RETENTION;
+            k2[1].table = ks.id;
+            k2[1].retention_us = IMDB_RETAIN_DEFAULT_US;
+            snprintf(k2n, sizeof k2n, "%.58s_pkey", kname);
+            k2[2].code = IMDB_OP_TABLE_KEY_NAME;
+            k2[2].table = ks.id;
+            k2[2].aname = k2n;
+            append_commit(dir, db, k2, 3, &sg, NULL);
+            imdb_close(db);
+            imdb_signer_wipe(&sg);
+            return;
+        }
     } else if (strcmp(kind, "duplicate") == 0 && db->t[0]->nidx) {
         op.code = IMDB_OP_CREATE_INDEX;
         snprintf(nm, sizeof nm, "%s", db->t[0]->idx[0].d.name);
@@ -1736,6 +1815,122 @@ static void index_lie(const char *dir, const char *kind)
         op.row_len = sizeof row;
         op.iname = NULL;
         imdb_row_commit(t->s.id, op.salt, row, sizeof row, op.commit);
+        imdb_lthash g = db->global;
+        imdb_lthash_add_commit(db->meta.digest_alg, &g, op.commit);
+        uint8_t dg[32];
+        imdb_lthash_digest(db->meta.digest_alg, &g, dg);
+        append_commit_digest(dir, db, &op, 1, &sg, NULL, dg);
+        imdb_close(db);
+        return;
+    } else if (strcmp(kind, "char-f1-create") == 0 || strcmp(kind, "char-f1-add") == 0) {
+        /* format 2, slice 5: a CHAR column in a format-1 container (the copy's own log version: run on a format-1 copy),
+         * which format 1 never writes: CREATE TABLE fc (fckey INT64 PRIMARY KEY, fcc VARCHAR(3)) with its retention, or ADD
+         * COLUMN fcc VARCHAR(3) to table 0, fcc's type byte then made CHAR (14): its two length bytes n = 3 */
+        static imdb_schema s;
+        static const uint8_t pat[] = {3, 'f', 'c', 'c', IMDB_T_TEXT, 3, 0, IMDB_COL_NULLABLE};
+        g_find = pat;
+        g_find_len = sizeof pat;
+        g_at = 4;
+        g_to = IMDB_T_CHAR;
+        if (strcmp(kind, "char-f1-add") == 0) {
+            op.code = IMDB_OP_ALTER_TABLE;
+            op.table = 0;
+            op.akind = IMDB_ALTER_ADD_COLUMN;
+            snprintf(op.acol.name, sizeof op.acol.name, "fcc");
+            op.acol.type = IMDB_T_TEXT;
+            op.acol.vlen = 3;
+            op.acol.flags = IMDB_COL_NULLABLE;
+            op.adef = (imdb_value){.type = IMDB_T_TEXT, .null = true};
+            op.iname = NULL;
+            append_commit(dir, db, &op, 1, &sg, NULL);
+            imdb_close(db);
+            return;
+        }
+        memset(&s, 0, sizeof s);
+        snprintf(s.name, sizeof s.name, "fc");
+        s.id = db->nt;
+        s.ncols = 2;
+        s.subject = -1;
+        snprintf(s.cols[0].name, sizeof s.cols[0].name, "fckey");
+        s.cols[0].type = IMDB_T_INT64;
+        s.cols[0].flags = IMDB_COL_PK;
+        snprintf(s.cols[1].name, sizeof s.cols[1].name, "fcc");
+        s.cols[1].type = IMDB_T_TEXT;
+        s.cols[1].vlen = 3;
+        s.cols[1].flags = IMDB_COL_NULLABLE;
+        s.npk = 1;
+        s.key[0] = 0;
+        imdb_op ops[2];
+        memset(ops, 0, sizeof ops);
+        ops[0] = (imdb_op){.code = IMDB_OP_CREATE_TABLE, .table = s.id, .schema = &s};
+        ops[1] = (imdb_op){.code = IMDB_OP_SET_RETENTION, .table = s.id, .retention_us = IMDB_RETAIN_DEFAULT_US};
+        append_commit(dir, db, ops, 2, &sg, NULL);
+        imdb_close(db);
+        return;
+    } else if (strcmp(kind, "char-check") == 0 || strcmp(kind, "char-fk") == 0 || strcmp(kind, "char-settype") == 0) {
+        /* format 2, slice 5 (FC8-FC10): a format-2 copy whose last table is (id INT64 PRIMARY KEY, r CHAR(3), w VARCHAR(3)) and
+         * the one before it (k CHAR(3) PRIMARY KEY): an ADD CHECK reading r; an ADD FOREIGN KEY (r) REFERENCES it (k); a SET
+         * TYPE of w to VARCHAR(4) whose type byte is then made CHAR (14), which both codecs refuse to write: each signed */
+        imdb_table *t = db->t[db->nt - 1], *pt = db->nt > 1 ? db->t[db->nt - 2] : NULL;
+        if (!pt || t->s.ncols != 3 || t->s.cols[1].type != IMDB_T_CHAR || t->s.cols[2].type != IMDB_T_TEXT ||
+            pt->s.cols[0].type != IMDB_T_CHAR)
+            exit(1);
+        op.code = IMDB_OP_ALTER_TABLE;
+        op.table = t->s.id;
+        op.iname = NULL;
+        if (strcmp(kind, "char-check") == 0) {
+            static imdb_check fc = {.name = "forged_ch", .len = 9, .text = "r <> 'zz'"};
+            op.akind = IMDB_ALTER_ADD_CHECK;
+            op.chk = &fc;
+            op.nchk = 1;
+        } else if (strcmp(kind, "char-fk") == 0) {
+            static imdb_fk fk;
+            memset(&fk, 0, sizeof fk);
+            snprintf(fk.name, sizeof fk.name, "forged_fk");
+            fk.ncols = 1;
+            fk.cols[0] = 1;
+            fk.parent = pt->s.id;
+            fk.pcols[0] = 0;
+            fk.on_delete = fk.on_update = IMDB_FK_NO_ACTION;
+            op.akind = IMDB_ALTER_ADD_FK;
+            op.fk = &fk;
+            op.nfk = 1;
+        } else {
+            static const uint8_t pat[] = {2, 0, IMDB_T_TEXT, 4, 0}; /* position 2, TEXT, its length 4 */
+            g_find = pat;
+            g_find_len = sizeof pat;
+            g_at = 2;
+            g_to = IMDB_T_CHAR;
+            op.akind = IMDB_ALTER_SET_TYPE;
+            op.apos = 2;
+            memset(&op.acol, 0, sizeof op.acol); /* a bare column: SET TYPE's encoding refuses a name or flags */
+            op.acol.type = IMDB_T_TEXT;
+            op.acol.vlen = 4;
+        }
+    } else if (strcmp(kind, "char-short") == 0) {
+        /* format 2, slice 5: an INSERT into the last table, (id INT64 PRIMARY KEY, c CHAR(n) NOT NULL) with n at least 2,
+         * of a row whose CHAR holds n - 1 characters (not padded: the row codec takes n alone); its commitment and digest
+         * right, a commit of the copy's log version */
+        imdb_table *t = db->t[db->nt - 1];
+        if (t->s.ncols != 2 || t->s.cols[1].type != IMDB_T_CHAR || t->s.cols[1].vlen < 2 || t->s.cols[1].vlen > 64 ||
+            (t->s.cols[1].flags & IMDB_COL_NULLABLE)) {
+            fputs("imdb-forge: index-lie char-short needs a last table (id INT64 PRIMARY KEY, c CHAR(2..64) NOT NULL)\n", stderr);
+            exit(1);
+        }
+        static uint8_t row[8 + 4 + 64];
+        uint32_t m = t->s.cols[1].vlen - 1u;
+        imdb_le64(row, 999);
+        imdb_le32(row + 8, m);
+        memset(row + 12, 'q', m);
+        memset(op.salt, 0x63, sizeof op.salt);
+        op.code = IMDB_OP_INSERT;
+        op.table = t->s.id;
+        op.vid = t->nver;
+        op.pkind = IMDB_PAYLOAD_ROW;
+        op.row = row;
+        op.row_len = 12 + m;
+        op.iname = NULL;
+        imdb_row_commit(t->s.id, op.salt, row, op.row_len, op.commit);
         imdb_lthash g = db->global;
         imdb_lthash_add_commit(db->meta.digest_alg, &g, op.commit);
         uint8_t dg[32];
@@ -2438,7 +2633,10 @@ static void index_lie(const char *dir, const char *kind)
               "erase-role-commit | erase-role-part (L stage 2: an ERASE of alice's current name, of gone's under another\n"
               "commitment, of gone2's name alone) | dec-range (a\n"
               "DECIMAL(30,2) of 10^28 in the last table) | uuid-short (a\n"
-              "UUID of 15 bytes in the last table) | create-default-uuid (gen_random_uuid on a TIMESTAMPTZ) | iv-short (an\n"
+              "UUID of 15 bytes in the last table) | char-short (a CHAR(n) of n - 1 characters in the last table) |\n"
+              "char-f1-create | char-f1-add (a CHAR(3) column in a format-1 copy's commit: a CREATE, an ADD to table 0) |\n"
+              "char-check | char-fk | char-settype (a format-2 copy's last table (id, r CHAR(3), w VARCHAR(3)) and its key table) |\n"
+              "create-default-uuid (gen_random_uuid on a TIMESTAMPTZ) | iv-short (an\n"
               "INTERVAL of 15 bytes in the last table) | create-interval-key (a CREATE whose key is an INTERVAL) |\n"
               "enum-ord | enum-drop-used | enum-add-dup | enum-default-ord (the last table (id, m an ENUM)) | create-enum-unknown |\n"
               "create-enum-dropped\n", stderr);
@@ -2486,18 +2684,37 @@ static void view_lie(const char *dir, const char *kind)
         append_commit_digest(dir, db, &op, 1, &sg, NULL, dg);
         imdb_close(db);
         return;
-    } else if ((strcmp(kind, "name") == 0 || strcmp(kind, "deps") == 0 || strcmp(kind, "type") == 0) &&
+    } else if ((strcmp(kind, "name") == 0 || strcmp(kind, "deps") == 0 || strcmp(kind, "type") == 0 ||
+                strcmp(kind, "char-f1") == 0) && /* format 2: char-f1, a view's CHAR column in a format-1 container */
                t->s.cols[0].type == IMDB_T_INT64) {
         op.code = IMDB_OP_CREATE_VIEW;
         d.id = db->nviews;
-        snprintf(d.name, sizeof d.name, "%s", strcmp(kind, "name") == 0 ? t->s.name : strcmp(kind, "deps") == 0 ? "lie_deps" : "lie_type");
+        snprintf(d.name, sizeof d.name, "%s", strcmp(kind, "name") == 0 ? t->s.name : strcmp(kind, "deps") == 0 ? "lie_deps"
+                                              : strcmp(kind, "char-f1") == 0 ? "lie_char" : "lie_type");
         snprintf(col.name, sizeof col.name, "%s", t->s.cols[0].name);
         d.ncols = 1;
         d.cols = &col;
         d.ndeps = strcmp(kind, "deps") != 0; /* deps: none logged, though the text reads the table */
         if (strcmp(kind, "type") == 0) col.type = IMDB_T_TEXT; /* the text yields INT64 */
+        if (strcmp(kind, "char-f1") == 0) col.type = IMDB_T_CHAR; /* format 2: tag 14 where format 1 never writes one */
         d.deps = &dep;
         snprintf(text, sizeof text, "SELECT %s FROM %s", t->s.cols[0].name, t->s.name);
+        d.text = text;
+        d.text_len = (uint32_t)strlen(text);
+        op.vdef = &d;
+    } else if (strcmp(kind, "char-n") == 0 && t->s.ncols > 1 && t->s.cols[1].type == IMDB_T_CHAR) {
+        /* format 2, slice 5: a view of table 0's CHAR(n) column (its second) logged with another n than its text gives */
+        op.code = IMDB_OP_CREATE_VIEW;
+        d.id = db->nviews;
+        snprintf(d.name, sizeof d.name, "lie_charn");
+        snprintf(col.name, sizeof col.name, "%s", t->s.cols[1].name);
+        col.type = IMDB_T_CHAR;
+        col.eid = (uint16_t)(t->s.cols[1].vlen + 2u); /* the text gives n */
+        d.ncols = 1;
+        d.cols = &col;
+        d.ndeps = 1;
+        d.deps = &dep;
+        snprintf(text, sizeof text, "SELECT %s FROM %s", t->s.cols[1].name, t->s.name);
         d.text = text;
         d.text_len = (uint32_t)strlen(text);
         op.vdef = &d;
@@ -2599,7 +2816,7 @@ static void view_lie(const char *dir, const char *kind)
         op.code = IMDB_OP_DROP_VIEW;
         op.view = 0;
     } else {
-        fputs("imdb-forge: view-lie DIR drop-table | name | deps | type (table 0's first column INT64) | drop-named (two views) | catalog | public | bare | chain | wide, wide-exists (a table past 32 columns) | comment | version | cast\n", stderr);
+        fputs("imdb-forge: view-lie DIR drop-table | name | deps | type | char-f1 (table 0's first column INT64) | char-n (its second a CHAR) | drop-named (two views) | catalog | public | bare | chain | wide, wide-exists (a table past 32 columns) | comment | version | cast\n", stderr);
         exit(1);
     }
     append_commit(dir, db, &op, 1, &sg, NULL);
@@ -2772,6 +2989,10 @@ int main(int argc, char **argv)
     }
     if (argc == 3 && (!strcmp(argv[1], "lie-stub-text") || !strcmp(argv[1], "lie-stub-bool") || !strcmp(argv[1], "lie-stub-cell"))) {
         lie_row(argv[2], argv[1][9] == 't' ? 3 : argv[1][9] == 'b' ? 4 : 5); /* F5 */
+        return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "lie-char-short") == 0) { /* format 2, slice 5: a segment's CHAR(n) of n - 1 characters */
+        lie_row(argv[2], 6);
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "lie-stub-null") == 0) { /* F5 */

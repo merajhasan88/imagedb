@@ -553,6 +553,8 @@ static inline bool imdb_op_publishes_manifest(uint8_t code)
 
 /* Encoding (writer side). */
 void imdb_commit_encode_header(const imdb_commit_rec *c, imdb_buf *b);
+/* f2keys (Q2): op i a CREATE_TABLE that, keyed in a version-4 commit, is followed by its TABLE_KEY_NAME (encoder and decoder) */
+bool imdb_create_key_named(const imdb_commit_rec *c, uint32_t i);
 void imdb_commit_hash(const uint8_t *header, size_t len, uint8_t out[32]);
 /* The 52 signed bytes: "IMDBSIG2" || u64 seq || u32 header_len || commit_hash. */
 void imdb_commit_sigmsg(uint64_t seq, uint32_t hlen, const uint8_t hash[32], uint8_t out[IMDB_SIGMSG_LEN]);

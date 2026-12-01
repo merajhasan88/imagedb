@@ -175,9 +175,9 @@ static void t_conv_types(void)
 {
     for (uint8_t t = 1; t <= IMDB_T_LAST; t++) {
         uint8_t w = imdbw_type_of_engine(t);
-        CHECK(w >= 1 && w <= IMDBW_T_LAST && imdbw_engine_type_of(w) == t);
+        CHECK(w >= 1 && w <= IMDBW_T_LAST && imdbw_engine_type_of(w) == (t == IMDB_T_CHAR ? IMDB_T_TEXT : t)); /* format 2: CHAR a TEXT */
     }
-    CHECK(imdbw_type_of_engine(0) == IMDBW_T_NONE && imdbw_engine_type_of(IMDBW_T_NONE) == 0 && imdbw_type_of_engine(14) == 0);
+    CHECK(imdbw_type_of_engine(0) == IMDBW_T_NONE && imdbw_engine_type_of(IMDBW_T_NONE) == 0 && imdbw_type_of_engine(IMDB_T_LAST + 1) == 0);
 }
 
 static const char *const kSetup[] = {

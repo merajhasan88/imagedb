@@ -101,6 +101,7 @@ static void seg_shapes(const imdb_sver *v, pq_col *sh)
             }
             break;
         case IMDB_T_TEXT:
+        case IMDB_T_CHAR: /* format 2: a STRING of the padded value */
             p->phys = PQ_BYTE_ARRAY;
             p->logical = PQL_STRING;
             break;
@@ -643,6 +644,9 @@ static int seg_parse(const imdb_sver *v, uint8_t *b, size_t len, const pq_footer
                     rc = imdb_fail(e, IMDB_ERR_CORRUPT, "segment: a %s of %u bytes in column %s", imdb_type_name(col->type), z - a, col->name);
                 else if (dec_wide(col) && z > a && !dec_cell_fits(sc->data + a, col))
                     rc = imdb_fail(e, IMDB_ERR_CORRUPT, "segment: value out of range in column %s", col->name);
+                else if (col->type == IMDB_T_CHAR && (z > a ? !imdb_utf8_valid(sc->data + a, z - a, &bad) || imdb_utf8_chars(sc->data + a, z - a) != col->vlen
+                                                         : seg_keeps(gi->flags[i], s, c) && !(vb && !valid_bit(vb, i)))) /* format 2: exactly n characters, or no value */
+                    rc = imdb_fail(e, IMDB_ERR_CORRUPT, "segment: a value not of CHAR(%u)'s %u characters in column %s", col->vlen, col->vlen, col->name);
                 else if (col->type == IMDB_T_TEXT && z > a && !imdb_utf8_valid(sc->data + a, z - a, &bad))
                     rc = imdb_fail(e, IMDB_ERR_CORRUPT, "segment: invalid UTF-8 in column %s", col->name);
                 else if (col->vlen && z > a && imdb_utf8_chars(sc->data + a, z - a) > col->vlen) /* F3c */
@@ -1793,14 +1797,11 @@ int imdb_manifest_parse(const uint8_t *b, size_t len, imdb_manifest *m, imdb_err
         if (m->format >= 2) { /* format 2: version 1's key name (0 the default: <table>_pkey), outside lkey's spans */
             uint8_t kn = imdb_rd_u8(&r);
             if (r.err || kn > IMDB_MAX_IDENT) goto bad;
-            if (kn) { /* op 40's: a name, of a keyed version 1, never its default (one encoding) */
+            if (kn) { /* op 40's: a name, of a keyed version 1, its default too (f2keys Q2: every keyed CREATE after the step) */
                 const uint8_t *nb = imdb_rd_bytes(&r, kn);
-                char dn[IMDB_MAX_IDENT + 1];
                 if (!nb || !imdb_ident_valid((const char *)nb, kn) || !t->hist.nvers || !t->hist.vers[0].s.npk) goto bad;
                 memcpy(t->hist.kname0, nb, kn);
                 t->hist.kname0[kn] = 0;
-                imdb_key_default_name(t->hist.vers[0].s.name, dn);
-                if (!strcmp(dn, t->hist.kname0)) goto bad;
             }
         }
         t->changed = imdb_rd_u64(&r); /* F5c stage 2: changed at or after its last ALTER and its drop, at or before its commit */
@@ -1835,6 +1836,11 @@ int imdb_manifest_parse(const uint8_t *b, size_t len, imdb_manifest *m, imdb_err
             return vrc;
         }
         if (vrc || v->def->id != i || strcmp(v->def->name, v->name)) goto bad;
+        for (uint16_t q = 0; m->format < 2 && q < v->def->ncols; q++) /* format 2: a CHAR column in a manifest 22 alone */
+            if (v->def->cols[q].type == IMDB_T_CHAR) {
+                imdb_manifest_free(m);
+                return imdb_fail(e, IMDB_ERR_CORRUPT, "manifest: a view's CHAR column outside format 2");
+            }
     }
     if (r.err || r.off != send) goto bad;
     if (man_section(&r, IMDB_MAN_SEQUENCES, &send)) goto bad; /* F2a-2 (manifest 10): each sequence by id */

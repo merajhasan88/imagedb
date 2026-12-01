@@ -443,7 +443,7 @@ static void t_prep_param_values(void)
     const char *what[NB] = {"TEXT ff fe",      "TEXT with a NUL", "TEXT 65,536 bytes", "TEXT without its bytes",
                             "UUID of 3 bytes", "UUID of 17",      "FLOAT64 NaN",       "FLOAT64 infinity",
                             "FLOAT64 -0's key", "DECIMAL scale 39", "DECIMAL 10^38",    "BOOL 2",
-                            "TIMESTAMP past 9999", "DATE before 0001", "type 14"};
+                            "TIMESTAMP past 9999", "DATE before 0001", "type 15"};
     bad[0].type = IMDB_T_TEXT, bad[0].s = (const uint8_t *)"\xff\xfe", bad[0].len = 2;
     bad[1].type = IMDB_T_TEXT, bad[1].s = (const uint8_t *)"a\0b", bad[1].len = 3;
     bad[2].type = IMDB_T_TEXT, bad[2].s = (const uint8_t *)big, bad[2].len = IMDB_MAX_TEXT + 1;
@@ -458,7 +458,7 @@ static void t_prep_param_values(void)
     bad[11].type = IMDB_T_BOOL, bad[11].i = 2;
     bad[12].type = IMDB_T_TIMESTAMP, bad[12].i = INT64_MAX;
     bad[13].type = IMDB_T_DATE, bad[13].i = IMDB_DATE_MIN - 1;
-    bad[14].type = 14;
+    bad[14].type = IMDB_T_LAST + 1; /* format 2: 14 is CHAR(n) */
     imdb_value good[6];
     memset(good, 0, sizeof good);
     good[0].type = IMDB_T_TEXT, good[0].s = (const uint8_t *)"a", good[0].len = 1;

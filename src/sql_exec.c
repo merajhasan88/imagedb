@@ -257,7 +257,16 @@ static const chain_table *chain_of(const imdb_table *t)
     return t && t->s.name[0] == '\x01' ? (const chain_table *)(const void *)t : NULL;
 }
 
+/* f2keys K4: UPDATE ... FROM's and DELETE ... USING's keyless target t, its versions the source join's pairs read, one a row
+ * of the join's result in its order (join_materialize fills it; exec_join_write writes each by it) */
+typedef struct vid0hold {
+    const imdb_table *t;
+    uint64_t *v;
+    uint64_t n, cap;
+} vid0hold;
+
 typedef struct xctx {
+    vid0hold *vid0; /* f2keys K4: set by exec_join_write for a keyless target, passed to its source's run alone (run_nested) */
     imdb_session *ss;
     imdb_db *db;
     const char *sql;
@@ -295,6 +304,9 @@ typedef struct xctx {
     const struct xctx *up;
     imdb_param_desc *dpar; /* N2a: a describe's parameters (NULL: a run's): each $n's type, set by its first deciding use */
     uint16_t ndpar;
+    const struct sql_ptype *pdecl; /* format 2: a run's prepared statement's declared types (npdecl), a TEXT $n a TEXT beside a
+                                    * CHAR (PostgreSQL's p(text)); NULL: none */
+    uint16_t npdecl;
     const imdb_value *ddecl; /* N2a: a describe's declared $n (PREPARE p (types), imdb_prepare_ex): a value of its declared
                               * type (type 0: none declared), bound as a run's value of that type would be, for the run's verdict */
     struct xctx *root; /* E4: the statement's outermost context (NULL in that one): where its catalog views are built, once
@@ -883,10 +895,12 @@ static bool param_value_ok(const imdb_value *pv)
     if (pv->type == IMDB_T_ENUM) return true;
     imdb_column c;
     memset(&c, 0, sizeof c);
-    c.type = pv->type;
+    c.type = pv->type == IMDB_T_CHAR ? IMDB_T_TEXT : pv->type; /* format 2: a CHAR parameter by TEXT's rules (any length) */
     c.flags = IMDB_COL_NULLABLE;
     imdb_err ignored = {0};
-    return imdb_value_check(&c, pv, &ignored) == IMDB_OK;
+    imdb_value pt = *pv;
+    pt.type = c.type;
+    return imdb_value_check(&c, &pt, &ignored) == IMDB_OK;
 }
 
 /* N1b: a number's text as its literal would spell it (an INT64's digits, a DECIMAL's with its point), for the FLOAT64
@@ -1007,6 +1021,28 @@ static void dparam_zero(const imdb_column *c, imdb_value *out)
     if (c->type == IMDB_T_DECIMAL) out->wide = imdb_dec_wide(c->precision); /* F3e */
 }
 
+/* format 2, slice 5: a string (a literal's bytes, or a TEXT parameter's: the wire's one string type) as a CHAR column's
+ * value: padded to n characters into the statement's memory (excess blanks cut, else 22001), or, compared, as it is (any
+ * length: a comparison strips both sides, and a longer one is simply unequal) */
+static int char_lit(xctx *x, const imdb_column *c, const uint8_t *s, uint32_t len, bool compare, imdb_value *out, imdb_err *e)
+{
+    size_t bad;
+    if (len > IMDB_MAX_TEXT) return imdb_fail(e, IMDB_ERR_LIMIT, "column %s: CHAR longer than %u bytes", c->name, IMDB_MAX_TEXT);
+    if (len && !imdb_utf8_valid(s, len, &bad)) return imdb_fail(e, IMDB_ERR_INVALID, "column %s: invalid UTF-8 at byte %zu", c->name, bad);
+    uint32_t keep = len, pad = 0;
+    if (!compare && imdb_char_fit(c->vlen, s, len, false, &keep, &pad, e)) return e->code;
+    if ((uint64_t)keep + pad > IMDB_MAX_TEXT)
+        return imdb_fail(e, IMDB_ERR_LIMIT, "column %s: a CHAR(%u) value longer than %u bytes once padded", c->name, c->vlen, IMDB_MAX_TEXT);
+    uint8_t *buf = xalloc(x, (size_t)keep + pad, e);
+    if (!buf) return e->code;
+    if (keep) memcpy(buf, s, keep);
+    memset(buf + keep, ' ', pad);
+    out->type = IMDB_T_CHAR;
+    out->s = buf;
+    out->len = keep + pad;
+    return IMDB_OK;
+}
+
 static int bind_lit(xctx *x, const sql_lit *l, const imdb_column *c, bool compare, imdb_value *out, imdb_err *e)
 {
     memset(out, 0, sizeof *out);
@@ -1021,6 +1057,10 @@ static int bind_lit(xctx *x, const sql_lit *l, const imdb_column *c, bool compar
         }
         const imdb_value *pv = param_at(x, l);
         if (!pv) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u was not supplied", (unsigned)l->param);
+        if (c->type == IMDB_T_CHAR && !pv->null && (pv->type == IMDB_T_TEXT || pv->type == IMDB_T_CHAR)) { /* format 2: as its literal */
+            if (char_lit(x, c, pv->s, pv->len, compare, out, e)) return e->code;
+            return compare ? IMDB_OK : imdb_value_check(c, out, e);
+        }
         if (pv->type != c->type || (c->type == IMDB_T_DECIMAL && pv->scale != c->scale) ||
             (c->type == IMDB_T_ENUM && !pv->null && pv->eid != c->eid)) { /* F3g: an ENUM of the column's type */
             if (c->type == IMDB_T_ENUM && pv->type == IMDB_T_TEXT && !pv->null) {
@@ -1033,6 +1073,12 @@ static int bind_lit(xctx *x, const sql_lit *l, const imdb_column *c, bool compar
                     return e->code;
                 out->i = k;
                 out->eid = c->eid;
+            } else if (c->type == IMDB_T_TEXT && pv->type == IMDB_T_CHAR && !pv->null) { /* format 2: a CHAR (the C API's) as
+                                                                                    * its string: bpchar to text drops the padding */
+                if (!param_value_ok(pv))
+                    return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: not a value of a column type", (unsigned)l->param);
+                out->s = pv->s;
+                out->len = imdb_char_strip(pv->s, pv->len);
             } else if (param_as_literal(pv, (unsigned)l->param, c, compare, out, e)) {
                 return e->code; /* N1b: as its literal */
             }
@@ -1132,6 +1178,19 @@ static int bind_lit(xctx *x, const sql_lit *l, const imdb_column *c, bool compar
             }
             out->s = buf;
             out->len = (uint32_t)k;
+            break;
+        }
+        case IMDB_T_CHAR: { /* format 2: a string, PostgreSQL's bpchar input (char_lit) */
+            if (l->kind != LIT_STR) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATATYPE_MISMATCH, "column %s expects a string", c->name);
+            uint8_t *buf = xalloc(x, tl, e);
+            if (!buf) return e->code;
+            size_t k = 0;
+            for (size_t i = 0; i < tl; i++) {
+                buf[k++] = (uint8_t)txt[i];
+                if (txt[i] == '\'') i++; /* '' -> ' */
+            }
+            if (char_lit(x, c, buf, (uint32_t)k, compare, out, e)) return e->code;
+            if (compare) return IMDB_OK; /* compared stripped, any length (its UTF-8 checked) */
             break;
         }
         case IMDB_T_ENUM: { /* F3g: a string, a label of the column's type at the statement's read point */
@@ -1384,9 +1443,31 @@ static int bind_xlit(xctx *x, const sql_lit *l, imdb_xval *v, imdb_err *e)
 
 /* node k, if a string literal, read again as a timestamp of type t: a TIMESTAMP, or (P2) a TIMESTAMPTZ by its literal's
  * rules, its offset, its zone or the session's (a malformed one is the parse's error) */
+/* format 2: $n declared TEXT by its PREPARE (or imdb_prepare_ex): beside a CHAR a TEXT, a text comparison as PostgreSQL's p(text);
+ * an undeclared one a CHAR (its untyped $n resolved to bpchar) */
+static bool param_text_declared(const xctx *x, const sql_lit *l)
+{
+    return l->kind == LIT_PARAM && l->param && l->param <= x->npdecl && x->pdecl[l->param - 1].type == IMDB_T_TEXT &&
+           strcmp(x->pdecl[l->param - 1].tname, "varchar") != 0; /* a VARCHAR $n a CHAR beside one (PostgreSQL's p(varchar)) */
+}
+
 static int ts_lit(xctx *x, const sql_stmt *st, uint16_t k, uint8_t t, uint16_t eid, imdb_err *e)
 {
     const sql_expr *n = &st->ex[k];
+    if (t == IMDB_T_CHAR) { /* format 2: a string literal or a $n's TEXT beside a CHAR is a CHAR (PostgreSQL's unknown
+                            * resolved to bpchar), so it too is compared stripped: x = 'ab  ' finds 'ab'; 'ab  '::text is a
+                            * TEXT (a CAST, not a literal): a text comparison */
+        imdb_xnode *bn = &x->xn[k];
+        if (n->op == EX_LIT && (n->lit.kind == LIT_STR || (n->lit.kind == LIT_PARAM && !param_text_declared(x, &n->lit))) &&
+            bn->k.type == IMDB_T_TEXT &&
+            bn->type == IMDB_T_TEXT)
+            bn->k.type = bn->type = IMDB_T_CHAR;
+        else if ((n->op == EX_COL || n->op == EX_CAST) && bn->type == IMDB_T_TEXT && bn->width == 1) /* a VARCHAR column (an outer one too)
+                                                                                    * or cast (pg/c2j.out): PostgreSQL
+                                                                                    * converts it to bpchar (CHARP.md) */
+            bn->type = IMDB_T_CHAR; /* its value made a CHAR at the read (imdb_x_eval's EX_COL), so both sides strip */
+        return IMDB_OK;
+    }
     if (n->op != EX_LIT || n->lit.kind != LIT_STR) return IMDB_OK;
     int64_t us;
     const char *s = x->sql + n->lit.off; /* F3b: a DATE's and a TIME's by their own literal rules */
@@ -1438,7 +1519,8 @@ static bool is_ts(uint8_t t)
 {
     return t == IMDB_T_TIMESTAMP || t == IMDB_T_TIMESTAMPTZ || t == IMDB_T_DATE || t == IMDB_T_TIME || t == IMDB_T_UUID ||
            t == IMDB_T_BYTEA || t == IMDB_T_INTERVAL || /* F3d: a UUID's and a BYTEA's text forms too; F3f: an INTERVAL's */
-           t == IMDB_T_ENUM;                         /* F3g: an ENUM's label */
+           t == IMDB_T_ENUM ||                        /* F3g: an ENUM's label */
+           t == IMDB_T_CHAR;                         /* format 2: a CHAR's string (its own, compared stripped) */
 }
 
 /* CAST between the temporal types: TIMESTAMP and TIMESTAMPTZ each way (the session's zone), and (F3b) a TIMESTAMP's or
@@ -1526,10 +1608,13 @@ static int x_unify_all(xctx *x, const sql_stmt *st, const uint16_t *v, unsigned 
     for (unsigned i = 0; i < n; i++)
         if (is_ts(x->xn[v[i]].type)) ts = x->xn[v[i]].type, tse = x->xn[v[i]].eid;
     for (unsigned i = 0; ts && i < n; i++)
-        if (ts_lit(x, st, v[i], ts, tse, e)) return e->code;
+        if ((ts != IMDB_T_CHAR || st->ex[v[i]].op == EX_LIT) && ts_lit(x, st, v[i], ts, tse, e)) /* format 2: a CHAR's literal alone */
+            return e->code;
     *rt = imdb_xty_of(0, 0, 0);
     for (unsigned i = 0; i < n; i++)
         if (imdb_x_unify(rt, imdb_xty_of(x->xn[v[i]].type, x->xn[v[i]].scale, x->xn[v[i]].eid), what, e)) return e->code;
+    for (unsigned i = 0; rt->type == IMDB_T_CHAR && i < n; i++) /* format 2: a NULL among CHARs: no n (PostgreSQL's typmod -1) */
+        if (!x->xn[v[i]].type) rt->eid = 0;
     if (!rt->type) { /* N2a: a describe's undecided $n alone, TEXT (its unknown, as PostgreSQL resolves one: the describe answers
                      * for an unknown $n bound as TEXT, the front end's rule where nothing decides) */
         bool und = false;
@@ -1562,14 +1647,19 @@ static int xbind_s1(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
         } else if (a->type == IMDB_T_ENUM && n->ctype != IMDB_T_TEXT) {
             return imdb_fail(e, IMDB_ERR_INVALID, "CAST of an ENUM to %s is not defined (to TEXT: its label)", imdb_type_name(n->ctype));
         }
-        if (a->type && a->type != IMDB_T_TEXT && n->ctype != IMDB_T_TEXT && a->type != n->ctype && !(num && to_num) &&
+        if (n->ctype == IMDB_T_CHAR && x->db && x->db->log_format < 2) /* format 2, slice 5: a type of format 2's */
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "CAST to CHAR(n): CHAR(n) is a type of format 2");
+        bool str = a->type == IMDB_T_TEXT || a->type == IMDB_T_CHAR || n->ctype == IMDB_T_TEXT || n->ctype == IMDB_T_CHAR; /* format 2 */
+        if (a->type && !str && a->type != n->ctype && !(num && to_num) &&
             !dt_cast_ok(a->type, n->ctype)) /* P2: TIMESTAMP and TIMESTAMPTZ each way, by the session's zone; F3b: DATE, TIME */
             return imdb_fail(e, IMDB_ERR_INVALID, "CAST of %s to %s is not defined", imdb_type_name(a->type),
                              imdb_type_name(n->ctype));
         x_type_null(x, n->l, imdb_xty_of(n->ctype, n->cscale, teid));
         b->type = n->ctype;
         b->scale = n->ctype == IMDB_T_DECIMAL ? n->cscale : 0;
-        b->eid = teid;
+        b->eid = n->ctype == IMDB_T_CHAR ? n->cvlen : teid; /* format 2: CAST to CHAR(n): its n */
+        if (n->ctype == IMDB_T_TEXT && (n->cvlen || n->cvarchar) && x->db && x->db->log_format >= 2)
+            b->width = 1; /* format 2: a VARCHAR's (beside a CHAR a CHAR); a format-1 copy binds as before */
         return IMDB_OK;
     }
     uint16_t v[256];
@@ -1904,7 +1994,9 @@ static int bind_outer(xctx *x, const xscope *sc, uint16_t k, imdb_err *e)
     b->col = -1;
     b->type = os->s->cols[c].type;
     b->scale = os->s->cols[c].scale;
-    b->eid = os->s->cols[c].eid; /* F3g */
+    b->eid = os->s->cols[c].type == IMDB_T_CHAR ? os->s->cols[c].vlen : os->s->cols[c].eid; /* F3g; format 2: a CHAR's n */
+    if (os->s->cols[c].type == IMDB_T_TEXT) /* format 2: a VARCHAR's width 1 (ts_lit: beside a CHAR a CHAR, as its own column is); a TEXT's alone */
+        b->width = os->s->cols[c].vlen && x->db && x->db->log_format >= 2 ? 1 : 0;
     if (x->upv) imdb_x_from_value(&x->upv[c], &b->k);
     else if (!x->probe) /* P2 S11: a run for no row is an uncorrelated one's, whose bind-only pass read nothing around */
         return imdb_fail(e, IMDB_ERR_STATE, "a nested SELECT read a column around it in a run for no row");
@@ -1962,13 +2054,13 @@ static int bind_win(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
         if (xbind_v(x, sc, n->l, e)) return e->code;
         b->type = x->xn[n->l].type;
         b->scale = x->xn[n->l].scale;
-        b->eid = x->xn[n->l].eid;
+        b->eid = b->type == IMDB_T_CHAR ? 0 : x->xn[n->l].eid; /* format 2: a window's CHAR no n (PostgreSQL's) */
         if (n->x3) { /* the default: one type with the value (an untyped NULL takes the value's) */
             if (xbind_v(x, sc, n->x3, e)) return e->code;
             imdb_xty u = imdb_xty_of(b->type, b->scale, b->eid);
             if (imdb_x_unify(&u, imdb_xty_of(x->xn[n->x3].type, x->xn[n->x3].scale, x->xn[n->x3].eid), "LAG's and LEAD's value and default are", e))
                 return e->code;
-            b->type = u.type, b->scale = u.scale, b->eid = u.eid;
+            b->type = u.type, b->scale = u.scale, b->eid = u.type == IMDB_T_CHAR ? 0 : u.eid; /* format 2 */
             x_type_null(x, n->x3, u);
         }
         if (!b->type) b->type = IMDB_T_TEXT; /* LAG(NULL): a TEXT NULL, as SELECT NULL is */
@@ -1984,7 +2076,7 @@ static int bind_win(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
         if (n->agg == AGG_COUNT) return IMDB_OK;
         b->type = a->type;
         b->scale = a->scale;
-        b->eid = a->eid; /* F3g: MIN's and MAX's */
+        b->eid = a->type == IMDB_T_CHAR ? 0 : a->eid; /* F3g: MIN's and MAX's; format 2: a CHAR's n none */
         if (n->agg == AGG_AVG && a->type != IMDB_T_FLOAT64) { /* SUM / COUNT by the division rule, as AVG is (1e) */
             unsigned s = (a->type == IMDB_T_DECIMAL ? a->scale : 0u) + 6u;
             if (s > IMDB_X_MAX_SCALE) return imdb_fail(e, IMDB_ERR_LIMIT, "AVG of a DECIMAL past %u decimal places", IMDB_X_MAX_SCALE - 6);
@@ -2031,8 +2123,10 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
         b->col = (int16_t)c;
         b->type = cd->type;
         b->scale = cd->scale;
-        b->eid = cd->eid; /* F3g */
-        b->width = cd->type == IMDB_T_INT64 ? cd->precision : 0; /* N2a */
+        b->eid = cd->type == IMDB_T_CHAR ? cd->vlen : cd->eid; /* F3g; format 2: a CHAR column's n (a view column's, op 20) */
+        b->width = cd->type == IMDB_T_INT64 ? cd->precision
+                   : cd->type == IMDB_T_TEXT && cd->vlen && x->db && x->db->log_format >= 2 ? 1 : 0; /* N2a; format 2 (a format-2 copy's alone): 1 a VARCHAR
+                                                                                             * column's (ts_lit: beside a CHAR, one) */
         return IMDB_OK;
     }
     case EX_AGG: {
@@ -2051,7 +2145,7 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
             if ((n->agg == AGG_SUM || n->agg == AGG_AVG) && !num && !(n->agg == AGG_SUM && a->type == IMDB_T_INTERVAL)) /* F3f */
                 return imdb_fail(e, IMDB_ERR_INVALID, n->agg == AGG_SUM ? "SUM needs an INT64, DECIMAL, FLOAT64 or INTERVAL value"
                                                                       : "AVG needs an INT64, DECIMAL or FLOAT64 value");
-            if (n->agg != AGG_COUNT) b->type = a->type, b->scale = a->scale, b->eid = a->eid; /* F3g: MIN's and MAX's */
+            if (n->agg != AGG_COUNT) b->type = a->type, b->scale = a->scale, b->eid = a->type == IMDB_T_CHAR ? 0 : a->eid; /* F3g: MIN's and MAX's; format 2: a CHAR's n none (PostgreSQL's typmod -1) */
             if (n->agg == AGG_AVG && a->type != IMDB_T_FLOAT64) { /* 1e: SUM / COUNT by the division rule: six more places */
                 unsigned s = (a->type == IMDB_T_DECIMAL ? a->scale : 0u) + 6u;
                 if (s > IMDB_X_MAX_SCALE)
@@ -2101,7 +2195,11 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
             imdb_xlist_start(&it, sc->st, n->r);
             for (uint16_t a = imdb_xlist_next(&it); a; a = imdb_xlist_next(&it)) {
                 if (xbind_v(x, sc, a, e)) return e->code;
-                if (is_ts(x->xn[n->l].type) && ts_lit(x, sc->st, a, x->xn[n->l].type, x->xn[n->l].eid, e)) return e->code;
+                uint16_t nd = x->npdecl;
+                x->npdecl = 0; /* format 2: beside a CHAR, IN's $n a CHAR whatever its PREPARE declares (PostgreSQL 14's) */
+                int rl = is_ts(x->xn[n->l].type) && ts_lit(x, sc->st, a, x->xn[n->l].type, x->xn[n->l].eid, e);
+                x->npdecl = nd;
+                if (rl) return e->code;
                 uint8_t ta = x->xn[n->l].type, tb = x->xn[a].type;
                 if (tb && !imdb_x_comparable(imdb_xty_of(ta, 0, x->xn[n->l].eid), imdb_xty_of(tb, 0, x->xn[a].eid)))
                     return imdb_fail(e, IMDB_ERR_INVALID, "IN compares %s with %s: values are not converted",
@@ -2116,7 +2214,8 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
                 uint16_t o = q == 0 ? n->l : q == 1 ? n->r : n->x3;
                 if (o && x->xn[o].dparam && !x->xn[o].type) x_type_null(x, o, imdb_xty_of(IMDB_T_TEXT, 0, 0));
             }
-            if (x->xn[n->l].type != IMDB_T_TEXT || x->xn[n->r].type != IMDB_T_TEXT ||
+            if ((x->xn[n->l].type != IMDB_T_TEXT && x->xn[n->l].type != IMDB_T_CHAR) || /* format 2: a CHAR matched padded */
+                x->xn[n->r].type != IMDB_T_TEXT ||
                 (n->x3 && x->xn[n->x3].type != IMDB_T_TEXT))
                 return imdb_fail(e, IMDB_ERR_INVALID, "LIKE takes TEXT values");
             return IMDB_OK;
@@ -2371,6 +2470,8 @@ static bool lit_null(const xctx *x, const sql_lit *l)
 
 /* One predicate on column col of q's table. post: evaluated on a row a LEFT join may have
  * NULL-extended, so IS NULL is a real test even on a NOT NULL column. */
+static bool char_text_param(const xctx *x, const sql_cmp *c, const imdb_column *cd); /* format 2 (below) */
+
 static int bind_pred(xctx *x, const sql_cmp *c, int col, bool post, qspec *q, imdb_err *e)
 {
     imdb_table *t = q->t;
@@ -2390,6 +2491,8 @@ static int bind_pred(xctx *x, const sql_cmp *c, int col, bool post, qspec *q, im
     }
     if (lit_null(x, &c->a) || (c->op == CMP_BETWEEN && lit_null(x, &c->b))) /* N1b: a NULL parameter as a literal NULL */
         return imdb_fail(e, IMDB_ERR_INVALID, "a comparison with NULL is never true; use IS NULL or IS NOT NULL");
+    if (char_text_param(x, c, cd))
+        return imdb_fail(e, IMDB_ERR_INVALID, "a CHAR compared with a parameter declared TEXT"); /* format 2: falls_back's residual */
     if (bind_lit(x, &c->a, cd, true, &b->a, e)) return e->code;
     if (c->op == CMP_BETWEEN && bind_lit(x, &c->b, cd, true, &b->b, e)) return e->code;
     /* Parameters obey the same rule as literal NULL. Never interpret a
@@ -2417,6 +2520,15 @@ static int bind_pred(xctx *x, const sql_cmp *c, int col, bool post, qspec *q, im
     if (c->op == CMP_EQ) note_key_eq(&t->s, q, col, q->np - 1);
     if (c->op == CMP_EQ && col == t->s.subject && q->subj_pred < 0) q->subj_pred = q->np - 1;
     return IMDB_OK;
+}
+
+/* format 2: a flat comparison of a CHAR column with a $n its PREPARE declared TEXT: compared as text (PostgreSQL's p(text)),
+ * so never through the key, an index or a zone: bind_pred refuses it and falls_back makes it the tree's residual, by this
+ * one condition (every flat conjunct has its comparison node, nl: sql_parse.c conjunct) */
+static bool char_text_param(const xctx *x, const sql_cmp *c, const imdb_column *cd)
+{
+    return cd->type == IMDB_T_CHAR && !c->lx && c->nl && c->op != CMP_ISNULL && c->op != CMP_NOTNULL &&
+           (param_text_declared(x, &c->a) || (c->op == CMP_BETWEEN && param_text_declared(x, &c->b)));
 }
 
 static bool falls_back(const xctx *x, const sql_cmp *c, const imdb_column *cd);
@@ -2839,8 +2951,9 @@ static void key_enc(imdb_buf *b, const imdb_xval *v)
     imdb_buf_put_u8(b, v->null ? 0 : 1);
     if (v->null) return;
     if (imdb_type_bytes(v->type)) {
-        imdb_buf_put_u32(b, v->len);
-        if (v->len) imdb_buf_put(b, v->s, v->len);
+        uint32_t l = v->type == IMDB_T_CHAR ? imdb_char_strip(v->s, v->len) : v->len; /* format 2: a CHAR's key stripped */
+        imdb_buf_put_u32(b, l);
+        if (l) imdb_buf_put(b, v->s, l);
     } else if (v->type == IMDB_T_INTERVAL) { /* F3f: the triple, its identity (a correlated subquery's memo) */
         imdb_buf_put_u32(b, (uint32_t)v->mon);
         imdb_buf_put_u32(b, (uint32_t)v->day);
@@ -2913,6 +3026,8 @@ static bool falls_back(const xctx *x, const sql_cmp *c, const imdb_column *cd)
 {
     bool num_a = num_lit(x, &c->a);
     bool num_b = c->op != CMP_BETWEEN || num_lit(x, &c->b);
+    if (char_text_param(x, c, cd))
+        return true; /* format 2: a $n declared TEXT beside a CHAR: compared as text, by the tree (PostgreSQL's p(text)) */
     return !c->lx && c->nl && c->op != CMP_ISNULL && c->op != CMP_NOTNULL && num_a && num_b &&
            (cd->type == IMDB_T_INT64 || cd->type == IMDB_T_DECIMAL || cd->type == IMDB_T_FLOAT64);
 }
@@ -3364,6 +3479,7 @@ static int rset_table(xctx *x, xrset *rs, imdb_err *e)
         col->type = r->ctype[c];
         col->scale = r->cscale[c];
         col->eid = r->ctype[c] == IMDB_T_ENUM ? r->ceid[c] : 0; /* F3g */
+        if (col->type == IMDB_T_CHAR) col->vlen = r->ceid[c]; /* format 2: its n where known (its values n characters each) */
         if (col->type == IMDB_T_ENUM && !col->eid) return imdb_fail(e, IMDB_ERR_STATE, "a nested SELECT's ENUM column %s has no type", col->name);
         if (col->type == IMDB_T_DECIMAL && col->scale > IMDB_DEC_MAX_DIGITS)
             return imdb_fail(e, IMDB_ERR_LIMIT, "a nested SELECT's DECIMAL %s has more than 38 places: CAST it", col->name);
@@ -3431,7 +3547,9 @@ static int run_nested(xctx *x, const sql_stmt *in, imdb_result *r, uint8_t mode,
               .deadline_cap = x->deadline_cap, .row_cap = x->row_cap, .checks = x->checks, .ticks = x->ticks,
               .next_check = x->next_check, .tested = x->tested, .nested = true, .vdepth = x->vdepth, .deps = x->deps, .grow_t = x->grow_t, .vbind = x->vbind,
               .vat = x->vat,
-              .root = x->root ? x->root : x, .dpar = x->dpar, .ndpar = x->ndpar, .ddecl = x->ddecl};
+              .root = x->root ? x->root : x, .dpar = x->dpar, .ndpar = x->ndpar, .ddecl = x->ddecl,
+              .vid0 = mode == NEST_SOURCE ? x->vid0 : NULL, /* f2keys K4: a write's source alone */
+              .pdecl = x->pdecl, .npdecl = x->npdecl}; /* format 2: the declared types (a TEXT $n beside a CHAR) */
     s.env.check = xenv_check;
     s.env.subq = xenv_subq;
     s.env.ctx = &s;
@@ -3498,6 +3616,87 @@ static bool cte_self(const sql_stmt *c, const char *name); /* P2 S5 */
 static int cte_rename(const sql_stmt *c, const char *name, imdb_result *r, imdb_err *e);
 static int rset_recursive(xctx *x, const sql_stmt *c, const char *name, xrset *rs, imdb_err *e);
 
+/* D42 #6: generate_series(start, stop [, step]) in FROM, in's arguments (the parser's: SELECT of them alone, no column),
+ * as a row set's rows: the arguments' one row computed by run_nested as a derived table's (the statement's snapshot,
+ * parameters, limits), typed by its bind-only pass where nothing runs (a describe, a bind-only pass: no row made). An
+ * untyped NULL argument takes the others' type; a NULL argument makes no row (PostgreSQL's strict function). The rows
+ * are counted from the arguments in unsigned 64-bit arithmetic, held to IMDB_MAX_SERIES_ROWS and the statement's
+ * workspace before anything is allocated, then made one by one, each counted by the row limit and the cancel's cadence;
+ * the value after the last is never computed, so nothing wraps at INT64's ends (PostgreSQL stops there). The result is
+ * held whole (streaming the series is a later piece) */
+_Static_assert(IMDB_MAX_SERIES_ROWS * sizeof(imdb_cell) <= IMDB_MAX_STATEMENT_MEMORY, "a series' cells within a statement's most");
+static int srf_rows(xctx *x, const sql_stmt *in, const char *name, imdb_result *out, imdb_err *e)
+{
+    bool probe = x->probe || x->dpar;
+    imdb_result a;
+    imdb_result_init(&a);
+    int rc = run_nested(x, in, &a, probe ? NEST_TPROBE : NEST_TABLE, NULL, NULL, NULL, NULL, e);
+    uint8_t n = (uint8_t)in->nitems;
+    int64_t v[3] = {0, 0, 1};
+    bool isnull = false, known = false;
+    for (uint8_t j = 0; !rc && j < n; j++) {
+        const sql_expr *ex = &in->ex[in->items[j].expr];
+        bool nlit = ex->op == EX_LIT && ex->lit.kind == LIT_NULL, untyped = nlit; /* NULL as written: the others' type */
+        uint16_t pn = ex->op == EX_LIT && ex->lit.kind == LIT_PARAM ? ex->lit.param : 0;
+        if (pn && x->dpar && pn <= x->ndpar && !x->dpar[pn - 1].type && !(x->ddecl && x->ddecl[pn - 1].type))
+            untyped = true; /* a describe's undeclared $n: typed below by the others */
+        if (!untyped && a.ctype[j] != IMDB_T_INT64)
+            rc = imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION, "generate_series's argument %u is %s: imagedb's "
+                             "takes integers (SMALLINT, INTEGER and BIGINT, as BIGINT)", j + 1u,
+                             a.ctype[j] ? imdb_type_name(a.ctype[j]) : "of no known type");
+        known |= !untyped;
+        if (rc || probe || !a.nrows) continue;
+        const imdb_cell *cl = &a.cells[j];
+        if (nlit || cl->null || cl->v.null) {
+            isnull = true;
+            continue;
+        }
+        if (cl->wide && (cl->i128 < INT64_MIN || cl->i128 > INT64_MAX))
+            rc = imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "generate_series's argument %u is past BIGINT", j + 1u);
+        else v[j] = cl->wide ? (int64_t)cl->i128 : cl->v.i;
+    }
+    if (!rc && !known)
+        rc = imdb_fail(e, IMDB_ERR_INVALID, "function generate_series(unknown, unknown) is not unique: declare its parameters' "
+                                            "types (PREPARE p (bigint, bigint) AS ...) or CAST one");
+    for (uint8_t j = 0; !rc && x->dpar && j < n; j++) { /* a describe: an undeclared $n is a BIGINT, as the others */
+        const sql_expr *ex = &in->ex[in->items[j].expr];
+        if (ex->op == EX_LIT && ex->lit.kind == LIT_PARAM && ex->lit.param <= x->ndpar) dparam_note(x, ex->lit.param, IMDB_T_INT64, 0, 0, 0);
+    }
+    if (!rc && !probe && a.nrows != 1) rc = imdb_fail(e, IMDB_ERR_STATE, "generate_series's arguments made no row");
+    imdb_result_free(&a);
+    if (rc) return rc;
+    res_cols(out, 1);
+    res_name(out, 0, in->cte_ncols ? in->cte_col[0] : name);
+    out->ctype[0] = IMDB_T_INT64;
+    out->byte_cap = workspace_of(x->ss);
+    if (probe || isnull) return IMDB_OK; /* typed, no row */
+    if (!v[2]) return imdb_fail(e, IMDB_ERR_INVALID, "step size cannot equal zero"); /* PostgreSQL's 22023 */
+    uint64_t rows = 0;
+    if (v[2] > 0 ? v[0] <= v[1] : v[0] >= v[1]) {
+        uint64_t span = v[2] > 0 ? (uint64_t)v[1] - (uint64_t)v[0] : (uint64_t)v[0] - (uint64_t)v[1]; /* exact: 0 .. 2^64 - 1 */
+        uint64_t mag = v[2] > 0 ? (uint64_t)v[2] : 0 - (uint64_t)v[2];                             /* |step|, INT64_MIN's too */
+        if (imdb_add_ovf(span / mag, (uint64_t)1, &rows)) rows = UINT64_MAX; /* 2^64 rows: past the bound */
+    }
+    uint64_t bytes;
+    if (rows > IMDB_MAX_SERIES_ROWS)
+        return imdb_fail(e, IMDB_ERR_LIMIT, "generate_series of %llu rows: past %llu, the most one makes (its rows are held "
+                         "whole)", (unsigned long long)rows, (unsigned long long)IMDB_MAX_SERIES_ROWS);
+    if (imdb_mul_ovf(rows, (uint64_t)sizeof(imdb_cell), &bytes) || bytes > out->byte_cap)
+        return imdb_fail(e, IMDB_ERR_LIMIT, "generate_series of %llu rows: past the statement's workspace of %llu bytes (narrow it, "
+                         "or SET statement_memory)", (unsigned long long)rows, (unsigned long long)out->byte_cap);
+    if (rows) { /* the cells at once (no growth past them): the memory ceiling refuses them whole, before any row */
+        if (!(out->cells = imdb_alloc_array(rows, sizeof *out->cells, e))) return e->code;
+        out->caprows = rows;
+    }
+    for (uint64_t i = 0; i < rows; i++) { /* start + i * step, mod 2^64: exact, each within the range; none past the last */
+        if (xtick(x, 1, e) || xtested(x, 1, e)) return e->code;
+        imdb_cell *c = res_row(out, e);
+        if (!c) return e->code;
+        res_put_int(out, c, (int64_t)((uint64_t)v[0] + i * (uint64_t)v[2]));
+    }
+    return res_finish(out, e);
+}
+
 static int rset_prepare(xctx *x, const sql_stmt *st, bool lazy, imdb_err *e)
 {
     if (x->dpar) lazy = true; /* N2a: a describe runs no nested SELECT: an expression's typed when it binds, never needed */
@@ -3517,6 +3716,7 @@ static int rset_prepare(xctx *x, const sql_stmt *st, bool lazy, imdb_err *e)
         bool def = false;
         int rc = st->sub_name[i][0] && cte_self(st->sub[i], st->sub_name[i]) /* P2 S5 */
                      ? rset_recursive(x, st->sub[i], st->sub_name[i], rs, e)
+                 : st->sub[i]->srf ? srf_rows(x, st->sub[i], st->sub_name[i], &rs->r, e) /* D42 #6 */
                      : run_nested(x, st->sub[i], &rs->r,
                                   !st->sub_name[i][0] ? (uint8_t)(NEST_FIRST | (sub_exists(st, i) ? NEST_PRES : 0)) /* P2 S11 */
                                   : x->probe || x->dpar ? NEST_TPROBE /* N2a: a describe's derived table typed, not run */
@@ -5676,6 +5876,7 @@ static bool dcast_name(const xctx *x, const sql_stmt *st, const sql_item *it, ch
                      : top->ctype == IMDB_T_UUID ? "uuid"
                      : top->ctype == IMDB_T_BYTEA ? "bytea"
                      : top->ctype == IMDB_T_INTERVAL ? "interval"
+                     : top->ctype == IMDB_T_CHAR ? "bpchar" /* format 2 */
                      : top->ctype == IMDB_T_ENUM ? top->col
                                                  : NULL;
     if (!tn) return false;
@@ -5812,7 +6013,8 @@ static uint16_t col_facet(const xctx *x, const imdb_schema *s, int c)
 {
     if (!s || c < 0 || c >= s->ncols || s->id >= x->db->nt || !x->db->t[s->id] || &x->db->t[s->id]->s != s) return 0;
     const imdb_column *k = &s->cols[c];
-    return k->type == IMDB_T_INT64 || k->type == IMDB_T_DECIMAL ? k->precision : k->type == IMDB_T_TEXT ? k->vlen : 0;
+    return k->type == IMDB_T_INT64 || k->type == IMDB_T_DECIMAL ? k->precision
+           : k->type == IMDB_T_TEXT || k->type == IMDB_T_CHAR ? k->vlen : 0; /* format 2: a CHAR's n */
 }
 
 /* P2 S4: a SELECT result's column types as the statement bound them, which a nested SELECT's pseudo table takes as its
@@ -5828,7 +6030,7 @@ static void col_types(const xctx *x, const sql_stmt *st, const sink *k, const im
         if (st->star) {
             ty = s->cols[i].type;
             sc = s->cols[i].scale;
-            ei = s->cols[i].eid;
+            ei = s->cols[i].type == IMDB_T_CHAR ? s->cols[i].vlen : s->cols[i].eid; /* format 2: a CHAR's n */
             pc = col_facet(x, s, i); /* s101 */
         } else if (st->items[i].expr) {
             ty = x->xn[st->items[i].expr].type ? x->xn[st->items[i].expr].type : IMDB_T_TEXT;
@@ -5839,13 +6041,14 @@ static void col_types(const xctx *x, const sql_stmt *st, const sink *k, const im
         } else if (k && k->item_col[i] >= 0) {
             ty = s->cols[k->item_col[i]].type;
             sc = s->cols[k->item_col[i]].scale;
-            ei = s->cols[k->item_col[i]].eid;
+            ei = s->cols[k->item_col[i]].type != IMDB_T_CHAR ? s->cols[k->item_col[i]].eid
+                 : st->items[i].agg == AGG_NONE ? s->cols[k->item_col[i]].vlen : 0; /* format 2: a CHAR's n, an aggregate's none */
             if (st->items[i].agg == AGG_NONE || ((st->items[i].agg == AGG_MIN || st->items[i].agg == AGG_MAX) && ty == IMDB_T_INT64))
                 pc = col_facet(x, s, k->item_col[i]); /* s101: PostgreSQL's max(int2) an int2; its max(varchar) a text */
         }
         r->ctype[i] = ty;
         r->cscale[i] = sc;
-        r->ceid[i] = ty == IMDB_T_ENUM ? ei : 0;
+        r->ceid[i] = ty == IMDB_T_ENUM || ty == IMDB_T_CHAR ? ei : 0; /* format 2: a CHAR's n where its sources agree, else 0 */
         r->cprec[i] = pc;
         /* N1b: a SUM, plain or a tree whose root is one (DISTINCT, FILTER), holds 38 digits in an i128; a tree over a SUM
          * is held to its type (an overflow is an error), a window's SUM is exec_window's */
@@ -6510,7 +6713,7 @@ static int expand_view(xctx *x, const sql_stmt *st, imdb_view *v, imdb_table **o
     bool same = rs->r.ncols == d->ncols;
     for (uint16_t c = 0; same && c < d->ncols; c++)
         same = rs->r.ctype[c] == d->cols[c].type && (d->cols[c].type != IMDB_T_DECIMAL || rs->r.cscale[c] == d->cols[c].scale) &&
-               (d->cols[c].type != IMDB_T_ENUM || rs->r.ceid[c] == d->cols[c].eid); /* F3g */
+               ((d->cols[c].type != IMDB_T_ENUM && d->cols[c].type != IMDB_T_CHAR) || rs->r.ceid[c] == d->cols[c].eid); /* F3g; format 2: n */
     if (!same) return imdb_fail(e, IMDB_ERR_STATE, "view %s no longer matches its definition", v->name);
     for (uint16_t c = 0; c < d->ncols; c++) { /* s106: a view's column's origin the view's own (PostgreSQL's: its OID, the column's number) */
         res_name(&rs->r, c, d->cols[c].name);
@@ -7367,6 +7570,7 @@ static const char *pgx_form(uint8_t pgx)
          : pgx & PGX_QCALL  ? "pg_catalog.f(...) call"
          : pgx & PGX_REGEX  ? "regular expression operator (~, ~*, !~, !~*)"
          : pgx & PGX_SCHEMAS ? "current_schemas(...) (= ANY or a subscript)"
+         : pgx & PGX_SERIES ? "generate_series(...) in FROM" /* D42 #6 */
                             : NULL;
 }
 
@@ -7469,7 +7673,7 @@ static int exec_create_view(xctx *x, const sql_stmt *st, imdb_result *r, imdb_er
             snprintf(def->cols[c].name, sizeof def->cols[c].name, "%s", st->nset ? st->set_cols[c] : pr.names[c]);
             def->cols[c].type = pr.ctype[c];
             def->cols[c].scale = pr.ctype[c] == IMDB_T_DECIMAL ? pr.cscale[c] : 0;
-            def->cols[c].eid = pr.ctype[c] == IMDB_T_ENUM ? pr.ceid[c] : 0; /* F3g */
+            def->cols[c].eid = pr.ctype[c] == IMDB_T_ENUM || pr.ctype[c] == IMDB_T_CHAR ? pr.ceid[c] : 0; /* F3g; format 2: a CHAR's n */
         }
         if (deps->n) memcpy(def->deps, deps->d, deps->n * sizeof *def->deps);
         memcpy(def->text, x->sql + st->body_off, st->body_len);
@@ -7575,12 +7779,21 @@ static void drop_status(imdb_result *r, const char *verb, const char *const *nam
 /* s89 (P1): a CREATE TABLE's UNIQUE constraints as index definitions over st->schema, each checked by imdb_index_check (the
  * one function CREATE INDEX asks) before the table commits: its name the CONSTRAINT's or PostgreSQL's t_a_b_key (1, 2, ...
  * after it while an index, or an earlier one of this statement, holds the name); two of one name refused */
-static int uniq_defs(xctx *x, const sql_stmt *st, imdb_index_def *d, imdb_err *e)
+static int uniq_defs(xctx *x, const sql_stmt *st, imdb_index_def *d, const char *kname, imdb_err *e)
 {
     for (uint8_t u = 0; u < st->nuniq; u++) {
+        /* f2keys K1 (format 2): the CREATE's key is named first (PostgreSQL's): a UNIQUE given its name, or the table's, a
+         * relation's (42P07); one to choose passes it and every relation (KEYSP.md k1o) */
+        const char *given = st->uniq[u].name;
+        if (given[0] && x->db->log_format >= 2 && (!strcmp(given, kname) || !strcmp(given, st->schema.name)))
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_TABLE, "relation \"%s\" already exists", given);
+        for (uint8_t i = 0; given[0] && x->db->log_format >= 2 && i < st->nchecks + st->nfks; i++) /* f2keys K2: one name space */
+            if (!strcmp(given, i < st->nchecks ? st->checks[i].name : st->fks[i - st->nchecks].name))
+                return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_OBJECT, "constraint \"%s\" for relation \"%s\" already exists",
+                                   given, st->schema.name);
         const sql_uniq *q = &st->uniq[u];
         memset(&d[u], 0, sizeof d[u]);
-        d[u].flags = IMDB_INDEX_UNIQUE;
+        d[u].flags = IMDB_INDEX_UNIQUE | (x->db->log_format >= 2 ? IMDB_INDEX_CONSTRAINT : 0u); /* f2keys K2: format 2's mark */
         d[u].ncols = q->ncols;
         for (uint8_t c = 0; c < q->ncols; c++) d[u].cols[c] = (uint16_t)imdb_schema_col(&st->schema, q->cols[c]);
         if (q->name[0]) {
@@ -7595,6 +7808,7 @@ static int uniq_defs(xctx *x, const sql_stmt *st, imdb_index_def *d, imdb_err *e
                 if (strlen(nm) > IMDB_MAX_IDENT || k > 99)
                     return imdb_fail(e, IMDB_ERR_LIMIT, "a UNIQUE constraint's own name past %u bytes: name it (CONSTRAINT name UNIQUE)", IMDB_MAX_IDENT);
                 bool held = imdb_index_find(x->db, nm, NULL) != NULL;
+                if (x->db->log_format >= 2) held = held || !strcmp(nm, kname) || imdb_relation_named(x->db, nm); /* f2keys K1 */
                 for (uint8_t v = 0; v < u && !held; v++) held = !strcmp(d[v].name, nm);
                 if (!held) break;
             }
@@ -7604,6 +7818,35 @@ static int uniq_defs(xctx *x, const sql_stmt *st, imdb_index_def *d, imdb_err *e
             if (!strcmp(d[v].name, d[u].name)) return imdb_fail(e, IMDB_ERR_INVALID, "two UNIQUE constraints named %s", d[u].name);
         if (imdb_index_check(x->db, &st->schema, &d[u], e)) return e->code;
     }
+    return IMDB_OK;
+}
+
+/* f2keys K1 (format 2, at the statement's entry): a CREATE's key named as PostgreSQL 14 names it (KEYSP.md): a given name a
+ * relation holds, the table's own among them, 42P07, one of the statement's CHECKs or FOREIGN KEYs holds 42710; else its
+ * choice past every relation, every table's CHECK and FOREIGN KEY and the statement's own CHECKs (PostgreSQL makes them
+ * before the key's index, its FOREIGN KEYs after: one of those named as the choice 42710). The name goes to op 40 unless it
+ * is the default (imdb_create_table_key_name) */
+static int create_key_name(xctx *x, const sql_stmt *st, char out[IMDB_MAX_IDENT + 1], imdb_err *e)
+{
+    const char *tn = st->schema.name;
+    char ck[IMDB_MAX_CHECKS][IMDB_MAX_IDENT + 1];
+    uint16_t nck = 0;
+    for (uint8_t i = 0; i < st->nchecks; i++)
+        if (st->checks[i].name[0]) snprintf(ck[nck++], sizeof ck[0], "%s", st->checks[i].name);
+    if (st->pk_cname[0]) {
+        if (!strcmp(st->pk_cname, tn) || imdb_relation_named(x->db, st->pk_cname))
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_TABLE, "relation \"%s\" already exists", st->pk_cname);
+        for (uint16_t i = 0; i < nck; i++)
+            if (!strcmp(ck[i], st->pk_cname))
+                return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_OBJECT, "constraint \"%s\" for relation \"%s\" already exists",
+                                   st->pk_cname, tn);
+        snprintf(out, IMDB_MAX_IDENT + 1, "%s", st->pk_cname);
+    } else {
+        imdb_key_choose_name(x->db, tn, (const char(*)[IMDB_MAX_IDENT + 1])ck, nck, out);
+    }
+    for (uint8_t i = 0; i < st->nfks; i++)
+        if (st->fks[i].name[0] && !strcmp(st->fks[i].name, out))
+            return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_OBJECT, "constraint \"%s\" for relation \"%s\" already exists", out, tn);
     return IMDB_OK;
 }
 
@@ -7747,6 +7990,49 @@ static int drop_dependents(xctx *x, imdb_table *const *tables, uint8_t nt, imdb_
     if (!rc) cnote_send(&cn, r);
     imdb_buf_free(&cn.det);
     return rc;
+}
+
+/* f2keys K5: ALTER TABLE t DROP CONSTRAINT <its key> CASCADE (format 2; KEYSP.md k5a, k5e): every live FOREIGN KEY referencing
+ * t, a self-reference too, dropped first, each its own commit (op 22's kind 14 on its table: replay refuses the key's drop while
+ * one references it), then the key (kind 16); PostgreSQL's NOTICE of what went (cnote). It commits as it goes when a FOREIGN KEY
+ * goes: outside an explicit transaction alone, a failure part way saying what committed (dlog) */
+static int drop_key_cascade(xctx *x, imdb_table *t, imdb_op *ko, imdb_result *r, imdb_err *e)
+{
+    imdb_db *db = x->db;
+    bool any = false;
+    for (uint32_t ci = 0; ci < db->nt && !any; ci++)
+        for (uint16_t f = 0; db->t[ci] && !db->t[ci]->dropped_at && f < db->t[ci]->hist.nfk; f++) any |= db->t[ci]->hist.fk[f].parent == t->s.id;
+    if (any && !x->autocommit)
+        return imdb_fail(e, IMDB_ERR_STATE, "ALTER TABLE ... DROP CONSTRAINT ... CASCADE commits as it goes: run it outside an explicit "
+                                            "transaction");
+    dlog dl = {0};
+    cnote cn;
+    memset(&cn, 0, sizeof cn);
+    cn.verb = "drop";
+    imdb_buf_init(&cn.det);
+    int rc = IMDB_OK;
+    for (uint32_t ci = 0; !rc && ci < db->nt; ci++) {
+        imdb_table *c = db->t[ci];
+        if (!c || c->dropped_at) continue;
+        char fkn[IMDB_MAX_FKS][IMDB_MAX_IDENT + 1]; /* named first: a drop pends until the next commit */
+        uint16_t nf = 0;
+        for (uint16_t f = 0; f < c->hist.nfk && nf < IMDB_MAX_FKS; f++)
+            if (c->hist.fk[f].parent == t->s.id) snprintf(fkn[nf++], sizeof fkn[0], "%s", c->hist.fk[f].name);
+        for (uint16_t f = 0; !rc && f < nf; f++) {
+            imdb_op o;
+            memset(&o, 0, sizeof o);
+            o.akind = IMDB_ALTER_DROP_FK;
+            o.aname = fkn[f];
+            if (dl.k && dnext(x, &dl, e)) rc = e->code;
+            else if (imdb_alter_table(db, c, &o, e)) rc = e->code;
+            else dlog_add(&dl, "foreign key", fkn[f]), cnote_add(&cn, "constraint", fkn[f], c->s.name);
+        }
+    }
+    if (!rc && dl.k && dnext(x, &dl, e)) rc = e->code;
+    if (!rc && imdb_alter_table(db, t, ko, e)) rc = e->code; /* the key: committed by the statement */
+    if (!rc) cnote_send(&cn, r);
+    imdb_buf_free(&cn.det);
+    return rc ? dlog_fail(e, &dl) : IMDB_OK;
 }
 
 /* s89 (M4): DROP TABLE [IF EXISTS] a, b
@@ -8165,6 +8451,8 @@ static int chk_types(const sql_stmt *st, const imdb_xnode *xn, uint16_t k, uint6
             return imdb_fail(e, IMDB_ERR_INVALID, "%s reads no ENUM value yet: a later step (deferred.md D27)", w);
         if (xn[k].type == IMDB_T_INTERVAL) /* F3f: the verifiers' evaluators lack it (deferred.md D26) */
             return imdb_fail(e, IMDB_ERR_INVALID, "%s reads no INTERVAL value yet: a later step (deferred.md D26)", w);
+        if (xn[k].type == IMDB_T_CHAR) /* format 2, slice 5: the auditor's evaluator has no CHAR yet */
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "%s reads no CHAR(n) value yet: a later piece of format 2", w);
         if (x->op == EX_LIT && x->lit.kind != LIT_NULL && xn[k].type == IMDB_T_TIMESTAMPTZ) /* a NULL is no instant */
             return imdb_fail(e, IMDB_ERR_INVALID, "%s reads no TIMESTAMPTZ literal: it would be read in a session's zone", w);
     }
@@ -8180,7 +8468,7 @@ static bool gen_assignable(uint8_t ty, const imdb_column *c)
 {
     if (c->type == IMDB_T_INT64) return ty == IMDB_T_INT64;
     if (c->type == IMDB_T_DECIMAL) return ty == IMDB_T_INT64 || ty == IMDB_T_DECIMAL;
-    return ty == c->type && c->type != IMDB_T_FLOAT64;
+    return ty == c->type && c->type != IMDB_T_FLOAT64 && c->type != IMDB_T_CHAR; /* format 2: no generated CHAR yet */
 }
 
 /* target NULL: CHECKs, each root a BOOL; else F2c's generated columns, root i's value assignable to column target[i]
@@ -8369,6 +8657,28 @@ static int gen_eval(const imdb_table *t, const struct imdb_chkc *c, uint16_t i, 
     if (imdb_x_eval(&c->st, c->xn, c->st.ex[c->st.items[i].expr].l, vals, NULL, &env, &v, &e2) ||
         imdb_x_assign(&t->s.cols[c->col[i]], &v, out, &e2))
         return imdb_fail_from(e, &e2, "generated column %s: %s", t->s.cols[c->col[i]].name, e2.msg);
+    return IMDB_OK;
+}
+
+/* format 2, slice 5: each CHAR column's value of a row about to be written made exactly n characters (excess blanks cut,
+ * else 22001; blanks added in the statement's arena), whatever made it (an assignment, a literal, COPY's field, a
+ * DEFAULT, a parameter), before its generated columns, its CHECKs and RETURNING, each of which may read the padding
+ * (LIKE, OCTET_LENGTH); the row codec takes n characters alone, so a path that missed this is refused by name there */
+static int char_pad_row(xctx *x, const imdb_table *t, imdb_value *vals, imdb_err *e)
+{
+    for (uint16_t c = 0; c < t->s.ncols; c++) {
+        const imdb_column *col = &t->s.cols[c];
+        imdb_value *v = &vals[c];
+        size_t bad;
+        if (col->type != IMDB_T_CHAR || v->null || v->type != IMDB_T_CHAR || v->len > IMDB_MAX_TEXT ||
+            (v->len && !imdb_utf8_valid(v->s, v->len, &bad)))
+            continue; /* not a CHAR's string: the value check refuses it */
+        const uint8_t *s;
+        uint32_t l;
+        if (imdb_char_make(col->vlen, v->s, v->len, false, &x->arena, &s, &l, e)) return e->code;
+        v->s = s;
+        v->len = l;
+    }
     return IMDB_OK;
 }
 
@@ -8747,6 +9057,50 @@ static int alter_check_op(xctx *x, const sql_stmt *st, imdb_table *t, imdb_op *o
     return chk_take(t->s.name, &t->s, st->checks[0].name, cols, taken, h->nchk, c->name, e);
 }
 
+/* f2keys K2: ALTER TABLE t ADD [CONSTRAINT name] UNIQUE (c, ...), format 2's UNIQUE constraint: a UNIQUE index marked as one
+ * (IMDB_INDEX_CONSTRAINT: table_constraints' and key_column_usage's rows, DROP CONSTRAINT's, DROP INDEX refused), op 14 alone
+ * in its commit as CREATE INDEX's. Its name the given one (a relation's 42P07; a CHECK's, a FOREIGN KEY's or the key's of the
+ * table 42710, PostgreSQL 14's words) or PostgreSQL's t_a_b_key, then _key1, ... past every relation (uniq_defs' rule). A
+ * format-1 copy has no such mark: refused by name there (CREATE UNIQUE INDEX is format 1's) */
+static int alter_unique(xctx *x, const sql_stmt *st, imdb_table *t, imdb_err *e)
+{
+    if (x->db->log_format < 2)
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "ALTER TABLE ... ADD UNIQUE needs format 2 (imagedb upgrade DIR --format 2); "
+                                                  "CREATE UNIQUE INDEX is format 1's");
+    const sql_uniq *q = &st->uniq[0];
+    imdb_index_def d;
+    memset(&d, 0, sizeof d);
+    d.flags = IMDB_INDEX_UNIQUE | IMDB_INDEX_CONSTRAINT;
+    d.ncols = q->ncols;
+    for (uint8_t c = 0; c < q->ncols; c++) {
+        int col = imdb_schema_col(&t->s, q->cols[c]);
+        if (col < 0) return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_UNDEFINED_COLUMN, "column \"%s\" named in key does not exist", q->cols[c]);
+        d.cols[c] = (uint16_t)col;
+    }
+    char kn[IMDB_MAX_IDENT + 1];
+    if (q->name[0]) {
+        if (imdb_relation_named(x->db, q->name))
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_TABLE, "relation \"%s\" already exists", q->name);
+        if (imdb_hist_check(&t->hist, q->name) >= 0 || imdb_hist_fk(&t->hist, q->name) >= 0 || (imdb_key_name(x->db, t, kn) && !strcmp(kn, q->name)))
+            return imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_OBJECT, "constraint \"%s\" for relation \"%s\" already exists",
+                               q->name, t->s.name);
+        snprintf(d.name, sizeof d.name, "%s", q->name);
+    } else {
+        char nm[(IMDB_MAX_INDEX_COLS + 1) * (IMDB_MAX_IDENT + 1) + 16];
+        size_t at = (size_t)snprintf(nm, sizeof nm, "%s", t->s.name);
+        for (uint8_t c = 0; c < q->ncols; c++) at += (size_t)snprintf(nm + at, sizeof nm - at, "_%s", q->cols[c]);
+        for (unsigned k = 0;; k++) {
+            if (k) snprintf(nm + at, sizeof nm - at, "_key%u", k);
+            else snprintf(nm + at, sizeof nm - at, "_key");
+            if (strlen(nm) > IMDB_MAX_IDENT || k > 99)
+                return imdb_fail(e, IMDB_ERR_LIMIT, "a UNIQUE constraint's own name past %u bytes: name it (CONSTRAINT name UNIQUE)", IMDB_MAX_IDENT);
+            if (!imdb_relation_named(x->db, nm) && imdb_hist_check(&t->hist, nm) < 0 && imdb_hist_fk(&t->hist, nm) < 0) break;
+        }
+        memcpy(d.name, nm, strlen(nm) + 1);
+    }
+    return imdb_create_index(x->db, t, &d, e);
+}
+
 int imdb_view_names_col(const imdb_db *db, uint32_t table, const char *col, const char **name, imdb_err *e)
 {
     *name = NULL;
@@ -8805,7 +9159,7 @@ static int view_rebind(imdb_db *db, const imdb_viewdef *def, const imdb_table *g
     bool same = !rc && pr.ncols == def->ncols && deps->n == def->ndeps;
     for (uint16_t c = 0; same && c < def->ncols; c++)
         same = pr.ctype[c] == def->cols[c].type && (def->cols[c].type != IMDB_T_DECIMAL || pr.cscale[c] == def->cols[c].scale) &&
-               (def->cols[c].type != IMDB_T_ENUM || pr.ceid[c] == def->cols[c].eid); /* F3g */
+               ((def->cols[c].type != IMDB_T_ENUM && def->cols[c].type != IMDB_T_CHAR) || pr.ceid[c] == def->cols[c].eid); /* F3g; format 2: n */
     for (uint16_t k = 0; same && k < def->ndeps; k++)
         same = deps->d[k].kind == def->deps[k].kind && deps->d[k].id == def->deps[k].id;
     if (!rc && !same)
@@ -9781,6 +10135,20 @@ static int join_pair(xctx *x, jctx *j, const jkeyed *p, imdb_value *cv, imdb_err
     return IMDB_OK;
 }
 
+/* f2keys K4: one more of the target's versions, a row of the source's result */
+static int vid0_add(vid0hold *h, uint64_t vid, imdb_err *e)
+{
+    if (h->n == h->cap) {
+        uint64_t nc = h->cap ? h->cap * 2 : 64;
+        uint64_t *p = imdb_realloc_array(h->v, h->cap, nc, sizeof *p, e);
+        if (!p) return e->code;
+        h->v = p;
+        h->cap = nc;
+    }
+    h->v[h->n++] = vid;
+    return IMDB_OK;
+}
+
 static int join_materialize(xctx *x, const sql_stmt *st, jctx *j, sink *k, imdb_result *r, imdb_err *e)
 {
     if (!j->rows) return materialize(x, st, j->ct, k, r, e);
@@ -9814,10 +10182,13 @@ static int join_materialize(xctx *x, const sql_stmt *st, jctx *j, sink *k, imdb_
         return rc;
     }
     imdb_value cv[IMDB_MAX_COLS];
+    vid0hold *vh = x->vid0 && j->t[0] == x->vid0->t ? x->vid0 : NULL; /* f2keys K4: the target's version of each row */
+    if (vh) vh->n = 0; /* (a cross_check's second plan: the same pairs, in the same order) */
     if (plain_order(st)) { /* side 0's key, then side 1's: the first LIMIT pairs */
         uint64_t lim = st->has_limit && st->limit < j->npairs ? st->limit : j->npairs;
         for (uint64_t i = 0; i < lim && !rc; i++)
-            if (!(rc = xtick(x, 1, e)) && !(rc = join_pair(x, j, &kv[i], cv, e))) rc = put_row(x, st, k, cv, nc, r, e);
+            if (!(rc = xtick(x, 1, e)) && !(rc = join_pair(x, j, &kv[i], cv, e)) && !(rc = put_row(x, st, k, cv, nc, r, e)) && vh)
+                rc = vid0_add(vh, kv[i].va, e);
         imdb_free(kv);
         return rc ? rc : res_finish(r, e);
     }
@@ -10214,7 +10585,9 @@ static bool on_interval(const sql_stmt *st, imdb_table *const t[2])
     imdb_err e2 = {0};
     if (join_col(st, t, st->on_qual[0], st->on_col[0], &s0, &c0, &e2) || join_col(st, t, st->on_qual[1], st->on_col[1], &s1, &c1, &e2))
         return false; /* the key path reports it */
-    return t[s0]->s.cols[c0].type == IMDB_T_INTERVAL || t[s1]->s.cols[c1].type == IMDB_T_INTERVAL;
+    uint8_t ta = t[s0]->s.cols[c0].type, tb = t[s1]->s.cols[c1].type; /* format 2: a CHAR against a TEXT too (a text comparison, the
+                                                                      * CHAR stripped: imdb_x_cmp; a key map would strip both) */
+    return ta == IMDB_T_INTERVAL || tb == IMDB_T_INTERVAL || (ta != tb && (ta == IMDB_T_CHAR || tb == IMDB_T_CHAR));
 }
 
 /* P2 S3: ON's conjuncts (its top-level ANDs): each equality of a column of each side a key pair, the rest conditions
@@ -10678,7 +11051,8 @@ static void xp_nested(const xctx *x, const sql_stmt *st, bool lazy, xplain *xp)
             xcat(d, sizeof d, &n, "%s (EXISTS) %s", sep, x->own[i].r.nrows ? "a row" : "no row");
             continue;
         }
-        xcat(d, sizeof d, &n, "%s %s %llu row%s%s", sep, x->own[i].name[0] ? x->own[i].name : "(a value)",
+        xcat(d, sizeof d, &n, "%s %s%s %llu row%s%s", sep, x->own[i].name[0] ? x->own[i].name : "(a value)",
+             i < st->nsub && st->sub[i]->srf ? " (generate_series)" : "", /* D42 #6: EXPLAIN names it */
              (unsigned long long)x->own[i].r.nrows, x->own[i].r.nrows == 1 ? "" : "s", lazy && later ? ", run first" : "");
     }
     xp_add(xp, "nested", "%s", d);
@@ -11859,6 +12233,7 @@ static void xp_step_rows(xplain *xp, uint64_t nrows)
 static int exec_chain(xctx *x, const sql_stmt *st, imdb_result *r, struct xplain *xp, imdb_err *e)
 {
     uint8_t n = (uint8_t)(2u + st->njstep);
+    const imdb_table *v0t = x->vid0 ? x->vid0->t : NULL; /* f2keys K4: a write's keyless target (exec_join_write) */
     if (st->for_update) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "FOR UPDATE with a join of three or more relations");
     /* N (s96): EXPLAIN runs the steps before the last, as the run does (their rows are what each later step is planned
      * over: P2 S4's precedent, a nested SELECT's), each planned first as the run plans it (exec_join with a collector: the
@@ -12012,6 +12387,14 @@ static int exec_chain(xctx *x, const sql_stmt *st, imdb_result *r, struct xplain
                 break;
             }
         }
+        /* f2keys K4: a keyless target's versions ride the chain: step 1 records the target's (relation 0's) version of each row
+         * (join_materialize), a later step its side 0's, the row set before's row (its index), composed back after the step */
+        uint64_t *v0p = NULL, v0n = 0;
+        if (x->vid0 && k > 1) {
+            v0p = x->vid0->v, v0n = x->vid0->n;
+            x->vid0->v = NULL, x->vid0->n = x->vid0->cap = 0;
+            x->vid0->t = &prev->t;
+        }
         imdb_result R;
         imdb_result_init(&R);
         R.byte_cap = workspace_of(x->ss);
@@ -12048,6 +12431,13 @@ static int exec_chain(xctx *x, const sql_stmt *st, imdb_result *r, struct xplain
                                (unsigned)ct->t.s.ncols);
         }
         x->st = xst0;
+        if (x->vid0 && k > 1) { /* f2keys K4: the row set's rows composed back to the target's versions */
+            for (uint64_t i = 0; !rc && i < x->vid0->n; i++)
+                if (x->vid0->v[i] >= v0n) rc = imdb_fail(e, IMDB_ERR_STATE, "a join step's row set lost the target's versions");
+                else x->vid0->v[i] = v0p[x->vid0->v[i]];
+            imdb_free(v0p);
+            x->vid0->t = v0t;
+        }
         if (prs) { /* the row set before: read by this step, done with */
             chain_unvis(x, prs);
             prs = NULL;
@@ -12372,6 +12762,7 @@ static int ret_row(xctx *x, const sql_stmt *st, const imdb_table *t, const imdb_
 typedef struct ups {
     uint64_t first, snap, pend, written;
     bool plain; /* format 2: DO NOTHING with no target on a keyless table holding no UNIQUE index: no arbiter, an INSERT (PostgreSQL's) */
+    uint8_t narb, arb[IMDB_MAX_INDEXES]; /* f2keys K3: a keyless table's arbiters, unique indexes by position (PostgreSQL's inference) */
     int cols[IMDB_MAX_COLS];
     imdb_value lit[IMDB_MAX_COLS];
 } ups;
@@ -12383,9 +12774,9 @@ static int ups_prepare(xctx *x, const sql_stmt *st, imdb_table *t, ups *u, imdb_
     memset(u, 0, sizeof *u);
     u->first = t->nver;
     if (!st->upsert) return IMDB_OK;
-    if (!t->s.npk) { /* format 2, slice 2: a keyless table (keyless-design 7). A UNIQUE index PostgreSQL would arbitrate by (the
-                      * target's columns exactly, or any with no target): a later step. A target no UNIQUE index holds:
-                      * PostgreSQL's 42P10 */
+    if (!t->s.npk) { /* format 2, slice 2: a keyless table (keyless-design 7). f2keys K3: its arbiters PostgreSQL's inference
+                      * (KEYSP.md k3): each UNIQUE index whose columns are the target's (any order), or every one with no target
+                      * (DO NOTHING alone: DO UPDATE names its target, the parser's); a target none holds: PostgreSQL's 42P10 */
         for (uint32_t k = 0; k < t->nidx; k++) {
             const imdb_index_def *d = &t->idx[k].d;
             bool same = (d->flags & IMDB_INDEX_UNIQUE) && (!st->nconf || d->ncols == st->nconf);
@@ -12394,18 +12785,18 @@ static int ups_prepare(xctx *x, const sql_stmt *st, imdb_table *t, ups *u, imdb_
                 for (uint8_t j = 0; j < d->ncols; j++) in |= imdb_schema_col(&t->s, st->conf_cols[i]) == (int)d->cols[j];
                 same = in;
             }
-            if (same)
-                return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "ON CONFLICT on unique index %s of table %s, which has no PRIMARY KEY: a "
-                                 "later step (the primary key is a target today)", d->name, t->s.name);
+            for (uint8_t i = 0; same && i < st->nconf; i++) /* each index column named: a column named twice covers fewer */
+                for (uint8_t j = 0; same && j < i; j++) same = strcmp(st->conf_cols[i], st->conf_cols[j]) != 0;
+            if (same) u->arb[u->narb++] = (uint8_t)k;
         }
-        if (st->nconf)
+        if (st->nconf && !u->narb)
             return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_INVALID_COLUMN_REFERENCE, "there is no unique or exclusion constraint "
                                "matching the ON CONFLICT specification (table %s has no PRIMARY KEY)", t->s.name);
-        u->plain = true; /* DO NOTHING with no target and nothing to arbitrate by: PostgreSQL inserts every row (DO UPDATE names
-                          * its target: the parser's) */
-        return IMDB_OK;
-    }
-    if (st->nconf && !names_key(&t->s, st->conf_cols, st->nconf)) {
+        if (!u->narb) {
+            u->plain = true; /* DO NOTHING with no target and nothing to arbitrate by: PostgreSQL inserts every row */
+            return IMDB_OK;
+        }
+    } else if (st->nconf && !names_key(&t->s, st->conf_cols, st->nconf)) {
         for (uint32_t k = 0; k < t->nidx; k++) {
             const imdb_index_def *d = &t->idx[k].d;
             bool same = (d->flags & IMDB_INDEX_UNIQUE) && d->ncols == st->nconf;
@@ -12462,11 +12853,14 @@ static int write_row(xctx *x, const sql_stmt *st, imdb_table *t, imdb_value *val
     /* F2c: the generated columns, the row otherwise whole, before its CHECKs and RETURNING (PostgreSQL's order); a
      * computed TEXT lives in the statement's arena until the row is written */
     imdb_xmark gm = imdb_xarena_mark(&x->arena);
+    if (char_pad_row(x, t, vals, e)) return e->code; /* format 2: CHAR values padded first (the CHECKs read them) */
     if (t->hist.ngen && imdb_gen_compute(x->db, t, vals, &x->arena, e)) return e->code;
     /* F2b-1: the proposed row passes the table's CHECKs before its conflict is looked for, whichever way it resolves
      * (PostgreSQL's ExecConstraints before the speculative insertion; SQLite's alike) */
     if (st->upsert && !u->plain && imdb_check_row(x->db, t, vals, e)) return e->code;
-    if (st->upsert && !u->plain && imdb_lookup_pk_at(x->db, t, kv, u->snap, u->pend, &vid, e)) return e->code;
+    if (st->upsert && !u->plain && t->s.npk && imdb_lookup_pk_at(x->db, t, kv, u->snap, u->pend, &vid, e)) return e->code;
+    for (uint8_t a = 0; st->upsert && !t->s.npk && vid == IMDB_NONE && a < u->narb; a++) /* f2keys K3: the first arbiter met */
+        if (imdb_unique_lookup(x->db, t, u->arb[a], vals, u->snap, u->pend, &vid, e)) return e->code;
     uint8_t salt[16];
     int rc;
     if (vid == IMDB_NONE) {
@@ -12501,7 +12895,8 @@ static int write_row(xctx *x, const sql_stmt *st, imdb_table *t, imdb_value *val
     }
     if (go) {
         for (uint16_t k = 0; k < st->nset; k++) both[u->cols[k]] = set[k];
-        if (t->hist.ngen) rc = imdb_gen_compute(x->db, t, both, &x->arena, e); /* F2c: the row as updated */
+        rc = char_pad_row(x, t, both, e); /* format 2 */
+        if (!rc && t->hist.ngen) rc = imdb_gen_compute(x->db, t, both, &x->arena, e); /* F2c: the row as updated */
         if (!rc && !(st->returning && (rc = ret_row(x, st, t, NULL, both, r, e)))) {
             rc = imdb_salt_next(&x->salts, salt, e) || imdb_update_salt(x->db, t, vid, both, salt, e) ? e->code : IMDB_OK;
             imdb_wipe(salt, sizeof salt);
@@ -12845,7 +13240,8 @@ static int copy_value_body(const imdb_column *col, const char *s, uint32_t n, bo
         if (n == 4 && memcmp(s, "true", 4) == 0) x = 1;
         else if (!(n == 5 && memcmp(s, "false", 5) == 0)) return imdb_fail(e, IMDB_ERR_INVALID, "a BOOL is true or false");
         break;
-    case IMDB_T_TEXT: {
+    case IMDB_T_TEXT:
+    case IMDB_T_CHAR: { /* format 2: its bytes; the row's pad step fits them to n (char_pad_row) */
         size_t at = 0;
         if (!imdb_utf8_valid((const uint8_t *)s, n, &at))
             return imdb_fail(e, IMDB_ERR_INVALID, "TEXT that is not UTF-8, or holds a NUL, at byte %zu", at + 1);
@@ -12905,7 +13301,8 @@ int imdb_param_from_text(imdb_session *s, const imdb_param_desc *d, const char *
 {
     imdb_column c;
     memset(&c, 0, sizeof c);
-    c.type = d->type ? d->type : IMDB_T_TEXT; /* an undecided $n: TEXT (the describe answered for it so) */
+    c.type = d->type && d->type != IMDB_T_CHAR ? d->type : IMDB_T_TEXT; /* an undecided $n: TEXT (the describe answered for it so;
+                                                                         * format 2: a CHAR one's text a TEXT, as the wire's) */
     c.scale = c.type == IMDB_T_DECIMAL ? d->scale : 0;
     c.precision = c.type == IMDB_T_DECIMAL ? IMDB_DEC_MAX_DIGITS : c.type == IMDB_T_INT64 ? d->width : 0;
     c.eid = c.type == IMDB_T_ENUM ? d->eid : 0;
@@ -12948,7 +13345,7 @@ int imdb_param_from_text(imdb_session *s, const imdb_param_desc *d, const char *
             }
         }
     }
-    if (!n && c.type != IMDB_T_TEXT && c.type != IMDB_T_ENUM) /* copy_value's empty field is NULL: a text "" is no number */
+    if (!n && c.type != IMDB_T_TEXT && c.type != IMDB_T_CHAR && c.type != IMDB_T_ENUM) /* format 2: a CHAR too; copy_value's empty field is NULL: a text "" is no number */
         return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_INVALID_TEXT, "an empty text for a %s parameter", imdb_type_name(c.type));
     imdb_xenv env;
     memset(&env, 0, sizeof env);
@@ -13055,7 +13452,8 @@ static int exec_copy_from(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err 
         uint8_t salt[16];
         imdb_err e2 = {0};
         imdb_xmark gm = fm; /* F2c: a computed TEXT lives until the record is written (F3d: the fields' bytes too) */
-        rc = seq_fill(x, &f, vals, &e2) || (t->hist.ngen && imdb_gen_compute(x->db, t, vals, &x->arena, &e2)) ||
+        rc = seq_fill(x, &f, vals, &e2) || char_pad_row(x, t, vals, &e2) || /* format 2: CHAR values padded */
+             (t->hist.ngen && imdb_gen_compute(x->db, t, vals, &x->arena, &e2)) ||
                      imdb_salt_next(&x->salts, salt, &e2) || imdb_insert_salt(x->db, t, vals, salt, &e2)
                  ? e2.code
                  : IMDB_OK; /* F2a-2: a sequence's value a record (COPY writes an ALWAYS identity's given value, PostgreSQL's);
@@ -13486,8 +13884,10 @@ static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r
     if (xp && !x->dpar) return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "EXPLAIN of %s: a later step", what);
     imdb_table *t = imdb_table_by_name(x->db, st->table), *u = NULL;
     if (!t) return no_table(x, st->table, e); /* P2 S7: a view says so */
-    if (!t->s.npk) /* format 2, slice 2: its pairs go by t's key (pkrow_keys); by vid, a later piece (keyless-design 6) */
-        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "%s of table %s, which has no PRIMARY KEY: not yet", what, t->s.name);
+    /* format 2, slice 2: a keyless target's pairs go by its versions (keyless-design 6; f2keys K4): the source's join carries
+     * each pair's t version (vid0hold), the pairs in vid order, a row each pair names written once; an UPDATE's row two pairs
+     * name refused as the keyed path refuses it (one verdict). A source of three or more relations: the versions ride the chain's steps (exec_chain) */
+    vid0hold vh = {.t = t};
     const sql_stmt *src = st->src;
     for (uint8_t j = 0; j <= src->njstep; j++) { /* N (s93): FROM u, v, ...: each a table */
         const char *tn = j ? src->jstep[j - 1].table : st->table2;
@@ -13541,11 +13941,18 @@ static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r
     imdb_result_init(&q);
     pkrow *pr = NULL;
     uint64_t n = 0;
+    if (!t->s.npk) x->vid0 = &vh; /* f2keys K4 */
     int rc = run_nested(x, st->src, &q, NEST_SOURCE, NULL, NULL, NULL, NULL, e);
+    x->vid0 = NULL;
     if (!rc && q.ncols != nt + nu) rc = imdb_fail(e, IMDB_ERR_STATE, "%s's join returned %u columns", what, q.ncols);
+    if (!rc && !t->s.npk && vh.n != q.nrows) /* f2keys K4: a version a row */
+        rc = imdb_fail(e, IMDB_ERR_STATE, "%s: its join's rows and table %s's versions disagree", what, t->s.name);
     if (!rc && q.nrows && !(pr = imdb_alloc_array(q.nrows, sizeof *pr, e))) rc = e->code;
     for (uint64_t i = 0; !rc && i < q.nrows; i++) {
-        cell_xval(&q.cells[i * q.ncols + t->s.key[0]], q.ctype[t->s.key[0]], q.cscale[t->s.key[0]], q.ceid[t->s.key[0]], &pr[i].k);
+        if (!t->s.npk) /* f2keys K4: the pair's t version */
+            pr[i].k = (imdb_xval){.type = IMDB_T_INT64, .i = (__int128)vh.v[i]};
+        else
+            cell_xval(&q.cells[i * q.ncols + t->s.key[0]], q.ctype[t->s.key[0]], q.cscale[t->s.key[0]], q.ceid[t->s.key[0]], &pr[i].k);
         pr[i].i = i;
     }
     pkctx pc = {&q, &t->s};
@@ -13553,7 +13960,7 @@ static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r
     if (!rc) rc = xsort(x, pr, q.nrows, sizeof *pr, &kp, e);
     for (uint64_t i = 0; !rc && i < q.nrows; i++) { /* each t row once */
         if (n && !pkrow_keys(&pr[n - 1], &pr[i], &pc)) {
-            if (upd)
+            if (upd) /* f2keys K4 (the coordinator's 16:2x): a keyless target's row as a keyed one's, refused: the twin's verdict */
                 rc = imdb_fail(e, IMDB_ERR_INVALID, "UPDATE ... FROM matched a row of %s with two rows of %s: it changes "
                                                     "each row once (narrow the WHERE)", t->s.name,
                                chain_of(u) ? "its FROM's tables" : u->s.name); /* N (s93): several */
@@ -13579,7 +13986,8 @@ static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r
         }
         imdb_value kv[IMDB_MAX_KEY_COLS];
         for (int c = 0; c < t->s.npk; c++) kv[c] = both[t->s.key[c]];
-        if (!rc && !(rc = imdb_lookup_pk_at(x->db, t, kv, snap, pend, &vid, e)) && vid == IMDB_NONE)
+        if (!rc && !t->s.npk) vid = vh.v[row]; /* f2keys K4: the version its join read, in the statement's view */
+        else if (!rc && !(rc = imdb_lookup_pk_at(x->db, t, kv, snap, pend, &vid, e)) && vid == IMDB_NONE)
             rc = imdb_fail(e, IMDB_ERR_STATE, "%s: a row its join read is not in the statement's view", what);
         for (uint16_t k = 0; upd && !rc && k < st->nset; k++) { /* every value before any column changes */
             imdb_xval v;
@@ -13588,6 +13996,7 @@ static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r
                 rc = imdb_x_assign_env(&t->s.cols[cols[k]], &v, &x->env, &set[k], e);
         }
         for (uint16_t k = 0; upd && !rc && k < st->nset; k++) both[cols[k]] = set[k];
+        if (upd && !rc) rc = char_pad_row(x, t, both, e); /* format 2 */
         if (upd && !rc && t->hist.ngen) rc = imdb_gen_compute(x->db, t, both, &x->arena, e); /* F2c: the row as updated */
         if (!rc && st->returning) rc = ret_row(x, st, t, u, both, r, e);
         if (!rc && upd) {
@@ -13600,6 +14009,7 @@ static int exec_join_write(xctx *x, const sql_stmt *st, bool upd, imdb_result *r
         imdb_xarena_reset(&x->arena, m);
     }
     imdb_free(pr);
+    imdb_free(vh.v); /* f2keys K4 */
     if (!rc) {
         snprintf(r->status, sizeof r->status, "%s %llu", upd ? "UPDATE" : "DELETE", (unsigned long long)n);
         r->count = n, r->has_count = true; /* N1b: DONE's count */
@@ -13662,6 +14072,7 @@ static int exec_update(xctx *x, const sql_stmt *st, imdb_result *r, xplain *xp, 
         }
         if (rc) break;
         for (uint16_t k = 0; k < st->nset; k++) vals[cols[k]] = newv[k];
+        if ((rc = char_pad_row(x, t, vals, e))) break; /* format 2 */
         if (t->hist.ngen && (rc = imdb_gen_compute(x->db, t, vals, &x->arena, e))) break; /* F2c: the row as updated */
         if (st->returning && (rc = ret_row(x, st, t, NULL, vals, r, e))) break; /* P2 S8: the row as written */
         uint8_t salt[16];
@@ -13714,6 +14125,7 @@ static int fk_set_child(xctx *x, imdb_table *c, uint64_t vid, const imdb_fk *f, 
         else
             rc = col_default(&x->env, c, (uint16_t)col, &vals[col], e);
     }
+    if (!rc) rc = char_pad_row(x, c, vals, e); /* format 2 */
     if (!rc && c->hist.ngen) rc = imdb_gen_compute(x->db, c, vals, &x->arena, e); /* F2c: a generated column reading it */
     uint8_t salt[16];
     if (!rc && !(rc = imdb_salt_next(&x->salts, salt, e))) rc = imdb_update_salt(x->db, c, vid, vals, salt, e);
@@ -14107,7 +14519,7 @@ static int exec_show(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e)
                                 : cd->type == IMDB_T_ENUM && imdb_enum_def(db, cd->eid) ? imdb_enum_def(db, cd->eid)->name /* F3g */
                                                                         : imdb_type_name(cd->type)); /* F3a */
                 if (cd->type == IMDB_T_DECIMAL) imdb_buf_printf(&cols, "(%u,%u)", cd->precision, cd->scale);
-                if (cd->type == IMDB_T_TEXT && cd->vlen) imdb_buf_printf(&cols, "(%u)", cd->vlen); /* F3c: VARCHAR(n) */
+                if ((cd->type == IMDB_T_TEXT && cd->vlen) || cd->type == IMDB_T_CHAR) imdb_buf_printf(&cols, "(%u)", cd->vlen); /* F3c: VARCHAR(n) */
                 if ((cd->flags & IMDB_COL_PK) && t->s.npk == 1) imdb_buf_put_str(&cols, " PK");
                 for (int k = 0; t->s.npk > 1 && k < t->s.npk; k++) /* F4: its place in the key */
                     if (t->s.key[k] == c) imdb_buf_printf(&cols, " PK(%d)", k + 1);
@@ -15104,6 +15516,10 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
         return rc;
     }
     xctx x = {.ss = ss, .db = ss->db, .sql = sql, .params = params, .nparams = nparams, .st = st, .row_limit = ss->row_limit};
+    if (pname) { /* format 2: its declared types (a TEXT $n beside a CHAR compares as text) */
+        const prep_entry *pp = prep_find(ss, pname);
+        if (pp) x.pdecl = pp->ptypes, x.npdecl = pp->nptype;
+    }
     ss->corr_runs = ss->corr_hits = 0; /* P2 S4b */
     x.env.check = xenv_check; /* P2 S1 */
     x.env.subq = xenv_subq; /* P2 S4b */
@@ -15280,9 +15696,11 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
     case ST_EMPTY: break;
     case ST_CREATE: { /* F2a: its columns' DEFAULTs (op 23): each a value of its column, or a clock its type suits */
         imdb_index_def udef[IMDB_MAX_INDEXES]; /* s89 (P1): its UNIQUEs, checked before the table commits */
+        char ckey[IMDB_MAX_IDENT + 1] = ""; /* f2keys K1: format 2's key name, given or chosen, before the UNIQUEs' */
         if (st->nuniq && !x.autocommit)
             rc = imdb_fail(e, IMDB_ERR_STATE, "CREATE TABLE ... UNIQUE commits as it goes: run it outside an explicit transaction");
-        if (!rc && st->nuniq) rc = uniq_defs(&x, st, udef, e);
+        if (!rc && db->log_format >= 2 && st->schema.npk) rc = create_key_name(&x, st, ckey, e);
+        if (!rc && st->nuniq) rc = uniq_defs(&x, st, udef, ckey, e);
         for (uint16_t c = 0; !rc && c < st->schema.ncols; c++) /* F3g: an ENUM column's type, live, by its name */
             if (st->schema.cols[c].type == IMDB_T_ENUM) rc = enum_live(db, st->ctname ? st->ctname[c] : "", &st->schema.cols[c].eid, e);
         imdb_coldef cd[IMDB_MAX_COLS];
@@ -15350,7 +15768,8 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
                                         ncd, e);
         if (!rc && st->nchecks) rc = imdb_create_table_checks(db, st->schema.id, ck, st->nchecks, e);
         if (!rc && st->nfks) rc = imdb_create_table_fks(db, st->schema.id, fk, st->nfks, e);
-        if (!rc && st->pk_cname[0]) rc = imdb_create_table_key_name(db, st->schema.id, st->pk_cname, e); /* format 2: op 40 */
+        if (!rc && (ckey[0] || st->pk_cname[0])) /* format 2: op 40 (f2keys K1: a chosen name too, never the default) */
+            rc = imdb_create_table_key_name(db, st->schema.id, ckey[0] ? ckey : st->pk_cname, e);
         if (!rc) snprintf(r->status, sizeof r->status, "CREATE TABLE %s", st->schema.name);
         if (!rc && st->nuniq) rc = create_uniques(&x, st, udef, e); /* s89 (P1): after the table's commit */
         break;
@@ -15411,6 +15830,12 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
             rc = imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_UNDEFINED_TABLE, "no table %s", st->table);
             break;
         }
+        if (st->nuniq) { /* f2keys K2: ADD [CONSTRAINT name] UNIQUE (...): an index op, no op 22 */
+            if (!(rc = alter_unique(&x, st, t, e))) snprintf(r->status, sizeof r->status, "ALTER TABLE %s", st->table);
+            break;
+        }
+        bool uniq_drop = false; /* f2keys K2: DROP CONSTRAINT of a UNIQUE constraint: its index's op 15 */
+        bool skip = false; /* f2keys K5: DROP CONSTRAINT IF EXISTS of no constraint of that name */
         imdb_op o;
         char kname[IMDB_MAX_IDENT + 1] = ""; /* format 2: ADD PRIMARY KEY's name, o.aname until imdb_alter_table copies it */
         memset(&o, 0, sizeof o);
@@ -15446,7 +15871,7 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
             rc = alter_check_op(&x, st, t, &o, e);
         } else if (o.akind == IMDB_ALTER_ADD_PRIMARY_KEY) { /* format 2: its columns by position, its name or PostgreSQL's */
             if (st->alter_old[0]) snprintf(kname, sizeof kname, "%s", st->alter_old);
-            else imdb_key_default_name(t->s.name, kname);
+            else imdb_key_choose_name(x.db, t->s.name, NULL, 0, kname); /* f2keys K1: PostgreSQL's choice, t_pkey1 past a name held */
             o.aname = kname;
             o.akn = st->nconf;
             for (uint8_t k = 0; !rc && k < st->nconf; k++) {
@@ -15460,8 +15885,8 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
             }
             /* the name: an index's is a relation's (PostgreSQL's 42P07), a CHECK's or a FOREIGN KEY's of the table a
              * constraint's (42710), each in PostgreSQL 14's words */
-            if (!rc && imdb_index_find(x.db, kname, NULL))
-                rc = imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_TABLE, "relation \"%s\" already exists", kname);
+            if (!rc && (imdb_index_find(x.db, kname, NULL) || (x.db->log_format >= 2 && imdb_relation_named(x.db, kname)))) /* f2keys K1 */
+                rc = imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DUPLICATE_TABLE, "relation \"%s\" already exists", kname);
             else if (!rc && (imdb_hist_check(&t->hist, kname) >= 0 || imdb_hist_fk(&t->hist, kname) >= 0))
                 rc = imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_DUPLICATE_OBJECT, "constraint \"%s\" for relation \"%s\" already exists",
                                  kname, t->s.name);
@@ -15469,7 +15894,12 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
             o.aname = st->alter_old;
             char kn[IMDB_MAX_IDENT + 1];
             if (imdb_hist_fk(&t->hist, st->alter_old) >= 0) o.akind = IMDB_ALTER_DROP_FK; /* F2b-2: one name space */
-            else if (t->s.npk && imdb_key_name(t, kn) && !strcmp(kn, st->alter_old)) o.akind = IMDB_ALTER_DROP_PRIMARY_KEY; /* format 2 */
+            else if (t->s.npk && imdb_key_name(db, t, kn) && !strcmp(kn, st->alter_old)) o.akind = IMDB_ALTER_DROP_PRIMARY_KEY; /* format 2 */
+            uint32_t ux = 0;
+            if (o.akind == IMDB_ALTER_DROP_CHECK && imdb_hist_check(&t->hist, st->alter_old) < 0 && imdb_index_find(db, st->alter_old, &ux) == t &&
+                (t->idx[ux].d.flags & IMDB_INDEX_CONSTRAINT))
+                uniq_drop = true; /* f2keys K2 */
+            skip = st->if_exists && o.akind == IMDB_ALTER_DROP_CHECK && !uniq_drop && imdb_hist_check(&t->hist, st->alter_old) < 0; /* K5 */
         } else if (o.akind == IMDB_ALTER_RENAME_TABLE) {
             o.aname = st->alter_new;
         } else { /* a column by name, logged by its position (F1 stage 4: a position names a column for its life) */
@@ -15506,7 +15936,11 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
                     rc = imdb_fail(e, IMDB_ERR_INVALID, "column %s: DECIMAL(p,s) needs 1<=p<=38, 0<=s<=p", col->name);
             }
         }
-        if (!rc) rc = imdb_alter_table(db, t, &o, e);
+        if (!rc && skip) /* f2keys K5: PostgreSQL's NOTICE, nothing done */
+            res_notice(r, false, NULL, "constraint \"%s\" of relation \"%s\" does not exist, skipping", st->alter_old, t->s.name);
+        else if (!rc && o.akind == IMDB_ALTER_DROP_PRIMARY_KEY && st->drop_cascade && db->log_format >= 2) /* f2keys K5 */
+            rc = drop_key_cascade(&x, t, &o, r, e);
+        else if (!rc) rc = uniq_drop ? imdb_drop_index(db, st->alter_old, e) : imdb_alter_table(db, t, &o, e); /* f2keys K2 */
         imdb_free(o.chk); /* F2b-1: ADD CHECK's (the transaction's op holds its own copy) */
         if (!rc) snprintf(r->status, sizeof r->status, "ALTER TABLE %s", st->table);
         break;
@@ -15585,6 +16019,13 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
     case ST_DROP_INDEX: {
         uint32_t ipos;
         bool have = imdb_index_find(db, st->index_name, &ipos) != NULL; /* s89 (M4): IF EXISTS skips a missing one */
+        /* f2keys K2, K5 (format 2): a UNIQUE constraint's index, or a key's, is its constraint's: PostgreSQL's 2BP01 */
+        imdb_table *ct = have ? imdb_index_find(db, st->index_name, &ipos) : db->log_format >= 2 ? imdb_key_named(db, st->index_name) : NULL;
+        if (ct && (!have || (ct->idx[ipos].d.flags & IMDB_INDEX_CONSTRAINT))) {
+            rc = imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DEPENDENT_OBJECTS, "cannot drop index %s because constraint %s on table %s "
+                             "requires it", st->index_name, st->index_name, ct->s.name);
+            break;
+        }
         if (!have && (rc = not_a(db, st->index_name, "index", e))) break;
         rc = have || !st->if_exists ? imdb_drop_index(db, st->index_name, e) : IMDB_OK;
         if (!rc && !have) res_notice(r, false, NULL, "index \"%s\" does not exist, skipping", st->index_name); /* s97 (D40 #27) */
@@ -16309,10 +16750,12 @@ int imdb_prepare_ex(imdb_session *s, const char *name, const char *sql, size_t l
         if (d->type < IMDB_T_INT64 || d->type > IMDB_T_LAST) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: not a column type", k);
         if (d->scale && d->type != IMDB_T_DECIMAL) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: a scale on a %s", k, imdb_type_name(d->type));
         if (d->scale > IMDB_DEC_MAX_DIGITS) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: a scale past %u", k, IMDB_DEC_MAX_DIGITS);
-        if (d->width && d->type != IMDB_T_INT64) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: a width on a %s", k, imdb_type_name(d->type));
+        if (d->width && d->type != IMDB_T_INT64 && !(d->type == IMDB_T_TEXT && d->width == 1)) /* format 2: a TEXT's 1 a VARCHAR's */
+            return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: a width on a %s", k, imdb_type_name(d->type));
         if (d->type == IMDB_T_INT64 && !imdb_int_width_ok(d->width)) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: an INT64's width is 16, 32 or 0", k);
         if (d->eid && d->type != IMDB_T_ENUM) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: an ENUM's id on a %s", k, imdb_type_name(d->type));
         pt[i].type = d->type;
+        if (d->type == IMDB_T_TEXT && d->width == 1) snprintf(pt[i].tname, sizeof pt[i].tname, "varchar"); /* parse_prepare's mark */
         pt[i].scale = d->scale;
         pt[i].precision = d->type == IMDB_T_INT64 ? d->width : d->type == IMDB_T_DECIMAL ? IMDB_DEC_MAX_DIGITS : 0; /* a Parse has no typmod */
         if (d->type == IMDB_T_ENUM) { /* F3g: a live type now, kept by its name (resolved again at each run) */
@@ -16381,7 +16824,7 @@ int imdb_describe(imdb_session *s, const char *name, imdb_result *res, imdb_para
     /* the session's read point, as its EXECUTE now would read (read_view: a READ COMMITTED transaction's the newest commit), a
      * begun transaction not started; no swap: a describe sees no pending version, its own or another's, and reads no row */
     imdb_op_enter(s->db);
-    xctx px = {.ss = s, .db = s->db, .sql = p->sql, .st = p->st, .dpar = pd, .ndpar = np};
+    xctx px = {.ss = s, .db = s->db, .sql = p->sql, .st = p->st, .dpar = pd, .ndpar = np, .pdecl = p->ptypes, .npdecl = p->nptype};
     px.env.check = xenv_check;
     px.env.subq = xenv_subq;
     px.env.ctx = &px;
@@ -16799,7 +17242,8 @@ void imdb_result_render(const imdb_result *r, bool csv, imdb_buf *out)
                 if (r->cells[i * nc + c].null) continue; /* NULL: an empty field (TEXT is always quoted) */
                 tmp.len = 0;
                 cell_text(&r->cells[i * nc + c], r->clab[c], &tmp, false);
-                bool quote = r->cells[i * nc + c].v.type == IMDB_T_TEXT || r->cells[i * nc + c].v.type == IMDB_T_ENUM; /* F3g: '' not NULL */
+                bool quote = r->cells[i * nc + c].v.type == IMDB_T_TEXT || r->cells[i * nc + c].v.type == IMDB_T_ENUM ||
+                             r->cells[i * nc + c].v.type == IMDB_T_CHAR; /* format 2 */ /* F3g: '' not NULL */
                 if (quote) imdb_buf_put_u8(out, '"');
                 for (size_t k = 0; k < tmp.len; k++) {
                     if (tmp.p[k] == '"') imdb_buf_put_u8(out, '"');

@@ -186,8 +186,13 @@ expiry, RETIRE, CHECKPOINT and COMPACT) runs by its policy, and its planner keep
 outside a transaction block only (`VACUUM cannot run inside a transaction block`), ANALYZE anywhere; both are anyone's
 and run in a READ ONLY transaction. A column list (`ANALYZE t (a)`) is refused. CREATE TABLE takes `WITH (fillfactor =
 n)`, n from 10 to 100, and keeps nothing of it (rows live in a memtable and immutable columnar segments: there is no
-page to leave room in); any other storage parameter is refused by name. pgbench's setup needs more than these (`char(n)`,
-tables without a primary key, `ALTER TABLE ... ADD PRIMARY KEY`): its `-i` does not run yet.
+page to leave room in); any other storage parameter is refused by name. pgbench's setup needs format 2 (`char(n)`, a
+table without a primary key, `ALTER TABLE ... ADD PRIMARY KEY`), built behind its tests' switch (`IMDB_FORMAT2_TESTS=1`):
+on such a copy `pgbench -i` (its default steps, and `-I dtGvp`) and its TPC-B run go through; no released copy is format
+2 yet. Its client-side load is one COPY of pgbench_accounts, held in the store as it is written: at `--mem-limit 512M`,
+-s 2 loads and -s 5 is refused by name ("memory budget: this write needs ... nothing was written; reopen with a larger
+budget"); its server-side load is one INSERT ... SELECT, which holds its source in the statement's workspace (`SET
+statement_memory`).
 
 **Install.** `make install` puts `imagedb` and `imagedb-audit` in `PREFIX/bin`,
 `libimagedb.a` in `PREFIX/lib` and this README and the licence in
@@ -990,7 +995,8 @@ counts the commits that check refused.
 
 Types: INT64 (BIGINT, INT8), INTEGER (INT, INT4: 32 bits), SMALLINT (INT2: 16 bits),
 DECIMAL(p,s) (NUMERIC(p,s): p 1 to 38), TEXT, VARCHAR(n), BOOL, TIMESTAMP, TIMESTAMPTZ, DATE, TIME, UUID, BYTEA, INTERVAL,
-ENUM types (CREATE TYPE),
+ENUM types (CREATE TYPE), and in a format-2 copy (behind its tests' switch) CHAR(n) (CHARACTER(n), BPCHAR(n); CHARACTER
+alone is CHAR(1)),
 finite FLOAT64 (exact SUM, rounded once) and nullable non-key columns. A DECIMAL of up to 18 digits is held in 64 bits
 and one of 19 to 38 in 128 (16 bytes a value); both compare, join and group with each other by value. Not yet on a
 DECIMAL past 18 digits: CREATE INDEX on it, a FOREIGN KEY between it and one of 18 or fewer, and SET TYPE across 18
@@ -1005,7 +1011,12 @@ either to BIGINT) as metadata. DATE (0001-01-01 to 9999-12-31) and TIME (00:00:0
 way with TEXT, TIMESTAMP and TIMESTAMPTZ (the session's zone), and a DATE compares only
 with a DATE (CAST a TIMESTAMP first). VARCHAR(n) (CHARACTER VARYING(n)) is a TEXT whose
 values are refused past n characters at every write and in CAST(x AS VARCHAR(n)), never
-cut; SET TYPE lengthens it or makes it TEXT. UUID holds 16 bytes, written `'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'`
+cut; SET TYPE lengthens it or makes it TEXT. CHAR(n) holds its value blank-padded to n characters (PostgreSQL's
+bpchar): it compares, keys, groups and joins without its trailing blanks; a longer value is refused at every write
+(22001) unless its excess is blanks, which are cut, and a CAST cuts it; a format-1 copy refuses the type (0A000). A bare
+CHAR or BPCHAR names an ENUM type of that name, as format 1 takes them (CREATE TYPE char AS ENUM ...), never CHAR(1): write
+CHAR(1) or CHARACTER. Not yet on a CHAR: a CHECK or a generated column reading one, a FOREIGN KEY of one, SET TYPE to,
+from or within one. UUID holds 16 bytes, written `'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'`
 (either case; the 32 digits without hyphens too) and ordered by its bytes; BYTEA holds
 any bytes, written in PostgreSQL's hex form `'\x00ff'` (`'\x'` empty) and ordered by
 its bytes, a shorter prefix first. Strings beside either are read as one, `UUID '...'` and
@@ -1508,6 +1519,12 @@ WITH big AS (SELECT cust, SUM(amount) AS total FROM orders GROUP BY cust)
   `x [NOT] IN (SELECT y ...)`, `[NOT] EXISTS (SELECT ...)`, `(SELECT v ...)`,
   in SELECT, UPDATE, DELETE and INSERT's VALUES. A derived table may hold a
   join and join another (`FROM (SELECT ... FROM a JOIN b ON ...) AS ab JOIN c ON ...`), or the three join directly.
+- `generate_series(start, stop [, step])` stands in FROM or as a join's side (`generate_series(1, 10) AS g`, or
+  `AS t(g)`), over integers (SMALLINT and INTEGER arguments as BIGINT), by PostgreSQL's rules: a zero step refused, a NULL
+  argument no row, start past stop with a positive step none, nothing past BIGINT's ends. Its arguments read no column
+  (another FROM item's or an outer row's: LATERAL is a later step). Its rows are held in the statement's workspace
+  (`SET statement_memory`), at most 2^28, each counted by the row limit, a timeout and a cancel stopping it; EXPLAIN
+  names it. Not in a view, a CHECK, a generated column, a DEFAULT or a SELECT list (refused by name).
 - A derived table or a WITH runs first, once, at the statement's snapshot (a
   transaction's own writes included) and under its timeout, row limit and
   memory ceiling. A subquery in an expression (`IN`, `EXISTS`, a value) runs
@@ -1779,7 +1796,11 @@ DEALLOCATE by_id;
   `imdb_deallocate`, and `imdb_describe` (a prepared statement's result
   columns and each `$n`'s type, read at the session's read point without
   reading a row or changing its transaction; `imdb_prepare_ex` declares the
-  types, as PREPARE name (type, ...) does). Not yet: EXPLAIN EXECUTE.
+  types, as PREPARE name (type, ...) does: a TEXT's width 1 declares a VARCHAR,
+  which beside a CHAR(n) column compares as a CHAR, PostgreSQL's varchar). Not
+  yet: EXPLAIN EXECUTE. In a format-2 copy `imdb_insert` takes a CHAR(n) value
+  already padded to n characters: an unpadded one is refused by name (pad it,
+  or write it through SQL, which pads).
 
 Import and export, CSV (COPY):
 

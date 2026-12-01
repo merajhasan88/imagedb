@@ -373,6 +373,7 @@ int imdb_x_neg(const imdb_xval *a, imdb_xval *out, imdb_err *e)
 bool imdb_x_comparable(imdb_xty a, imdb_xty b)
 {
     if (a.type == b.type) return a.type != IMDB_T_ENUM || a.eid == b.eid; /* F3g: two ENUMs of one type alone */
+    if ((a.type == IMDB_T_CHAR && b.type == IMDB_T_TEXT) || (a.type == IMDB_T_TEXT && b.type == IMDB_T_CHAR)) return true; /* format 2 */
     return is_num(a.type) && is_num(b.type);
 }
 
@@ -409,10 +410,14 @@ int imdb_x_cmp(const imdb_xval *a, const imdb_xval *b)
         abort(); /* F3g: the binder lets two ENUMs meet within one type alone: a site that compares across types is a bug */
 #endif
     if (imdb_type_bytes(a->type)) { /* F3d: memcmp, then the shorter first, for each byte string */
-        uint32_t n = a->len < b->len ? a->len : b->len;
+        /* format 2: a CHAR stripped of its trailing blanks (bpcharcmp; against a TEXT, PostgreSQL's text comparison:
+         * the CHAR's blanks dropped, the TEXT's kept) */
+        uint32_t la = a->type == IMDB_T_CHAR ? imdb_char_strip(a->s, a->len) : a->len;
+        uint32_t lb = b->type == IMDB_T_CHAR ? imdb_char_strip(b->s, b->len) : b->len;
+        uint32_t n = la < lb ? la : lb;
         int c = n ? memcmp(a->s, b->s, n) : 0;
         if (c) return c < 0 ? -1 : 1;
-        return a->len < b->len ? -1 : a->len > b->len;
+        return la < lb ? -1 : la > lb;
     }
     if (a->type == IMDB_T_INTERVAL) { /* F3f: SQL's order, the span (PostgreSQL 14's interval_cmp): equal spans tie */
         __int128 x = imdb_iv_span(a->mon, a->day, (int64_t)a->i), y = imdb_iv_span(b->mon, b->day, (int64_t)b->i);
@@ -428,6 +433,53 @@ int imdb_x_cmp(const imdb_xval *a, const imdb_xval *b)
     if (a->type == IMDB_T_DECIMAL || b->type == IMDB_T_DECIMAL)
         return cmp_dec(a->i, a->type == IMDB_T_DECIMAL ? a->scale : 0, b->i, b->type == IMDB_T_DECIMAL ? b->scale : 0);
     return a->i < b->i ? -1 : a->i > b->i; /* INT64, BOOL, TIMESTAMP */
+}
+
+/* format 2, slice 5: s (valid UTF-8) into CHAR(n)'s form, PostgreSQL's bpchar input (bpchar(), its typmod coercion):
+ * the characters past n cut when every one is a blank, else 22001 (a cast cuts them whatever they are); *keep the bytes
+ * kept, *pad the blanks that make n characters */
+int imdb_char_fit(uint32_t n, const uint8_t *s, uint32_t len, bool cast, uint32_t *keep, uint32_t *pad, imdb_err *e)
+{
+    uint32_t chars = 0, i = 0;
+    for (; i < len; i++)
+        if ((s[i] & 0xC0) != 0x80) { /* a character's first byte */
+            if (chars == n) break;   /* the (n+1)-th: the excess begins here */
+            chars++;
+        }
+    if (i < len) {
+        for (uint32_t j = i; j < len && !cast; j++)
+            if (s[j] != ' ')
+                return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_STRING_TRUNCATION, "value too long for type character(%u)", n);
+        *keep = i;
+        *pad = 0;
+        return IMDB_OK;
+    }
+    *keep = len;
+    *pad = n - chars;
+    return IMDB_OK;
+}
+
+/* the same, then padded: *os the bytes themselves when nothing is added, else a copy in ar with the blanks after it */
+int imdb_char_make(uint32_t n, const uint8_t *s, uint32_t len, bool cast, imdb_xarena *ar, const uint8_t **os, uint32_t *ol,
+                   imdb_err *e)
+{
+    uint32_t keep, pad;
+    if (imdb_char_fit(n, s, len, cast, &keep, &pad, e)) return e->code;
+    if (!pad) {
+        *os = s;
+        *ol = keep;
+        return IMDB_OK;
+    }
+    if ((uint64_t)keep + pad > IMDB_MAX_TEXT) /* TEXT's byte bound: CHAR(65535) of a 2-byte character */
+        return imdb_fail(e, IMDB_ERR_LIMIT, "a CHAR(%u) value longer than %u bytes once padded", n, IMDB_MAX_TEXT);
+    if (!ar) return imdb_fail(e, IMDB_ERR_STATE, "a CHAR(%u) value to pad with no statement memory", n);
+    uint8_t *p = imdb_xarena_alloc(ar, (size_t)keep + pad, e);
+    if (!p) return e->code;
+    if (keep) memcpy(p, s, keep);
+    memset(p + keep, ' ', pad);
+    *os = p;
+    *ol = keep + pad;
+    return IMDB_OK;
 }
 
 int imdb_x_assign(const imdb_column *c, const imdb_xval *v, imdb_value *out, imdb_err *e)
@@ -480,7 +532,25 @@ int imdb_x_assign(const imdb_column *c, const imdb_xval *v, imdb_value *out, imd
         out->i = imdb_f64_key(d); /* -0.0 becomes 0.0: one encoding per value */
         break;
     }
+    case IMDB_T_CHAR: { /* format 2: a string fitted to n (excess blanks cut, else 22001); every write pads it after
+                         * (imdb_char_pad_row: the row codec takes n characters alone), so its own check is TEXT's */
+        size_t bad;
+        if (v->type != IMDB_T_TEXT && v->type != IMDB_T_CHAR)
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATATYPE_MISMATCH, "column %s expects a string", c->name);
+        if (v->len > IMDB_MAX_TEXT || (v->len && !imdb_utf8_valid(v->s, v->len, &bad)))
+            return imdb_fail(e, IMDB_ERR_INVALID, "column %s: not a string of TEXT's rules", c->name);
+        uint32_t keep, pad;
+        if (imdb_char_fit(c->vlen, v->s, v->len, false, &keep, &pad, e)) return e->code;
+        out->s = v->s;
+        out->len = keep;
+        return IMDB_OK;
+    }
     default:
+        if (c->type == IMDB_T_TEXT && v->type == IMDB_T_CHAR) { /* format 2: bpchar to text drops the padding */
+            out->s = v->s;
+            out->len = imdb_char_strip(v->s, v->len);
+            break;
+        }
         if (v->type != c->type)
             return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATATYPE_MISMATCH, "column %s expects a %s", c->name, imdb_type_name(c->type));
         if (imdb_type_bytes(c->type)) out->s = v->s, out->len = v->len;
@@ -671,6 +741,12 @@ static int fn_text(uint8_t fn, const imdb_xval *a, imdb_xenv *env, imdb_xval *ou
 /* CAST(v AS TEXT): the CLI's own rendering of the value (imdb_format_value; a DECIMAL past 18 digits by its 128 bits) */
 static int cast_to_text(const imdb_xval *v, imdb_xenv *env, imdb_xval *out, imdb_err *e)
 {
+    if (v->type == IMDB_T_CHAR) { /* format 2: bpchar to text drops the padding */
+        *out = *v;
+        out->type = IMDB_T_TEXT;
+        out->len = imdb_char_strip(v->s, v->len);
+        return IMDB_OK;
+    }
     if (v->type == IMDB_T_TEXT) {
         *out = *v;
         return IMDB_OK;
@@ -722,6 +798,7 @@ int imdb_x_unify(imdb_xty *t, imdb_xty t2, const char *what, imdb_err *e)
         return imdb_fail(e, IMDB_ERR_INVALID, "%s two ENUM types: values are not converted", what);
     if (t->type == t2.type) {
         if (t2.type == IMDB_T_DECIMAL && t2.scale > t->scale) t->scale = t2.scale;
+        if (t2.type == IMDB_T_CHAR && t2.eid != t->eid) t->eid = 0; /* format 2: CHARs of other n: a CHAR of none */
         return IMDB_OK;
     }
     if ((t->type == IMDB_T_INT64 && t2.type == IMDB_T_DECIMAL) || (t->type == IMDB_T_DECIMAL && t2.type == IMDB_T_INT64)) {
@@ -780,6 +857,12 @@ int imdb_x_fn_type(uint8_t fn, uint8_t nargs, const uint8_t *ta, const uint8_t *
     *re = 0;
     *rt = 0;
     *rs = 0;
+    uint8_t tc[3]; /* format 2: a CHAR argument is its text without the padding (bpchar to text) to every function but
+                    * OCTET_LENGTH (the padding counted), COALESCE and NULLIF (the value itself); imdb_x_fn strips it alike */
+    if (nargs <= 3 && fn != FN_OCTET_LENGTH && fn != FN_COALESCE && fn != FN_NULLIF) {
+        for (unsigned i = 0; i < nargs; i++) tc[i] = ta[i] == IMDB_T_CHAR ? IMDB_T_TEXT : ta[i];
+        ta = tc;
+    }
     switch (fn) {
     case FN_NOW: /* F2a: the clock: now() and CURRENT_TIMESTAMP an instant, the rest the session zone's wall clock */
     case FN_LOCALTIMESTAMP:
@@ -827,7 +910,8 @@ int imdb_x_fn_type(uint8_t fn, uint8_t nargs, const uint8_t *ta, const uint8_t *
         return IMDB_OK;
     case FN_OCTET_LENGTH: /* F3d: bytes, of a TEXT or a BYTEA */
         if (fn_args(fn, nargs, 1, 1, e)) return e->code;
-        if (ta[0] != IMDB_T_TEXT && ta[0] != IMDB_T_BYTEA) return imdb_fail(e, IMDB_ERR_INVALID, "OCTET_LENGTH takes a TEXT or a BYTEA");
+        if (ta[0] != IMDB_T_TEXT && ta[0] != IMDB_T_BYTEA && ta[0] != IMDB_T_CHAR) /* format 2: a CHAR's padding counted */
+            return imdb_fail(e, IMDB_ERR_INVALID, "OCTET_LENGTH takes a TEXT or a BYTEA");
         *rt = IMDB_T_INT64;
         return IMDB_OK;
     case FN_ABS:
@@ -1131,6 +1215,16 @@ static int fn_eval(uint8_t fn, const imdb_xval *a, uint8_t nargs, uint8_t rt, ui
 int imdb_x_fn(uint8_t fn, const imdb_xval *a, uint8_t nargs, uint8_t rt, uint8_t rs, imdb_xenv *env, imdb_xval *out,
               imdb_err *e)
 {
+    imdb_xval sv[3]; /* format 2: a CHAR argument stripped, as imdb_x_fn_type typed it */
+    if (nargs <= 3 && fn != FN_OCTET_LENGTH && fn != FN_COALESCE && fn != FN_NULLIF) {
+        bool any = false;
+        for (unsigned i = 0; i < nargs; i++) any |= a[i].type == IMDB_T_CHAR;
+        for (unsigned i = 0; any && i < nargs; i++) {
+            sv[i] = a[i];
+            if (a[i].type == IMDB_T_CHAR) sv[i].type = IMDB_T_TEXT, sv[i].len = a[i].null ? 0 : imdb_char_strip(a[i].s, a[i].len);
+        }
+        if (any) a = sv;
+    }
     if (fn_eval(fn, a, nargs, rt, rs, env, out, e)) return e->code;
     if (out->type == IMDB_T_INT64 && !out->null && (out->i < INT64_MIN || out->i > INT64_MAX)) return overflow(e, IMDB_T_INT64);
     return IMDB_OK;
@@ -1209,6 +1303,13 @@ int imdb_x_cast(const imdb_xval *v, const imdb_column *c, imdb_xenv *env, imdb_x
     if (v->null) {
         out->null = true;
         return IMDB_OK;
+    }
+    imdb_xval vt; /* format 2: a CHAR cast to another type is its text without the padding (bpchar to text), as a TEXT's */
+    if (v->type == IMDB_T_CHAR && c->type != IMDB_T_CHAR) {
+        vt = *v;
+        vt.type = IMDB_T_TEXT;
+        vt.len = imdb_char_strip(v->s, v->len);
+        v = &vt;
     }
     if (c->type == IMDB_T_ENUM) { /* F3g: a TEXT by its label at the statement's read point, an ENUM of the type itself */
         if (v->type == IMDB_T_ENUM && v->eid == c->eid) {
@@ -1383,6 +1484,17 @@ int imdb_x_cast(const imdb_xval *v, const imdb_column *c, imdb_xenv *env, imdb_x
         out->mon = v->mon;
         out->day = v->day;
         return IMDB_OK;
+    case IMDB_T_CHAR: { /* format 2: a value's text (a CHAR's without its padding), cut to n characters silently (PostgreSQL's
+                         * explicit cast) and padded */
+        int rc = cast_to_text(v, env, out, e);
+        const uint8_t *s;
+        uint32_t l;
+        if (rc || imdb_char_make(c->vlen, out->s, out->len, true, env ? env->arena : NULL, &s, &l, e)) return e->code;
+        out->type = IMDB_T_CHAR;
+        out->s = s;
+        out->len = l;
+        return IMDB_OK;
+    }
     case IMDB_T_TEXT: { /* F3c: CAST(x AS VARCHAR(n)) refuses a longer value (PostgreSQL's cuts it: never guessed here) */
         int rc = cast_to_text(v, env, out, e);
         if (!rc && c->vlen && !out->null && imdb_utf8_chars(out->s, out->len) > c->vlen)
@@ -1934,6 +2046,7 @@ int imdb_x_eval(const sql_stmt *st, const imdb_xnode *xn, uint16_t k, const imdb
     case EX_COL:
         if (b->outer) *out = b->k; /* P2 S4b: a column of a statement around this one, fixed for the run */
         else imdb_x_from_value(&row[b->col], out);
+        if (b->type == IMDB_T_CHAR && out->type == IMDB_T_TEXT) out->type = IMDB_T_CHAR; /* format 2: a VARCHAR beside a CHAR (ts_lit) */
         return IMDB_OK;
     case EX_AGG: *out = slots[b->slot]; return IMDB_OK;
     case EX_NEG:
@@ -2117,7 +2230,9 @@ int imdb_x_eval(const sql_stmt *st, const imdb_xnode *xn, uint16_t k, const imdb
         c.precision = x->cprec;
         c.vlen = x->cvlen; /* F3c: CAST(x AS VARCHAR(n)) refuses a longer value */
         c.eid = b->eid; /* F3g: CAST(x AS an ENUM type): the binder's id for its name */
-        return imdb_x_cast(&l, &c, env, out, e);
+        if (imdb_x_cast(&l, &c, env, out, e)) return e->code;
+        if (b->type == IMDB_T_CHAR && out->type == IMDB_T_TEXT) out->type = IMDB_T_CHAR; /* format 2: a VARCHAR cast beside a CHAR */
+        return IMDB_OK;
     }
     default:
         if (imdb_x_eval(st, xn, x->l, row, slots, env, &l, e) || imdb_x_eval(st, xn, x->r, row, slots, env, &r, e))

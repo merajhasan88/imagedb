@@ -38,6 +38,7 @@ static bool alter_type_ok(const imdb_column *c)
     if (c->eid) return false;
     if (c->type == IMDB_T_DECIMAL) return c->precision >= 1 && c->precision <= IMDB_DEC_MAX_DIGITS && c->scale <= c->precision; /* F3e */
     if (c->type == IMDB_T_INT64) return imdb_int_width_ok(c->precision) && !c->scale; /* F3a: SMALLINT, INTEGER, INT64 */
+    if (c->type == IMDB_T_CHAR) return c->vlen >= 1 && !c->precision && !c->scale; /* format 2: its n (the container's format: imdb_alter_get) */
     return !c->precision && !c->scale;
 }
 
@@ -60,7 +61,7 @@ static bool alter_bare_ok(const imdb_column *c)
 /* a value of column c, not NULL, in the row encoding */
 static void put_value(imdb_buf *b, const imdb_column *c, const imdb_value *v)
 {
-    if (c->type == IMDB_T_TEXT || c->type == IMDB_T_BYTEA) {
+    if (c->type == IMDB_T_TEXT || c->type == IMDB_T_BYTEA || c->type == IMDB_T_CHAR) { /* format 2: a CHAR's padded bytes */
         imdb_buf_put_u32(b, v->len);
         imdb_buf_put(b, v->s, v->len);
     } else if (c->type == IMDB_T_UUID) { /* F3d: the row codec's 16 bytes */
@@ -137,7 +138,7 @@ static int get_value(imdb_rd *r, const imdb_column *c, imdb_value *v, const char
     memset(v, 0, sizeof *v);
     v->type = c->type;
     v->scale = c->scale;
-    if (c->type == IMDB_T_TEXT || c->type == IMDB_T_BYTEA) {
+    if (c->type == IMDB_T_TEXT || c->type == IMDB_T_BYTEA || c->type == IMDB_T_CHAR) { /* format 2: a CHAR's padded bytes */
         v->len = imdb_rd_u32(r);
         if (r->err || v->len > IMDB_MAX_TEXT) return imdb_fail(e, IMDB_ERR_CORRUPT, "%s: bad DEFAULT", what);
         v->s = imdb_rd_bytes(r, v->len);
@@ -436,7 +437,7 @@ int imdb_alter_put(imdb_buf *b, const imdb_op *o)
           (o->aclock && (o->aclock == IMDB_DEFK_RANDOM_UUID || !imdb_defk_fits(o->aclock, o->acol.type) || o->adef.null)))) || /* F2a; F3d */
         (o->akind == IMDB_ALTER_SET_DEFAULT &&
          (!alter_bare_ok(&o->acol) || o->adef.null || imdb_value_check(&o->acol, &o->adef, &e2))) ||
-        (o->akind == IMDB_ALTER_SET_TYPE && (!alter_bare_ok(&o->acol) || o->acol.type == IMDB_T_ENUM)) || /* F3g: not to an ENUM */
+        (o->akind == IMDB_ALTER_SET_TYPE && (!alter_bare_ok(&o->acol) || o->acol.type == IMDB_T_ENUM || o->acol.type == IMDB_T_CHAR)) || /* F3g: not to an ENUM; format 2: nor a CHAR */
         (o->akind == IMDB_ALTER_SET_DEFAULT_CLOCK && (o->aclock <= IMDB_DEFK_VALUE || (o->aclock > IMDB_DEFK_CLOCK_LAST && o->aclock != IMDB_DEFK_RANDOM_UUID))) ||
         (o->akind < IMDB_ALTER_ADD_COLUMN || o->akind > IMDB_ALTER_LAST)) {
         b->err = IMDB_ERR_INVALID;
@@ -449,9 +450,9 @@ int imdb_alter_put(imdb_buf *b, const imdb_op *o)
         imdb_buf_put_u8(b, (uint8_t)cl);
         imdb_buf_put(b, o->acol.name, cl);
         imdb_buf_put_u8(b, o->acol.type);
-        imdb_buf_put_u8(b, o->acol.type == IMDB_T_TEXT ? (uint8_t)(o->acol.vlen & 0xff) /* F3c; F3g: an ENUM's id, as the schema's */
+        imdb_buf_put_u8(b, (o->acol.type == IMDB_T_TEXT || o->acol.type == IMDB_T_CHAR) ? (uint8_t)(o->acol.vlen & 0xff) /* F3c; F3g: an ENUM's id, as the schema's */
                            : o->acol.type == IMDB_T_ENUM ? (uint8_t)(o->acol.eid & 0xff) : o->acol.precision);
-        imdb_buf_put_u8(b, o->acol.type == IMDB_T_TEXT ? (uint8_t)(o->acol.vlen >> 8)
+        imdb_buf_put_u8(b, (o->acol.type == IMDB_T_TEXT || o->acol.type == IMDB_T_CHAR) ? (uint8_t)(o->acol.vlen >> 8)
                            : o->acol.type == IMDB_T_ENUM ? (uint8_t)(o->acol.eid >> 8) : o->acol.scale);
         imdb_buf_put_u8(b, o->acol.flags);
         if (o->aclock) { /* F2a: the clock's value at the ALTER, which the rows before it read, and the kind writes use */
@@ -473,9 +474,9 @@ int imdb_alter_put(imdb_buf *b, const imdb_op *o)
     case IMDB_ALTER_SET_TYPE:
         imdb_buf_put_u16(b, o->apos);
         imdb_buf_put_u8(b, o->acol.type);
-        imdb_buf_put_u8(b, o->acol.type == IMDB_T_TEXT ? (uint8_t)(o->acol.vlen & 0xff) /* F3c; F3g: an ENUM's id, as the schema's */
+        imdb_buf_put_u8(b, (o->acol.type == IMDB_T_TEXT || o->acol.type == IMDB_T_CHAR) ? (uint8_t)(o->acol.vlen & 0xff) /* F3c; F3g: an ENUM's id, as the schema's */
                            : o->acol.type == IMDB_T_ENUM ? (uint8_t)(o->acol.eid & 0xff) : o->acol.precision);
-        imdb_buf_put_u8(b, o->acol.type == IMDB_T_TEXT ? (uint8_t)(o->acol.vlen >> 8)
+        imdb_buf_put_u8(b, (o->acol.type == IMDB_T_TEXT || o->acol.type == IMDB_T_CHAR) ? (uint8_t)(o->acol.vlen >> 8)
                            : o->acol.type == IMDB_T_ENUM ? (uint8_t)(o->acol.eid >> 8) : o->acol.scale);
         if (o->akind == IMDB_ALTER_SET_DEFAULT) put_value(b, &o->acol, &o->adef);
         return IMDB_OK;
@@ -545,7 +546,7 @@ int imdb_alter_get(imdb_rd *r, imdb_op *o, int format, const char *what, imdb_er
         o->acol.type = imdb_rd_u8(r);
         o->acol.precision = imdb_rd_u8(r);
         o->acol.scale = imdb_rd_u8(r);
-        if (o->acol.type == IMDB_T_TEXT) { /* F3c: the two bytes a VARCHAR's length, as the schema's encoding writes it */
+        if (o->acol.type == IMDB_T_TEXT || o->acol.type == IMDB_T_CHAR) { /* F3c: the two bytes a VARCHAR's length (format 2: a CHAR's n), as the schema's encoding writes it */
             o->acol.vlen = (uint16_t)(o->acol.precision | o->acol.scale << 8);
             o->acol.precision = o->acol.scale = 0;
         }
@@ -554,7 +555,8 @@ int imdb_alter_get(imdb_rd *r, imdb_op *o, int format, const char *what, imdb_er
             o->acol.precision = o->acol.scale = 0;
         }
         o->acol.flags = imdb_rd_u8(r);
-        if (!r->err && !alter_col_ok(&o->acol)) return imdb_fail(e, IMDB_ERR_CORRUPT, "%s: bad added column", what);
+        if (!r->err && (!alter_col_ok(&o->acol) || (format < 2 && o->acol.type == IMDB_T_CHAR))) /* format 2: a CHAR's container */
+            return imdb_fail(e, IMDB_ERR_CORRUPT, "%s: bad added column", what);
         if (!r->err && get_default(r, &o->acol, &o->adef, &o->aclock, what, e)) return e->code;
         if (!r->err && !(o->acol.flags & IMDB_COL_NULLABLE) && o->adef.null)
             return imdb_fail(e, IMDB_ERR_CORRUPT, "%s: a NOT NULL column added without a DEFAULT", what);
@@ -572,7 +574,7 @@ int imdb_alter_get(imdb_rd *r, imdb_op *o, int format, const char *what, imdb_er
         o->acol.type = imdb_rd_u8(r);
         o->acol.precision = imdb_rd_u8(r);
         o->acol.scale = imdb_rd_u8(r);
-        if (o->acol.type == IMDB_T_TEXT) { /* F3c: the two bytes a VARCHAR's length, as the schema's encoding writes it */
+        if (o->acol.type == IMDB_T_TEXT || o->acol.type == IMDB_T_CHAR) { /* F3c: the two bytes a VARCHAR's length (format 2: a CHAR's n), as the schema's encoding writes it */
             o->acol.vlen = (uint16_t)(o->acol.precision | o->acol.scale << 8);
             o->acol.precision = o->acol.scale = 0;
         }
@@ -580,7 +582,10 @@ int imdb_alter_get(imdb_rd *r, imdb_op *o, int format, const char *what, imdb_er
             o->acol.eid = (uint16_t)(o->acol.precision | o->acol.scale << 8);
             o->acol.precision = o->acol.scale = 0;
         }
-        if (!r->err && (!alter_bare_ok(&o->acol) || (o->akind == IMDB_ALTER_SET_TYPE && o->acol.type == IMDB_T_ENUM))) /* F3g */
+        if (!r->err && o->akind == IMDB_ALTER_SET_TYPE && o->acol.type == IMDB_T_CHAR) /* format 2, slice 5: the rule in its words */
+            return imdb_fail(e, IMDB_ERR_CORRUPT, "%s: SET TYPE to a CHAR(n): not in imagedb yet", what);
+        if (!r->err && (!alter_bare_ok(&o->acol) || (o->akind == IMDB_ALTER_SET_TYPE && o->acol.type == IMDB_T_ENUM) || /* F3g */
+                          (o->acol.type == IMDB_T_CHAR && (format < 2 || o->akind == IMDB_ALTER_SET_TYPE)))) /* format 2: no SET TYPE to a CHAR */
             return imdb_fail(e, IMDB_ERR_CORRUPT, "%s: bad column type", what);
         if (!r->err && o->akind == IMDB_ALTER_SET_DEFAULT) return get_value(r, &o->acol, &o->adef, what, e);
         return IMDB_OK;
@@ -1022,6 +1027,22 @@ static bool seq_ops_placed(const imdb_op *ops, uint32_t n)
     return !nset || !nother;
 }
 
+/* f2keys, the coordinator's Q2 decision (2026-11-30 15:5x): a keyed CREATE_TABLE in a version-4 commit is followed by its
+ * TABLE_KEY_NAME (op 40) last after its group (SET_RETENTION, then any COLUMN_DEFAULTS, TABLE_CHECKS, TABLE_FKS), its
+ * default name too: one encoding, so a manifest 22's key-name byte, non-zero, tells a table created after the FORMAT_STEP
+ * (its key's name fixed, PostgreSQL's) from one created before it (zero: format 1's rule). Any other CREATE_TABLE: true */
+bool imdb_create_key_named(const imdb_commit_rec *c, uint32_t i)
+{
+    const imdb_op *o = &c->ops[i];
+    if (c->lver != IMDB_LOG_VERSION_F2 || !o->schema || !o->schema->npk) return true;
+    uint32_t j = i + 1;
+    if (j < c->nops && c->ops[j].code == IMDB_OP_SET_RETENTION && c->ops[j].table == o->table) j++;
+    while (j < c->nops && c->ops[j].table == o->table &&
+           (c->ops[j].code == IMDB_OP_COLUMN_DEFAULTS || c->ops[j].code == IMDB_OP_TABLE_CHECKS || c->ops[j].code == IMDB_OP_TABLE_FKS))
+        j++;
+    return j < c->nops && c->ops[j].code == IMDB_OP_TABLE_KEY_NAME && c->ops[j].table == o->table;
+}
+
 void imdb_commit_encode_header(const imdb_commit_rec *c, imdb_buf *b)
 {
     imdb_buf_put_u8(b, c->lver == IMDB_LOG_VERSION_F2 ? IMDB_LOG_VERSION_F2 : IMDB_LOG_VERSION); /* format 2: 4 from its step */
@@ -1035,7 +1056,8 @@ void imdb_commit_encode_header(const imdb_commit_rec *c, imdb_buf *b)
         imdb_buf_put_u8(b, o->code);
         switch (o->code) {
         case IMDB_OP_CREATE_TABLE:
-            if (i + 1 == c->nops || c->ops[i + 1].code != IMDB_OP_SET_RETENTION || c->ops[i + 1].table != o->table) {
+            if (i + 1 == c->nops || c->ops[i + 1].code != IMDB_OP_SET_RETENTION || c->ops[i + 1].table != o->table ||
+                !imdb_create_key_named(c, i)) { /* f2keys (Q2) */
                 b->err = IMDB_ERR_INVALID; /* the decoder refuses it (log.h): never signed */
                 break;
             }
@@ -1696,6 +1718,8 @@ int imdb_commit_decode_header(const uint8_t *h, size_t hlen, imdb_commit_rec *c,
             break;
         case IMDB_OP_CREATE_VIEW: /* P2 S7: alone */
             if (imdb_viewdef_decode(&r, &o->vdef, e)) return e->code;
+            for (uint16_t q = 0; c->lver != IMDB_LOG_VERSION_F2 && q < o->vdef->ncols; q++) /* format 2: a CHAR column's container */
+                if (o->vdef->cols[q].type == IMDB_T_CHAR) return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: a view's CHAR column outside format 2");
             if (nops != 1) return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: a view op must be the only op");
             break;
         case IMDB_OP_CREATE_ROLE: /* L: alone */
@@ -1803,6 +1827,9 @@ int imdb_commit_decode_header(const uint8_t *h, size_t hlen, imdb_commit_rec *c,
         if (c->ops[i].code == IMDB_OP_CREATE_TABLE &&
             (i + 1 == nops || c->ops[i + 1].code != IMDB_OP_SET_RETENTION || c->ops[i + 1].table != c->ops[i].table))
             return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: CREATE_TABLE without its SET_RETENTION");
+    for (uint32_t i = 0; i < nops; i++) /* f2keys (Q2): a version-4 keyed CREATE_TABLE names its key, op 40 */
+        if (c->ops[i].code == IMDB_OP_CREATE_TABLE && !imdb_create_key_named(c, i))
+            return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: a keyed CREATE_TABLE in a version-4 commit without its TABLE_KEY_NAME");
     imdb_rd_copy(&r, c->digest, 32);
     if (r.err) return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: truncated digest");
     if (imdb_rd_left(&r)) return imdb_fail(e, IMDB_ERR_CORRUPT, "commit: trailing header bytes");
@@ -2455,8 +2482,9 @@ int imdb_viewdef_check(const imdb_viewdef *d, imdb_err *e)
         if (!lower_ident(c->name)) return imdb_fail(e, IMDB_ERR_CORRUPT, "view: bad column name");
         for (uint16_t j = 0; j < i; j++)
             if (!strcmp(d->cols[j].name, c->name)) return imdb_fail(e, IMDB_ERR_CORRUPT, "view: two columns of one name");
-        if (c->type < IMDB_T_INT64 || c->type > IMDB_T_LAST || (c->type == IMDB_T_DECIMAL ? c->scale > IMDB_DEC_MAX_DIGITS : c->scale) || /* F3e: 38 */
-            (c->type == IMDB_T_ENUM ? c->eid < 1 || c->eid > IMDB_MAX_ENUMS : c->eid != 0)) /* F3g: an ENUM's id alone */
+        if (c->type < IMDB_T_INT64 || c->type > IMDB_T_LAST || /* format 2: a CHAR in a format-2 container alone (its decoders) */
+            (c->type == IMDB_T_DECIMAL ? c->scale > IMDB_DEC_MAX_DIGITS : c->scale) || /* F3e: 38 */
+            (c->type == IMDB_T_ENUM ? c->eid < 1 || c->eid > IMDB_MAX_ENUMS : c->type != IMDB_T_CHAR && c->eid != 0)) /* F3g: an ENUM's id alone; format 2: a CHAR's n */
             return imdb_fail(e, IMDB_ERR_CORRUPT, "view: bad column type");
     }
     if (d->ndeps > IMDB_MAX_VIEW_DEPS || (d->ndeps && !d->deps))
@@ -2487,7 +2515,7 @@ void imdb_viewdef_encode(const imdb_viewdef *d, imdb_buf *b)
         imdb_buf_put_u8(b, (uint8_t)cl);
         imdb_buf_put(b, d->cols[i].name, cl);
         imdb_buf_put_u8(b, d->cols[i].type);
-        if (d->cols[i].type == IMDB_T_ENUM) imdb_buf_put_u16(b, d->cols[i].eid); /* F3g: its type's id in the scale's place */
+        if (d->cols[i].type == IMDB_T_ENUM || d->cols[i].type == IMDB_T_CHAR) imdb_buf_put_u16(b, d->cols[i].eid); /* F3g: its type's id in the scale's place; format 2: a CHAR's n (0: none) */
         else imdb_buf_put_u8(b, d->cols[i].scale);
     }
     imdb_buf_put_u16(b, d->ndeps);
@@ -2513,7 +2541,7 @@ int imdb_viewdef_decode(imdb_rd *r, imdb_viewdef **out, imdb_err *e)
     for (uint16_t i = 0; i < d->ncols; i++) {
         if (imdb_rd_ident(r, d->cols[i].name, &e2)) goto bad;
         d->cols[i].type = imdb_rd_u8(r);
-        if (d->cols[i].type == IMDB_T_ENUM) d->cols[i].eid = imdb_rd_u16(r); /* F3g */
+        if (d->cols[i].type == IMDB_T_ENUM || d->cols[i].type == IMDB_T_CHAR) d->cols[i].eid = imdb_rd_u16(r); /* F3g; format 2: a CHAR's n */
         else d->cols[i].scale = imdb_rd_u8(r);
     }
     d->ndeps = imdb_rd_u16(r);

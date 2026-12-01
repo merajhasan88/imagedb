@@ -70,7 +70,8 @@ static const char *ice_type(const imdb_column *c, char *buf, size_t cap)
     switch (c->type) {
     case IMDB_T_INT64: return c->precision == 16 || c->precision == 32 ? "int" : "long";
     case IMDB_T_DECIMAL: snprintf(buf, cap, "decimal(%u,%u)", (unsigned)c->precision, (unsigned)c->scale); return buf;
-    case IMDB_T_TEXT: return "string";
+    case IMDB_T_TEXT:
+    case IMDB_T_CHAR: return "string"; /* format 2: the padded string */
     case IMDB_T_BYTEA: return "binary";
     case IMDB_T_BOOL: return "boolean";
     case IMDB_T_FLOAT64: return "double";
@@ -104,7 +105,8 @@ static void put_value(ij *j, const imdb_column *c, const imdb_value *v)
         imdb_buf_put_u8(&b, 0);
         if (!b.err) ij_raw(j, (const char *)b.p);
         break;
-    case IMDB_T_TEXT: ij_str(j, (const char *)v->s, v->len); break;
+    case IMDB_T_TEXT:
+    case IMDB_T_CHAR: ij_str(j, (const char *)v->s, v->len); break; /* format 2: the padded string */
     case IMDB_T_UUID: imdb_format_uuid(v->s, &b); break;
     case IMDB_T_BYTEA: /* hexadecimal, as Appendix D's example writes it, lower case (its case is undefined: Java writes upper and
                         * reads either, iceberg-go writes lower; apache/iceberg issue 18352) */
@@ -127,7 +129,8 @@ static void put_value(ij *j, const imdb_column *c, const imdb_value *v)
     }
     default: imdb_format_value(v, &b); break; /* DECIMAL: its digits to its scale, a string */
     }
-    if (c->type != IMDB_T_INT64 && c->type != IMDB_T_BOOL && c->type != IMDB_T_FLOAT64 && c->type != IMDB_T_TEXT && !b.err)
+    if (c->type != IMDB_T_INT64 && c->type != IMDB_T_BOOL && c->type != IMDB_T_FLOAT64 && c->type != IMDB_T_TEXT &&
+        c->type != IMDB_T_CHAR && !b.err) /* format 2 */
         ij_str(j, (const char *)b.p, b.len);
     if (b.err) j->b->err = true; /* the value lost: the file it was for never written */
     imdb_buf_free(&b);

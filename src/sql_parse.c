@@ -830,7 +830,9 @@ static int cast_expr(parser *p, uint16_t *out, unsigned depth)
     imdb_column c;
     memset(&c, 0, sizeof c);
     char tn[IMDB_MAX_IDENT + 1] = "";
-    if (expect(p, TK_LP, "(") || bexpr(p, &a, depth + 1) || expect_kw(p, "as") || col_type(p, &c, tn) ||
+    bool vc = false; /* format 2: a VARCHAR's mark (cvarchar): beside a CHAR a CHAR, as PostgreSQL's varchar */
+    if (expect(p, TK_LP, "(") || bexpr(p, &a, depth + 1) || expect_kw(p, "as") ||
+        ((vc = tok_is_kw(p, p->i, "varchar") || (tok_is_kw(p, p->i, "character") && tok_is_kw(p, p->i + 1, "varying"))), col_type(p, &c, tn)) ||
         expect(p, TK_RP, ")") || ex_new(p, EX_CAST, a, 0, out))
         return p->e->code;
     sql_expr *x = &p->st->ex[*out];
@@ -838,6 +840,7 @@ static int cast_expr(parser *p, uint16_t *out, unsigned depth)
     x->cscale = c.scale;
     x->cprec = c.precision;
     x->cvlen = c.vlen; /* F3c */
+    x->cvarchar = vc && c.type == IMDB_T_TEXT; /* format 2: read in a format-2 copy alone (xbind_s1) */
     if (c.type == IMDB_T_ENUM) memcpy(x->col, tn, sizeof tn); /* F3g: its type's name, resolved at binding */
     return IMDB_OK;
 }
@@ -1108,6 +1111,10 @@ static int primary(parser *p, uint16_t *out, unsigned depth)
         if (wf) return window_call(p, wf, out, depth);
         uint8_t fn = fn_named(p, p->i);
         if (fn) return fn_call(p, fn, out, depth);
+        if (tok_is_kw(p, p->i, "generate_series")) /* D42 #6: a set-returning function: no expression holds one */
+            return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "set-returning function generate_series stands in FROM alone (FROM "
+                             "generate_series(a, b) AS g): not in a SELECT list, a condition, a DEFAULT, a CHECK or a "
+                             "generated column");
         /* L1: a name and its ( that no function, aggregate or form takes: PostgreSQL's 42883, never a syntax error */
         const sql_tok *ft = &p->t[p->i];
         char fnm[IMDB_MAX_IDENT + 1];
@@ -1152,11 +1159,14 @@ static int postfix(parser *p, uint16_t *out, unsigned depth)
         memset(&c, 0, sizeof c);
         char tn[IMDB_MAX_IDENT + 1] = "";
         uint16_t a = *out;
+        bool vc = false; /* format 2: a VARCHAR's mark */
         if (oidk) { /* s100 (1): a name's OID, an INT64 */
             p->i++;
             c.type = IMDB_T_INT64;
             if (ex_new(p, EX_CAST, a, 0, out)) return p->e->code;
-        } else if (col_type(p, &c, tn) || ex_new(p, EX_CAST, a, 0, out)) {
+        } else if (((vc = tok_is_kw(p, p->i, "varchar") || (tok_is_kw(p, p->i, "character") && tok_is_kw(p, p->i + 1, "varying"))),
+                    col_type(p, &c, tn)) ||
+                   ex_new(p, EX_CAST, a, 0, out)) {
             return p->e->code; /* (ex_new bounds the chain's height) */
         }
         sql_expr *x = &p->st->ex[*out];
@@ -1164,6 +1174,7 @@ static int postfix(parser *p, uint16_t *out, unsigned depth)
         x->cscale = c.scale;
         x->cprec = c.precision;
         x->cvlen = c.vlen;
+        x->cvarchar = vc && c.type == IMDB_T_TEXT; /* format 2: a VARCHAR's mark */
         x->dcolon = true;
         x->oidk = oidk;
         if (c.type == IMDB_T_ENUM) memcpy(x->col, tn, sizeof tn); /* its type's name, resolved at binding (CAST's) */
@@ -1463,6 +1474,26 @@ static int col_type(parser *p, imdb_column *c, char *tname)
             imdb_text_set_max(c, (uint32_t)n);
         }
     }
+    else if (tok_is_kw(p, p->i, "character") ||
+             ((tok_is_kw(p, p->i, "char") || tok_is_kw(p, p->i, "bpchar")) && p->t[p->i + 1].kind == TK_LP)) {
+        /* format 2, slice 5: CHAR(n), CHARACTER(n), BPCHAR(n); CHARACTER alone CHAR(1) (PostgreSQL's); a bare CHAR or BPCHAR
+         * stays what main made it, an ENUM type's name (the branch below): format 1 takes CREATE TYPE char (and bpchar) AS
+         * ENUM and a view's CAST(s AS char), so its stored texts bind as they did (srf-like rule: format 1's texts never
+         * change meaning; t_charn's charn_enum_names); bare CHAR is not CHAR(1) here (a difference from PostgreSQL); a
+         * format-1 copy refuses the CHAR type itself (imdb_schema_check, the binder's cast) */
+        bool bp = tok_is_kw(p, p->i, "bpchar");
+        p->i++;
+        c->type = IMDB_T_CHAR;
+        c->vlen = 1;
+        if (tok(p, TK_LP)) {
+            uint64_t n;
+            if (uint_lit(p, &n) || expect(p, TK_RP, ")")) return p->e->code;
+            if (n < 1 || n > IMDB_MAX_TEXT) return imdb_fail(p->e, IMDB_ERR_INVALID, "CHAR(n) needs 1 <= n <= %u", IMDB_MAX_TEXT);
+            c->vlen = (uint16_t)n;
+        } else if (bp) {
+            return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "BPCHAR without a length (unbounded) is not in imagedb: CHAR(n) or TEXT");
+        }
+    }
     else if (kw(p, "bool") || kw(p, "boolean")) c->type = IMDB_T_BOOL;
     else if (kw(p, "timestamptz")) c->type = IMDB_T_TIMESTAMPTZ; /* P2 */
     else if (kw(p, "date")) c->type = IMDB_T_DATE; /* F3b */
@@ -1580,6 +1611,8 @@ static int default_value(parser *p, sql_lit *l, uint8_t *clock)
     }
     if (tok_is_kw(p, p->i, "current_time"))
         return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "CURRENT_TIME is a time with a zone, which imagedb has not: write LOCALTIME");
+    if (tok_is_kw(p, p->i, "generate_series") && p->t[p->i + 1].kind == TK_LP) /* D42 #6: PostgreSQL's 0A000 too */
+        return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "set-returning function generate_series stands in FROM alone: not in a DEFAULT");
     if (kw(p, "current_timestamp")) *clock = IMDB_DEFK_CURRENT_TIMESTAMP;
     else if (kw(p, "localtimestamp")) *clock = IMDB_DEFK_LOCALTIMESTAMP;
     else if (kw(p, "current_date")) *clock = IMDB_DEFK_CURRENT_DATE;
@@ -1982,6 +2015,8 @@ static int maybe_check(parser *p, sql_stmt *st)
     return parse_check(p, st, name) ? p->e->code : 1;
 }
 
+static int uniq_add(parser *p, sql_stmt *st, const char *name, sql_uniq **out); /* f2keys K2: ADD UNIQUE's too */
+
 static int parse_alter(parser *p, sql_stmt *st)
 {
     if (kw(p, "set")) {
@@ -2011,6 +2046,26 @@ static int parse_alter(parser *p, sql_stmt *st)
             if (expect(p, TK_RP, ")")) return p->e->code;
             st->alter_kind = IMDB_ALTER_ADD_PRIMARY_KEY;
             snprintf(st->alter_old, sizeof st->alter_old, "%s", kn);
+            return IMDB_OK;
+        }
+        p->i = at;
+        /* f2keys K2: ADD [CONSTRAINT name] UNIQUE (c, ...), format 2's UNIQUE constraint: st->uniq[0], alter_kind 0 (no op 22: an
+         * index op, sql_exec.c alter_unique; the engine refuses it in a format-1 copy) */
+        if (tok_is_kw(p, p->i, "constraint") && p->t[p->i + 1].kind == TK_IDENT && tok_is_kw(p, p->i + 2, "unique")) {
+            p->i++;
+            if (ident(p, kn)) return p->e->code;
+        }
+        if (tok_is_kw(p, p->i, "unique") && p->t[p->i + 1].kind == TK_LP) {
+            p->i += 2;
+            sql_uniq *q;
+            if (uniq_add(p, st, kn, &q)) return p->e->code;
+            do {
+                if (q->ncols >= IMDB_MAX_INDEX_COLS)
+                    return imdb_fail(p->e, IMDB_ERR_LIMIT, "a UNIQUE constraint takes at most %u columns", IMDB_MAX_INDEX_COLS);
+                if (ident(p, q->cols[q->ncols++])) return p->e->code;
+            } while (tok(p, TK_COMMA));
+            if (expect(p, TK_RP, ")")) return p->e->code;
+            st->alter_kind = 0;
             return IMDB_OK;
         }
         p->i = at;
@@ -2055,9 +2110,13 @@ static int parse_alter(parser *p, sql_stmt *st)
         if (tok_is_kw(p, p->i, "constraint") && p->t[p->i + 1].kind == TK_IDENT) { /* F2b-1: DROP CONSTRAINT name */
             p->i++;
             st->alter_kind = IMDB_ALTER_DROP_CHECK;
+            if (tok_is_kw(p, p->i, "if") && tok_is_kw(p, p->i + 1, "exists")) { /* f2keys K5: IF EXISTS, PostgreSQL's NOTICE */
+                p->i += 2;
+                st->if_exists = true;
+            }
             if (ident(p, st->alter_old)) return p->e->code;
-            if (kw(p, "cascade")) return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "DROP CONSTRAINT ... CASCADE: nothing depends on a CHECK");
-            kw(p, "restrict");
+            if (kw(p, "cascade")) st->drop_cascade = true; /* f2keys K5: a key's FOREIGN KEYs go too; else nothing depends on it */
+            else kw(p, "restrict");
             return IMDB_OK;
         }
         kw(p, "column");
@@ -2357,7 +2416,9 @@ static int parse_prepare(parser *p, sql_stmt *st)
             imdb_column c;
             memset(&c, 0, sizeof c);
             char tn[IMDB_MAX_IDENT + 1] = "";
+            bool vc = tok_is_kw(p, p->i, "varchar") || (tok_is_kw(p, p->i, "character") && tok_is_kw(p, p->i + 1, "varying"));
             if (col_type(p, &c, tn)) return p->e->code;
+            if (vc) memcpy(tn, "varchar", sizeof "varchar"); /* format 2: a VARCHAR apart from a TEXT beside a CHAR (PostgreSQL's) */
             st->ptypes[st->nptype] = (sql_ptype){c.type, c.scale, c.precision, ""};
             memcpy(st->ptypes[st->nptype++].tname, tn, sizeof tn); /* F3g: an ENUM's name, resolved at each EXECUTE */
         } while (tok(p, TK_COMMA));
@@ -2544,6 +2605,8 @@ static int join_source(parser *p, sql_stmt *st, const char *what)
 {
     p->i++;
     if (p->t[p->i].kind == TK_LP) return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "%s a nested SELECT: a later step (name a table)", what);
+    if (tok_is_kw(p, p->i, "generate_series") && p->t[p->i + 1].kind == TK_LP) /* D42 #6 */
+        return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "%s generate_series(...): a later piece (name a table)", what);
     sql_stmt *in = imdb_alloc(sizeof *in, p->e);
     if (!in) return p->e->code;
     memset(in, 0, sizeof *in);
@@ -2565,6 +2628,8 @@ static int join_source(parser *p, sql_stmt *st, const char *what)
         if (2u + in->njstep >= IMDB_MAX_JOIN_RELS)
             return imdb_fail(p->e, IMDB_ERR_LIMIT, "a FROM joins at most %u relations", IMDB_MAX_JOIN_RELS);
         if (p->t[p->i].kind == TK_LP) return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "%s a nested SELECT: a later step (name a table)", what);
+        if (tok_is_kw(p, p->i, "generate_series") && p->t[p->i + 1].kind == TK_LP) /* D42 #6 */
+            return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "%s generate_series(...): a later piece (name a table)", what);
         if (!in->jstep && !(in->jstep = imdb_alloc_array(IMDB_MAX_JOIN_RELS - 2, sizeof *in->jstep, p->e))) return p->e->code;
         sql_jstep *js = &in->jstep[in->njstep];
         memset(js, 0, sizeof *js);
@@ -2868,9 +2933,99 @@ static int from_name(parser *p, sql_stmt *st, char *table, char *al)
     return IMDB_OK;
 }
 
+/* D42 #6: generate_series(start, stop [, step]) [[AS] name [(column)]], p->i at its name: a nested statement of st
+ * (sub[], a row set by its range name, as a derived table's), SELECT of the arguments alone (no FROM) marked srf, its
+ * one row made the series by rset_prepare (srf_rows). Its name and its column's are the alias, else generate_series
+ * (PostgreSQL's: AS t(g) names them apart). Its arguments read no column (LATERAL, another FROM item's or an outer
+ * row's, is a later piece): refused here, before any data. PGX_SERIES keeps it out of every stored text */
+static int from_series(parser *p, sql_stmt *st, char *table, char *al)
+{
+    if (st->nsub >= IMDB_MAX_SUBQUERIES)
+        return imdb_fail(p->e, IMDB_ERR_LIMIT, "more than %u nested SELECTs in one statement", IMDB_MAX_SUBQUERIES);
+    if (p->depth >= IMDB_MAX_SUBQUERY_DEPTH)
+        return imdb_fail(p->e, IMDB_ERR_LIMIT, "SELECTs nested deeper than %u", IMDB_MAX_SUBQUERY_DEPTH);
+    sql_stmt *in = imdb_alloc(sizeof *in, p->e);
+    if (!in) return p->e->code;
+    memset(in, 0, sizeof *in);
+    uint8_t at = st->nsub++;
+    st->sub[at] = in;
+    st->sub_name[at][0] = 0;
+    in->kind = ST_SELECT;
+    in->no_from = true;
+    in->srf = 1;
+    p->i += 2; /* generate_series and its ( */
+    sql_stmt *saved = p->st;
+    p->st = in;
+    p->depth++;
+    int rc = IMDB_OK;
+    do {
+        if (in->nitems >= 3) {
+            rc = imdb_fail_c(p->e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION,
+                             "function generate_series of more than 3 arguments does not exist (start, stop [, step])");
+            break;
+        }
+        sql_item *it = &in->items[in->nitems];
+        uint32_t from = p->t[p->i].off - (p->t[p->i].kind == TK_STR);
+        uint16_t k;
+        if ((rc = bexpr(p, &k, 0))) break;
+        it->off = from;
+        it->len = p->t[p->i - 1].off + p->t[p->i - 1].len + (p->t[p->i - 1].kind == TK_STR) - from;
+        it->expr = k;
+        in->nitems++;
+    } while (tok(p, TK_COMMA));
+    p->depth--;
+    p->st = saved;
+    if (rc || expect(p, TK_RP, ")")) return p->e->code;
+    if (in->nitems < 2)
+        return imdb_fail_c(p->e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION,
+                           "function generate_series of 1 argument does not exist (start, stop [, step])");
+    for (uint16_t k = 1; k <= in->nex; k++)
+        if (in->ex[k].op == EX_COL)
+            return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "generate_series's arguments read no column (%s%s%s): reading another "
+                             "FROM item's or an outer row's (LATERAL) is a later piece", in->ex[k].qual,
+                             in->ex[k].qual[0] ? "." : "", in->ex[k].col);
+    p->pgx |= PGX_SERIES;
+    char name[IMDB_MAX_IDENT + 1];
+    if (from_alias(p, name, &st->from_ext)) return p->e->code;
+    if (!name[0]) memcpy(name, "generate_series", sizeof "generate_series");
+    if (tok(p, TK_LP)) { /* AS t(g): its one column's name */
+        char col[IMDB_MAX_IDENT + 1];
+        uint8_t nc = 0;
+        do {
+            if (ident(p, col)) return p->e->code;
+            nc++;
+        } while (tok(p, TK_COMMA));
+        if (expect(p, TK_RP, ")")) return p->e->code;
+        if (nc != 1)
+            return imdb_fail_c(p->e, IMDB_ERR_INVALID, IMDB_COND_INVALID_COLUMN_REFERENCE,
+                               "table \"%s\" has 1 columns available but %u columns specified", name, nc);
+        if (!(in->cte_col = imdb_alloc(sizeof *in->cte_col, p->e))) return p->e->code;
+        memcpy(in->cte_col[0], col, sizeof col);
+        in->cte_ncols = 1;
+    }
+    for (uint8_t i = 0; i < st->nsub; i++)
+        if (i != at && !strcmp(st->sub_name[i], name))
+            return imdb_fail(p->e, IMDB_ERR_INVALID, "table name \"%s\" specified more than once", name);
+    snprintf(st->sub_name[at], sizeof st->sub_name[at], "%s", name);
+    snprintf(table, IMDB_MAX_IDENT + 1, "%s", name);
+    al[0] = 0;
+    return IMDB_OK;
+}
+
 /* P2 S4: a table where FROM or a join names one: a name, or (SELECT ...) AS name, the name required */
 static int from_item(parser *p, sql_stmt *st, char *table, char *al)
 {
+    if (tok_is_kw(p, p->i, "lateral") &&
+        (p->t[p->i + 1].kind == TK_LP || (tok_is_kw(p, p->i + 1, "generate_series") && p->t[p->i + 2].kind == TK_LP) ||
+         (tok_is_kw(p, p->i + 1, "pg_catalog") && p->t[p->i + 2].kind == TK_DOT))) /* D42 #6; a table named lateral stays one
+                                                                                     * (format 1 takes it: srf_format1_column) */
+        return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "LATERAL is a later piece: a FROM item reads its own tables alone");
+    if (tok_is_kw(p, p->i, "pg_catalog") && p->t[p->i + 1].kind == TK_DOT && tok_is_kw(p, p->i + 2, "generate_series") &&
+        p->t[p->i + 3].kind == TK_LP) { /* D42 #6: pg_catalog.generate_series(...), the qualifier skipped (s100's 0b) */
+        p->i += 2;
+        p->pgx |= PGX_QCALL;
+    }
+    if (tok_is_kw(p, p->i, "generate_series") && p->t[p->i + 1].kind == TK_LP) return from_series(p, st, table, al); /* D42 #6 */
     if (!tok(p, TK_LP)) return from_name(p, st, table, al);
     char name[IMDB_MAX_IDENT + 1];
     uint16_t at = (uint16_t)st->nsub;

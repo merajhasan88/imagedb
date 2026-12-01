@@ -37,7 +37,7 @@ static bool eng_lookup(void *arg, const char *name, ab_rel *out)
             snprintf(cols[c].name, sizeof cols[c].name, "%s", t->s.cols[c].name);
             cols[c].type = t->s.cols[c].type;
             cols[c].scale = t->s.cols[c].type == IMDB_T_DECIMAL ? t->s.cols[c].scale : 0;
-            cols[c].eid = t->s.cols[c].eid; /* F3g */
+            cols[c].eid = t->s.cols[c].type == IMDB_T_CHAR ? t->s.cols[c].vlen : t->s.cols[c].eid; /* F3g; format 2: a CHAR's n */
         }
         *out = (ab_rel){IMDB_VIEWDEP_TABLE, t->s.id, t->s.ncols, cols};
         return true;
@@ -415,9 +415,74 @@ static void t_abind_refusals(void)
     imdb_close(db);
 }
 
+/* format 2, slice 5: CHAR(n) through both binders, a format-2 copy's (the engine logs a view's CHAR column with the n
+ * every source agrees on, else 0: PostgreSQL 14's typmod; the binder must yield the same) */
+static const char *const g_char_body[] = {
+    "SELECT c, y FROM ct",
+    "SELECT CAST(t AS CHAR(7)) AS q, CAST(c AS CHARACTER) AS r FROM ct", /* bare CHARACTER: CHAR(1) (a bare CHAR an ENUM's name) */
+    "SELECT CASE WHEN id = 1 THEN y ELSE y END AS q FROM ct",
+    "SELECT CASE WHEN id = 1 THEN c ELSE y END AS q FROM ct",
+    "SELECT CASE WHEN id = 1 THEN y WHEN id = 2 THEN c ELSE c END AS q FROM ct",
+    "SELECT CASE WHEN id = 1 THEN 'q' ELSE y END AS q FROM ct",
+    "SELECT CASE WHEN id = 1 THEN y ELSE NULL END AS q FROM ct",
+    "SELECT COALESCE(y, y) AS q, COALESCE(y, 'q') AS r, COALESCE(NULL, y) AS s FROM ct",
+    "SELECT NULLIF(y, 'q') AS q FROM ct",
+    "SELECT c AS q FROM ct UNION SELECT y FROM ct",
+    "SELECT y AS q FROM ct UNION ALL SELECT y FROM ct",
+    "SELECT y AS q FROM ct INTERSECT SELECT y FROM ct",
+    "SELECT MIN(c) AS q, MAX(y) AS r FROM ct",
+    "SELECT y, COUNT(*) AS n FROM ct GROUP BY y",
+    "SELECT q FROM (SELECT y AS q FROM ct) AS s",
+    "WITH w AS (SELECT y FROM ct) SELECT y FROM w",
+    "SELECT (SELECT y FROM ct AS z WHERE z.id = 1) AS q FROM ct",
+    "SELECT (SELECT COALESCE(a.y, a.y) FROM ct AS b WHERE b.id = a.id) AS q FROM ct AS a",
+    "SELECT LAG(y) OVER (ORDER BY id) AS q, MIN(y) OVER (ORDER BY id) AS r FROM ct",
+    "SELECT id FROM ct WHERE c = 'ab  ' AND c = v AND y IN ('ab', 'b') AND c LIKE 'ab%'",
+    "SELECT c || '|' AS q, LENGTH(c) AS l, OCTET_LENGTH(c) AS o, UPPER(y) AS u FROM ct",
+    "SELECT CAST(c AS TEXT) AS q, CAST(c AS VARCHAR(9)) AS r FROM ct",
+    "SELECT a.c FROM ct AS a JOIN ct AS b ON a.c = b.y",
+    "SELECT y FROM ct AS a JOIN ct AS b USING (y)",
+    "SELECT id FROM ct WHERE c = CAST(v AS VARCHAR(5))",
+};
+
+static void t_abind_char(void)
+{
+    imdb_db *db = setup();
+    CHECK(db);
+    if (!db) return;
+    imdb_err e = {0};
+    setenv("IMDB_FORMAT2_TESTS", "1", 1);
+    int up = imdb_upgrade(db, 2, &e);
+    unsetenv("IMDB_FORMAT2_TESTS");
+    CHECK(up == 0);
+    CHECK(run("CREATE TABLE ct (id INT64 PRIMARY KEY, c CHAR(5), y CHAR(3), v VARCHAR(5), t TEXT)") == 0);
+    CHECK(run("INSERT INTO ct VALUES (1, 'ab', 'ab', 'ab', 'ab'), (2, 'b', 'ab ', 'ab   ', 'x')") == 0);
+    char why[512], q[1024], m[1600];
+    unsigned made = 0, n = sizeof g_char_body / sizeof *g_char_body;
+    for (unsigned i = 0; up == 0 && i < n; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "ch%u", i);
+        snprintf(q, sizeof q, "CREATE VIEW %s AS %s", name, g_char_body[i]);
+        if (run(q)) {
+            snprintf(m, sizeof m, "the engine refused: %s\n      %s", g_char_body[i], g_e.msg);
+            test_fail(__FILE__, __LINE__, m);
+            continue;
+        }
+        made++;
+        if (same(db, name, why, sizeof why)) {
+            snprintf(m, sizeof m, "%s\n      %s", g_char_body[i], why);
+            test_fail(__FILE__, __LINE__, m);
+        }
+    }
+    CHECK(made == n);
+    imdb_session_close(&g_s);
+    imdb_close(db);
+}
+
 const test_case abind_tests[] = {
     {"abind_corpus", t_abind_corpus},
     {"abind_views_over_views", t_abind_views_over_views},
     {"abind_refusals", t_abind_refusals},
+    {"abind_char", t_abind_char}, /* format 2, slice 5 */
 };
 const size_t abind_ntests = sizeof abind_tests / sizeof *abind_tests;

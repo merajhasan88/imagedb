@@ -142,15 +142,27 @@ static int default_text(dumper *d, const imdb_table *t, uint16_t c, imdb_err *e)
     return imdb_literal_text(d->s.db, &tc->wdef, &d->b, e);
 }
 
+/* f2keys K1 (format 2): the key's name when it is not the one a CREATE of the table's name now would take (PostgreSQL's
+ * <table>_pkey: a RENAME TABLE since, op 40, an ADD's): the restore's CREATE names it, CONSTRAINT name PRIMARY KEY (...) */
+static bool key_named(const dumper *d, const imdb_table *t, char kn[IMDB_MAX_IDENT + 1])
+{
+    char dn[IMDB_MAX_IDENT + 1];
+    if (d->s.db->log_format < 2 || !imdb_key_name(d->s.db, t, kn)) return false;
+    imdb_key_default_name(t->s.name, dn);
+    return strcmp(kn, dn) != 0;
+}
+
 static int column_text(dumper *d, const imdb_table *t, uint16_t i, imdb_err *e)
 {
     const imdb_column *c = &t->s.cols[i];
+    char kn[IMDB_MAX_IDENT + 1];
     imdb_buf_printf(&d->b, "%s ", c->name);
     if (c->type == IMDB_T_DECIMAL) imdb_buf_printf(&d->b, "DECIMAL(%u,%u)", c->precision, c->scale);
     else if (c->type == IMDB_T_TEXT && c->vlen) imdb_buf_printf(&d->b, "VARCHAR(%u)", c->vlen); /* F3c */
+    else if (c->type == IMDB_T_CHAR) imdb_buf_printf(&d->b, "CHAR(%u)", c->vlen); /* format 2 */
     else if (c->type == IMDB_T_ENUM && imdb_enum_def(d->s.db, c->eid)) imdb_buf_put_str(&d->b, imdb_enum_def(d->s.db, c->eid)->name); /* F3g */
     else imdb_buf_put_str(&d->b, c->type == IMDB_T_INT64 ? imdb_int_name(c->precision) : imdb_type_name(c->type)); /* F3a */
-    if ((c->flags & IMDB_COL_PK) && t->s.npk == 1) imdb_buf_put_str(&d->b, " PRIMARY KEY");
+    if ((c->flags & IMDB_COL_PK) && t->s.npk == 1 && !key_named(d, t, kn)) imdb_buf_put_str(&d->b, " PRIMARY KEY"); /* f2keys K1 */
     if (c->flags & IMDB_COL_SUBJECT) imdb_buf_put_str(&d->b, " SUBJECT");
     if (!(c->flags & (IMDB_COL_PK | IMDB_COL_SUBJECT | IMDB_COL_NULLABLE))) imdb_buf_put_str(&d->b, " NOT NULL");
     return default_text(d, t, i, e);
@@ -171,8 +183,11 @@ static int create_text(dumper *d, const imdb_table *t, imdb_err *e)
         if (i) imdb_buf_put_str(&d->b, ", ");
         if (column_text(d, t, i, e)) return e->code;
     }
-    if (t->s.npk > 1) {
-        imdb_buf_put_str(&d->b, ", PRIMARY KEY (");
+    char kn[IMDB_MAX_IDENT + 1];
+    bool named = key_named(d, t, kn); /* f2keys K1: CONSTRAINT name PRIMARY KEY (...), the key's columns in key order */
+    if (t->s.npk > 1 || named) {
+        if (named) imdb_buf_printf(&d->b, ", CONSTRAINT %s PRIMARY KEY (", kn);
+        else imdb_buf_put_str(&d->b, ", PRIMARY KEY (");
         for (int k = 0; k < t->s.npk; k++) imdb_buf_printf(&d->b, "%s%s", k ? ", " : "", t->s.cols[t->s.key[k]].name);
         imdb_buf_put_str(&d->b, ")");
     }
@@ -190,7 +205,10 @@ static int index_text(dumper *d, const imdb_table *t, imdb_err *e)
 {
     for (uint32_t k = 0; k < t->nidx; k++) {
         const imdb_index_def *x = &t->idx[k].d;
-        imdb_buf_printf(&d->b, "CREATE %sINDEX %s ON %s (", x->flags & IMDB_INDEX_UNIQUE ? "UNIQUE " : "", x->name, t->s.name);
+        if (x->flags & IMDB_INDEX_CONSTRAINT) /* f2keys K2: format 2's UNIQUE constraint, its mark kept (never a CREATE UNIQUE INDEX) */
+            imdb_buf_printf(&d->b, "ALTER TABLE %s ADD CONSTRAINT %s UNIQUE (", t->s.name, x->name);
+        else
+            imdb_buf_printf(&d->b, "CREATE %sINDEX %s ON %s (", x->flags & IMDB_INDEX_UNIQUE ? "UNIQUE " : "", x->name, t->s.name);
         for (uint8_t c = 0; c < x->ncols; c++) imdb_buf_printf(&d->b, "%s%s", c ? ", " : "", t->s.cols[x->cols[c]].name);
         imdb_buf_put_str(&d->b, ");\n");
         if (put(d, e)) return e->code;

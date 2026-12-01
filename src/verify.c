@@ -997,12 +997,10 @@ static int v_ops(vctx *x, const vbatch *b, size_t fi, const uint8_t **published,
             rc = imdb_hist_create_fks(&t->hist, o->fk, o->nfk, e);
             break;
         }
-        case IMDB_OP_TABLE_KEY_NAME: { /* format 2: replay's rule: version 1's named key, never its default */
-            char dn[IMDB_MAX_IDENT + 1];
-            imdb_key_default_name(t->s.name, dn);
-            if (!t->s.npk || t->hist.nvers != 1 || t->hist.kname0[0] || !strcmp(dn, o->aname))
-                return imdb_fail(e, IMDB_ERR_VERIFY, "verify: commit %llu: TABLE_KEY_NAME of table %s: keyless, later, or its "
-                                 "default", (unsigned long long)seq, t->s.name);
+        case IMDB_OP_TABLE_KEY_NAME: { /* format 2: replay's rule: version 1's key named, its default too (f2keys Q2) */
+            if (!t->s.npk || t->hist.nvers != 1 || t->hist.kname0[0])
+                return imdb_fail(e, IMDB_ERR_VERIFY, "verify: commit %llu: TABLE_KEY_NAME of table %s: keyless, later, or "
+                                 "twice", (unsigned long long)seq, t->s.name);
             snprintf(t->hist.kname0, sizeof t->hist.kname0, "%s", o->aname);
             break;
         }
