@@ -499,7 +499,16 @@ int imdb_txn_savepoint(imdb_db *db, imdb_txn *x, const char *name, imdb_err *e)
     imdb_txn_sp *sp = &x->sps[x->nsps++];
     snprintf(sp->name, sizeof sp->name, "%s", name);
     sp->pos = op_count(db, x);
+    sp->ser = ++x->sp_ser; /* P2 (D40 #5) */
     return IMDB_OK;
+}
+
+void imdb_txn_sp_marks(const imdb_txn *x, uint64_t *ser, uint64_t *cuts, uint64_t *cut)
+{
+    bool live = x && x->open;
+    *ser = live && x->nsps ? x->sps[x->nsps - 1].ser : 0;
+    *cuts = live ? x->sp_cuts : 0;
+    *cut = live ? x->sp_cut : 0;
 }
 
 int imdb_txn_rollback_to(imdb_db *db, imdb_txn *x, const char *name, imdb_err *e)
@@ -522,6 +531,7 @@ int imdb_txn_rollback_to(imdb_db *db, imdb_txn *x, const char *name, imdb_err *e
         if (pos < x->nops) x->nops = pos;
         if (!x->nops) release_ops(x); /* an empty list holds no array: entering then skips swap_in */
     }
+    x->sp_cut = x->sps[k].ser, x->sp_cuts++; /* P2 (D40 #5): a front end's portals made since go (imdb_txn_sp_marks) */
     x->nsps = (uint32_t)k + 1; /* later savepoints go; this one stays */
     x->err_abort = false; /* N2a slice 1: PostgreSQL's aborted block, recovered (its failed statement was undone alone) */
     return IMDB_OK;

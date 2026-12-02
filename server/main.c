@@ -245,7 +245,9 @@ int main(int argc, char **argv)
      * one (a unit's default is often 1,024), a hard one short of them a refusal before anything is opened, so a full
      * server never fails an accept or a spool for want of a descriptor */
     {
-        uint64_t need = imdbs_fds_needed(&so);
+        imdbs_opts fo = so; /* P1: the listeners and the spool directory, set below, decide the portals' spools */
+        fo.pg_tcp = pg_tcp, fo.pg_socket = pg_dir, fo.server_dir = sdir;
+        uint64_t need = imdbs_fds_needed(&fo);
         struct rlimit rl;
         if (getrlimit(RLIMIT_NOFILE, &rl)) {
             fprintf(stderr, "imagedb-server: RLIMIT_NOFILE: %s\n", strerror(errno));

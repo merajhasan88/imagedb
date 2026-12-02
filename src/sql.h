@@ -276,7 +276,8 @@ uint64_t imdb_sql_chain_steps_run(void);
  * a map's order: a table a block of 32 (itself, sub 0; its key's index, sub 1; its indexes, sub 2 + k), then views,
  * sequences, ENUM types and their labels (sub the label's ordinal). imdb_pg_type_oid: a column's type's OID (PostgreSQL's
  * own for the built-in types, an ENUM's by its id) */
-enum { IMDB_PGOID_TABLE = 1, IMDB_PGOID_VIEW, IMDB_PGOID_SEQUENCE, IMDB_PGOID_ENUM, IMDB_PGOID_ENUM_LABEL, IMDB_PGOID_ATTRDEF };
+enum { IMDB_PGOID_TABLE = 1, IMDB_PGOID_VIEW, IMDB_PGOID_SEQUENCE, IMDB_PGOID_ENUM, IMDB_PGOID_ENUM_LABEL, IMDB_PGOID_ATTRDEF,
+       IMDB_PGOID_CONSTRAINT /* P3 */ };
 uint32_t imdb_pg_oid(int kind, uint32_t id, uint32_t sub);
 struct imdb_column;
 uint32_t imdb_pg_type_oid(const struct imdb_column *c);

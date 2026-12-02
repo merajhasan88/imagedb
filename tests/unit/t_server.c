@@ -8355,6 +8355,1165 @@ static void t_server_pg_susp(void)
     unserve(db, s);
 }
 
+/* P1 (D40 #6): a v3 reply read to its ReadyForQuery, each DataRow (its type, length and body) hashed (FNV-1a) and counted,
+ * the rest logged as pg_q logs it (C[tag] E[sqlstate] s 1 2 3 Z[state]); an ErrorResponse's message kept in g_pg_emsg */
+static char g_pg_emsg[512];
+static uint64_t fnv64(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+static void pg_hashed(pgc *c, char *log, size_t cap, uint64_t *rows, uint64_t *h)
+{
+    size_t o = 0;
+    log[0] = 0;
+    for (;;) {
+        char t;
+        uint8_t *b = NULL;
+        uint32_t n;
+        int r = pg_msg(c->fd, &t, &b, &n, false);
+        if (r) {
+            snprintf(log + o, o < cap ? cap - o : 0, "%s", r == 1 ? "EOF" : "FAIL");
+            return;
+        }
+        if (t == 'D') {
+            uint8_t hd[5] = {'D'};
+            put32(hd + 1, n + 4);
+            *h = fnv64(fnv64(*h, hd, 5), b, n);
+            ++*rows;
+        } else if (t == 'C') {
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "C[%s] ", (const char *)b);
+        } else if (t == 'E') {
+            char f[16];
+            pg_field(b, n, 'C', f, sizeof f);
+            pg_field(b, n, 'M', g_pg_emsg, sizeof g_pg_emsg);
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "E[%s] ", f);
+        } else if (t == 'Z') {
+            snprintf(log + o, o < cap ? cap - o : 0, "Z[%c]", n ? b[0] : '?');
+            free(b);
+            return;
+        } else if (t != 'S' && t != 'N') {
+            o += (size_t)snprintf(log + o, o < cap ? cap - o : 0, "%c ", t);
+        }
+        free(b);
+    }
+}
+/* until imagedb's spool files open are want (the server's and every other's in this process: a test's own), 10 s */
+static bool spool_files(int64_t want)
+{
+    for (int w = 0; w < 1000; w++) {
+        if (imdbsp_live() == want) return true;
+        usleep(10000);
+    }
+    fprintf(stderr, "    spool files: %d open, %d wanted\n", (int)imdbsp_live(), (int)want);
+    return false;
+}
+/* the names in the server's spool directory (its files have none: O_TMPFILE, or a name unlinked at once) */
+static int spool_dir_names(void)
+{
+    DIR *d = opendir(g_spool);
+    if (!d) return -1;
+    int n = 0;
+    for (struct dirent *de; (de = readdir(d));) n += strcmp(de->d_name, ".") && strcmp(de->d_name, "..");
+    closedir(d);
+    return n;
+}
+/* a reply read to its ReadyForQuery whose log is want and whose DataRows are wrows, each folded into the running hash *wh */
+#define PGH(c, want, wrows, wh)                                                                                    \
+    do {                                                                                                           \
+        char lg_[512];                                                                                             \
+        uint64_t r_ = 0;                                                                                           \
+        g_pg_emsg[0] = 0;                                                                                          \
+        pg_hashed((c), lg_, sizeof lg_, &r_, (wh));                                                                \
+        if (strcmp(lg_, (want)) || (uint64_t)(wrows) != r_) {                                                      \
+            char m_[900];                                                                                          \
+            snprintf(m_, sizeof m_, "want: %s, %llu rows\n      got:  %s, %llu rows (%s)", (want),                  \
+                     (unsigned long long)(wrows), lg_, (unsigned long long)r_, g_pg_emsg);                         \
+            test_fail(__FILE__, __LINE__, m_);                                                                     \
+        }                                                                                                          \
+    } while (0)
+#define FNV0 0xcbf29ce484222325ull
+
+/* P1: until the server has run k more v3 messages (each extended message is a request) than n0: a reply that comes only
+ * after a long run (a sort, a spool written) read once it is all there, not against pg_rd's 20 s */
+static void pg_ran(imdbs *s, uint64_t n0, unsigned k) { SOFT(requests_past(s, n0 + k - 1)); }
+
+/* P1: portal p of statement w bound in its block and its first cnt rows fetched (its spool made), by its Sync */
+static void spool_part(imdbs *s, pgc *c, const char *p, uint32_t cnt)
+{
+    uint64_t h = FNV0, n0 = counts_of(s).requests;
+    px_bind(c->fd, p, "w", 0, NULL, 0, 0);
+    px_exec(c->fd, p, cnt);
+    pg_send(c->fd, 'S', NULL, 0);
+    pg_ran(s, n0, 3);
+    PGH(c, "2 s Z[T]", cnt, &h);
+}
+
+/* P1 (D40 #6): a portal's rows held between its Executes past PGX_BYTES (16 MiB, its connection's) or the server's reply
+ * budget go to a spool file of the portal's own (spool.c's), held to PostgreSQL 14's answers (.work/scratch/portals/PGREF.md:
+ * a portal fetched in parts in a block and outside one, Close midway): fetched by several row counts, every DataRow byte
+ * for byte a whole fetch's, text and binary, a TIMESTAMPTZ in the session's zone (shape 0: 128,000 rows past 16 MiB at the
+ * default budget; shape 1: 40,000 rows past a budget of 4 MiB); then, on shape 1's server, the file gone at each end
+ * (Close, COMMIT, ROLLBACK, the Sync that ends the implicit transaction, the portal's replacement, a KILL's terminate, the
+ * stop; the statement's Close keeps it, PostgreSQL's), counted as imagedb's spool files open and server.spool.held_bytes;
+ * PGX_SPOOLS a connection's at once, the 5th refused by name (54000); a spool that cannot be made or read an error (58030),
+ * the portal gone; a write's RETURNING held in a spool and delivered whole, its commit standing */
+static void t_server_pg_spool(void)
+{
+    for (int shape = 0; shape < 2; shape++) {
+        imdbs_opts o;
+        memset(&o, 0, sizeof o);
+        if (shape) o.reply_budget = 4u << 20;
+        imdbs *s = NULL;
+        imdb_db *db = serve_pg(&s, &o);
+        CHECK(db);
+        if (!db) return;
+        imdbc *a = login("admin", "pw-admin");
+        CHECK(a);
+        if (!a) {
+            unserve(db, s);
+            return;
+        }
+        load_rows(a, 400); /* big2: 160,000 rows */
+        int64_t base = imdbsp_live();
+        pgc c;
+        char err[300], code[8], tag[64];
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+        PGQ(&c, "SET TimeZone = 'Asia/Kolkata'", "C[SET] Z[I]");
+        /* 3 cells of 48 bytes a row: 128,000 rows past 16 MiB, 40,000 past 4 MiB */
+        const char *sel = shape ? "SELECT id, v, CAST('2026-03-08 06:59:59.5+00' AS TIMESTAMPTZ) AS z FROM big2 WHERE id < 100000 ORDER BY id"
+                                : "SELECT id, v, CAST('2026-03-08 06:59:59.5+00' AS TIMESTAMPTZ) AS z FROM big2 WHERE id < 320000 ORDER BY id";
+        uint64_t n = shape ? 40000 : 128000, n0;
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        px_parse(c.fd, "w", sel, 0, NULL);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "1 Z[T]");
+        /* (1) by several row counts, text then binary: the parts' rows the whole fetch's, byte for byte */
+        for (int bin = 0; bin < 2; bin++) {
+            uint64_t whole = FNV0, parts = FNV0;
+            n0 = counts_of(s).requests;
+            px_bind(c.fd, "", "w", 0, NULL, 0, (int16_t)bin);
+            px_exec(c.fd, "", 0);
+            pg_send(c.fd, 'S', NULL, 0);
+            pg_ran(s, n0, 3);
+            snprintf(tag, sizeof tag, "2 C[SELECT %llu] Z[T]", (unsigned long long)n);
+            PGH(&c, tag, n, &whole);
+            SOFT(spool_files(base)); /* (a whole fetch holds nothing) */
+            static const uint32_t cnt[4] = {1, 7, 1000, 25000};
+            uint64_t got = 0;
+            for (int k = 0; k < 4; k++) {
+                n0 = counts_of(s).requests;
+                if (!k) px_bind(c.fd, "p", "w", 0, NULL, 0, (int16_t)bin);
+                px_exec(c.fd, "p", cnt[k]);
+                pg_send(c.fd, 'S', NULL, 0);
+                pg_ran(s, n0, k ? 2 : 3);
+                PGH(&c, k ? "s Z[T]" : "2 s Z[T]", cnt[k], &parts);
+                got += cnt[k];
+                if (!k) {
+                    SOFT(spool_files(base + 1)); /* held in a spool file of its own */
+                    SOFT(counts_of(s).spool_held > 0);
+                }
+            }
+            px_exec(c.fd, "p", 0);
+            pg_send(c.fd, 'S', NULL, 0);
+            snprintf(tag, sizeof tag, "C[SELECT %llu] Z[T]", (unsigned long long)(n - got));
+            PGH(&c, tag, n - got, &parts);
+            if (whole != parts) fprintf(stderr, "    %s: the parts' rows differ from the whole fetch's\n", bin ? "binary" : "text");
+            CHECK(whole == parts);
+            SOFT(spool_files(base)); /* run to its end: its file gone */
+            SOFT(counts_of(s).spool_held == 0);
+            px_exec(c.fd, "p", 5); /* PostgreSQL's SELECT 0 past the end */
+            px_named(c.fd, 'C', 'P', "p");
+            pg_send(c.fd, 'S', NULL, 0);
+            PGQ(&c, NULL, "C[SELECT 0] 3 Z[T]");
+        }
+        if (!shape) { /* the 16 MiB shape: its connection's end frees a held one */
+            spool_part(s, &c, "q", 5);
+            SOFT(spool_files(base + 1));
+            close(c.fd);
+            SOFT(spool_files(base));
+            SOFT(spools_empty(s));
+            imdbc_close(a);
+            unserve(db, s);
+            continue;
+        }
+        /* (2) the file gone at each end: Close midway (then the portal gone: 34000, PostgreSQL's), COMMIT, ROLLBACK */
+        spool_part(s, &c, "q", 5);
+        SOFT(spool_files(base + 1));
+        px_named(c.fd, 'C', 'P', "q");
+        px_exec(c.fd, "q", 5);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "3 E[34000] Z[E]");
+        SOFT(spool_files(base));
+        PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        spool_part(s, &c, "q", 5);
+        SOFT(spool_files(base + 1));
+        PGQ(&c, "COMMIT", "C[COMMIT] Z[I]");
+        SOFT(spool_files(base));
+        SOFT(counts_of(s).spool_held == 0);
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        spool_part(s, &c, "q", 5);
+        SOFT(spool_files(base + 1));
+        PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+        SOFT(spool_files(base));
+        /* the Sync that ends the implicit transaction (outside a block): the portal made and gone in one pipeline */
+        {
+            uint64_t h = FNV0;
+            n0 = counts_of(s).requests;
+            px_bind(c.fd, "q", "w", 0, NULL, 0, 0);
+            px_exec(c.fd, "q", 5);
+            px_exec(c.fd, "q", 5);
+            pg_send(c.fd, 'S', NULL, 0);
+            pg_ran(s, n0, 4);
+            PGH(&c, "2 s s Z[I]", 10, &h);
+            SOFT(spool_files(base));
+            px_exec(c.fd, "q", 5);
+            pg_send(c.fd, 'S', NULL, 0);
+            PGQ(&c, NULL, "E[34000] Z[I]");
+        }
+        /* the portal's replacement: the unnamed portal bound again */
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        spool_part(s, &c, "", 5);
+        SOFT(spool_files(base + 1));
+        px_bind(c.fd, "", "w", 0, NULL, 0, 0);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "2 Z[T]");
+        SOFT(spool_files(base));
+        /* the statement Closed while its portal is held: the portal lives on (PostgreSQL 14's), its spool with it */
+        spool_part(s, &c, "q", 5);
+        px_named(c.fd, 'C', 'S', "w");
+        px_exec(c.fd, "q", 3);
+        pg_send(c.fd, 'S', NULL, 0);
+        {
+            uint64_t h = FNV0;
+            PGH(&c, "3 s Z[T]", 3, &h);
+        }
+        SOFT(spool_files(base + 1));
+        PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+        SOFT(spool_files(base));
+        px_parse(c.fd, "w", sel, 0, NULL);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "1 Z[I]");
+        /* (3) PGX_SPOOLS (4) a connection's at once: the 5th read refused by name, the block aborted; ROLLBACK frees all */
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        static const char *const pn[4] = {"p1", "p2", "p3", "p4"};
+        for (int k = 0; k < 4; k++) spool_part(s, &c, pn[k], 2);
+        SOFT(spool_files(base + 4));
+        {
+            uint64_t h = FNV0;
+            n0 = counts_of(s).requests;
+            px_bind(c.fd, "p5", "w", 0, NULL, 0, 0);
+            px_exec(c.fd, "p5", 2);
+            pg_send(c.fd, 'S', NULL, 0);
+            pg_ran(s, n0, 3);
+            PGH(&c, "2 E[54000] Z[E]", 0, &h);
+            SOFT(strstr(g_pg_emsg, "at most 4 portals' rows in spool files") != NULL);
+        }
+        PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+        SOFT(spool_files(base));
+        /* (3b) a portal read to its last row gives back its file and its PGX_SPOOLS slot then, not at its Close: five in one
+         * block, each read to its end in turn, none Closed, all five taken; no spool file open and the directory empty after
+         * each (the named path too: O_TMPFILE refused, the name unlinked at once) */
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        imdbsp_no_tmpfile(true);
+        static const char *const p5[5] = {"e1", "e2", "e3", "e4", "e5"};
+        for (int k = 0; k < 5; k++) {
+            spool_part(s, &c, p5[k], 2);
+            SOFT(spool_files(base + 1) && spool_dir_names() == 0);
+            uint64_t h = FNV0;
+            px_exec(c.fd, p5[k], 0);
+            pg_send(c.fd, 'S', NULL, 0);
+            snprintf(tag, sizeof tag, "C[SELECT %llu] Z[T]", (unsigned long long)(n - 2));
+            PGH(&c, tag, n - 2, &h);
+            SOFT(spool_files(base) && spool_dir_names() == 0);
+        }
+        imdbsp_no_tmpfile(false);
+        PGQ(&c, "COMMIT", "C[COMMIT] Z[I]");
+        SOFT(counts_of(s).spool_held == 0);
+        /* (4) a spool that cannot be made (the next spool call fails), then one that cannot be read (its next Execute) */
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        imdbsp_fail_at(1);
+        {
+            uint64_t h = FNV0;
+            n0 = counts_of(s).requests;
+            px_bind(c.fd, "q", "w", 0, NULL, 0, 0);
+            px_exec(c.fd, "q", 2);
+            pg_send(c.fd, 'S', NULL, 0);
+            pg_ran(s, n0, 3);
+            PGH(&c, "2 E[58030] Z[E]", 0, &h);
+            SOFT(strstr(g_pg_emsg, "could not be given a spool file") != NULL);
+        }
+        imdbsp_fail_at(0);
+        SOFT(spool_files(base));
+        PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        spool_part(s, &c, "q", 2);
+        SOFT(spool_files(base + 1));
+        imdbsp_fail_at(1);
+        {
+            uint64_t h = FNV0;
+            px_exec(c.fd, "q", 2);
+            pg_send(c.fd, 'S', NULL, 0);
+            PGH(&c, "E[58030] Z[E]", 0, &h);
+            SOFT(strstr(g_pg_emsg, "could not be read from its spool file") != NULL);
+        }
+        imdbsp_fail_at(0);
+        SOFT(spool_files(base)); /* the portal gone with its file */
+        PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+        /* (5) a write's RETURNING past the bounds: its rows in a spool, delivered whole in parts; its commit stands */
+        PGQ(&c, "CREATE TABLE wr (id INT64 PRIMARY KEY, v INT64)", "C[CREATE TABLE] Z[I]");
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        n0 = counts_of(s).requests;
+        px_parse(c.fd, "", "INSERT INTO wr SELECT id, v FROM big2 WHERE id < 100000 RETURNING id, v, v AS v2", 0, NULL);
+        px_bind(c.fd, "r", "", 0, NULL, 0, 0);
+        px_exec(c.fd, "r", 100);
+        pg_send(c.fd, 'S', NULL, 0);
+        pg_ran(s, n0, 4);
+        {
+            uint64_t h = FNV0;
+            PGH(&c, "1 2 s Z[T]", 100, &h);
+            SOFT(spool_files(base + 1));
+            px_exec(c.fd, "r", 0);
+            pg_send(c.fd, 'S', NULL, 0);
+            PGH(&c, "C[INSERT 0 39900] Z[T]", 39900, &h);
+        }
+        SOFT(spool_files(base));
+        PGQ(&c, "COMMIT", "C[COMMIT] Z[I]");
+        PGQ(&c, "SELECT COUNT(*) AS n FROM wr", "T[n:20] D[40000] C[SELECT 1] Z[I]");
+        /* (6) a KILL's terminate: the session's portals' files gone with it */
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        spool_part(s, &c, "q", 5);
+        SOFT(spool_files(base + 1));
+        CHECK(kill_of(a, IMDBW_KILL_TERMINATE, c.pid, IMDBW_KILLED));
+        char lg[512];
+        pg_q(&c, NULL, lg, sizeof lg, false, NULL);
+        SOFT(strstr(lg, "EOF") != NULL);
+        close(c.fd);
+        SOFT(spool_files(base));
+        /* (7) the stop: a held portal's file gone with the server (the engine's stop frees it under its lock) */
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        px_parse(c.fd, "w", sel, 0, NULL);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "1 Z[T]");
+        spool_part(s, &c, "q", 5);
+        SOFT(spool_files(base + 1));
+        imdbc_close(a);
+        unserve(db, s);
+        SOFT(imdbsp_live() == base);
+        close(c.fd);
+    }
+}
+
+/* P1: no spool directory: a portal's rows past the bounds refused by name, as before (fetch them whole); a spools' bound
+ * too small for them (--copy-spool) refused by name; a write's RETURNING past both held all the same (in memory, then in
+ * a spool past the bound: its commit stands). 40,000 rows of 3 cells past a reply budget of 4 MiB; a bound of 256 KiB */
+static void t_server_pg_spool_refused(void)
+{
+    /* (over TLS the server directory holding the certificate gives the server its spool/: no shape without one there) */
+    for (int shape = g_pg_tls ? 1 : 0; shape < 2; shape++) {
+        imdbs_opts o;
+        memset(&o, 0, sizeof o);
+        o.reply_budget = 4u << 20;
+        if (shape) o.copy_spool = 256u << 10; /* (well under the 40,000 rows' frames, about 1 MiB) */
+        else g_nospool = true;
+        imdbs *s = NULL;
+        imdb_db *db = serve_pg(&s, &o);
+        g_nospool = false;
+        CHECK(db);
+        if (!db) return;
+        imdbc *a = login("admin", "pw-admin");
+        CHECK(a);
+        if (!a) {
+            unserve(db, s);
+            return;
+        }
+        load_rows(a, 400);
+        int64_t base = imdbsp_live();
+        pgc c;
+        char err[300], code[8];
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        uint64_t n0 = counts_of(s).requests;
+        px_parse(c.fd, "w", "SELECT id, v, v AS v2 FROM big2 WHERE id < 100000 ORDER BY id", 0, NULL);
+        px_bind(c.fd, "p", "w", 0, NULL, 0, 0);
+        px_exec(c.fd, "p", 3);
+        pg_send(c.fd, 'S', NULL, 0);
+        pg_ran(s, n0, 4);
+        uint64_t h = FNV0;
+        PGH(&c, "1 2 E[54000] Z[E]", 0, &h);
+        SOFT(strstr(g_pg_emsg, shape ? "the server's spools (--copy-spool)" : "fetch them whole") != NULL);
+        PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+        SOFT(spool_files(base));
+        PGQ(&c, "CREATE TABLE wr (id INT64 PRIMARY KEY, v INT64)", "C[CREATE TABLE] Z[I]");
+        n0 = counts_of(s).requests;
+        px_parse(c.fd, "", "INSERT INTO wr SELECT id, v FROM big2 WHERE id < 100000 RETURNING id, v, v AS v2", 0, NULL);
+        px_bind(c.fd, "r", "", 0, NULL, 0, 0);
+        px_exec(c.fd, "r", 100);
+        px_exec(c.fd, "r", 0);
+        pg_send(c.fd, 'S', NULL, 0);
+        pg_ran(s, n0, 5);
+        PGH(&c, "1 2 s C[INSERT 0 39900] Z[I]", 40000, &h);
+        PGQ(&c, "SELECT COUNT(*) AS n FROM wr", "T[n:20] D[40000] C[SELECT 1] Z[I]");
+        SOFT(spool_files(base));
+        SOFT(spools_empty(s));
+        close(c.fd);
+        imdbc_close(a);
+        unserve(db, s);
+    }
+}
+
+/* P1 (the 23:5x review's 2): portals' spools share --copy-spool with COPY's: while a spooled portal holds part of it, a COPY
+ * FROM that would pass the rest is refused by name at once (54000, --copy-spool), a small one taken; once the portal is
+ * Closed the first is taken too */
+static void t_server_pg_spool_copy(void)
+{
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.reply_budget = 4u << 20;
+    o.copy_spool = 3u << 20;
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, &o);
+    CHECK(db);
+    if (!db) return;
+    imdbc *a = login("admin", "pw-admin");
+    CHECK(a);
+    size_t cap = 4u << 20;
+    char *d = malloc(cap);
+    CHECK(d);
+    if (!a || !d) {
+        free(d);
+        if (a) imdbc_close(a);
+        unserve(db, s);
+        return;
+    }
+    load_rows(a, 400);
+    reply r = {0};
+    SOFT(q1(a, "CREATE TABLE t (id INT64 PRIMARY KEY, name TEXT, v INT64)", &r) == 0 && !r.nerr);
+    int64_t base = imdbsp_live();
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "w", "SELECT id, v, v AS v2 FROM big2 WHERE id < 100000 ORDER BY id", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 Z[T]");
+    spool_part(s, &c, "p", 2);
+    SOFT(spool_files(base + 1));
+    uint64_t held = spool_held(s), bound = 3u << 20;
+    /* a COPY's data within the bound alone but past what the portal leaves of it */
+    int rows = held < bound ? (int)((bound - held / 2) / 215) : 1000;
+    size_t n = make_wide_rows(d, cap, 1000, 1000 + rows);
+    fprintf(stderr, "    a portal's spool holds %llu bytes; a COPY of %zu bytes against a bound of %llu\n", (unsigned long long)held,
+            n, (unsigned long long)bound);
+    SOFT(held > 0 && n < bound && held + n > bound);
+    SOFT(copy_in(a, "COPY t FROM STDIN", d, n, 65536, &r) == 0 && r.nerr == 1 && r.err_code == (uint32_t)-IMDB_ERR_LIMIT &&
+         strstr(r.err, "--copy-spool"));
+    size_t m = make_rows(d, cap, 0, 100);
+    SOFT(copy_in(a, "COPY t FROM STDIN", d, m, 0, &r) == 0 && !r.nerr);
+    SOFT(q1(a, "SELECT COUNT(*) FROM t", &r) == 0 && !strcmp(r.text, "100\n"));
+    SOFT(spool_held(s) == held); /* (the COPYs' spools given back) */
+    px_named(c.fd, 'C', 'P', "p");
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "3 Z[T]");
+    SOFT(spool_files(base) && spool_held(s) == 0);
+    n = make_wide_rows(d, cap, 1000, 1000 + rows);
+    SOFT(copy_in(a, "COPY t FROM STDIN", d, n, 65536, &r) == 0 && !r.nerr);
+    char want[32];
+    snprintf(want, sizeof want, "%d\n", 100 + rows);
+    SOFT(q1(a, "SELECT COUNT(*) FROM t", &r) == 0 && !strcmp(r.text, want));
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    SOFT(spools_empty(s));
+    free(d);
+    close(c.fd);
+    imdbc_close(a);
+    unserve(db, s);
+}
+
+/* P1 (the 00:2x review's 3): the descriptors a server's options need (main.c's RLIMIT_NOFILE check): 8 a connection and 448,
+ * 12 a connection with a PostgreSQL listener (--pg-socket-dir or --pg-tcp) and a spool directory (--spool-dir or
+ * --server-dir's spool/: a v3 connection's PGX_SPOOLS portal spools), the listener or the spool alone 8 (README's 2,496) */
+static void t_server_fds_needed(void)
+{
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    CHECK(imdbs_fds_needed(&o) == 2496);
+    o.server_dir = "sd";
+    CHECK(imdbs_fds_needed(&o) == 2496);
+    o.pg_socket = "pg/.s.PGSQL.5432";
+    CHECK(imdbs_fds_needed(&o) == 3520);
+    o.server_dir = NULL;
+    CHECK(imdbs_fds_needed(&o) == 2496);
+    o.spool_dir = "spool";
+    CHECK(imdbs_fds_needed(&o) == 3520);
+    o.pg_socket = NULL, o.pg_tcp = "127.0.0.1:0";
+    CHECK(imdbs_fds_needed(&o) == 3520);
+    o.max_conns = 10;
+    CHECK(imdbs_fds_needed(&o) == 10 * 12 + 448);
+    o.pg_tcp = NULL;
+    CHECK(imdbs_fds_needed(&o) == 10 * 8 + 448);
+}
+
+/* P1 (the 23:5x review's 3): the stop racing a connection's end while that connection holds a spooled portal (the stop frees
+ * it holding the server's lock, pgx_hold_free_locked; the connection's close unlocked, RQ_CLOSE's pgx_hold_free): the file
+ * closed once, whichever comes first (TSan's run: build-tsan) */
+static void t_server_pg_spool_race(void)
+{
+    for (int k = 0; k < 4; k++) {
+        imdbs_opts o;
+        memset(&o, 0, sizeof o);
+        o.reply_budget = 1u << 20;
+        imdbs *s = NULL;
+        imdb_db *db = serve_pg(&s, &o);
+        CHECK(db);
+        if (!db) return;
+        imdbc *a = login("admin", "pw-admin");
+        CHECK(a);
+        if (!a) {
+            unserve(db, s);
+            return;
+        }
+        load_rows(a, 100); /* big2: 10,000 rows, 3 cells each past a budget of 1 MiB */
+        imdbc_close(a);
+        int64_t base = imdbsp_live();
+        pgc c;
+        char err[300], code[8];
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        px_parse(c.fd, "w", "SELECT id, v, v AS v2 FROM big2 ORDER BY id", 0, NULL);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "1 Z[T]");
+        spool_part(s, &c, "q", 5);
+        SOFT(spool_files(base + 1));
+        unserve_arg ua = {db, s};
+        pthread_t th;
+        if (k & 1) close(c.fd); /* the close first (its RQ_CLOSE may still be queued at the stop), else the stop first */
+        CHECK(pthread_create(&th, NULL, unserve_thr, &ua) == 0);
+        if (!(k & 1)) {
+            usleep((useconds_t)k * 500u);
+            close(c.fd);
+        }
+        pthread_join(th, NULL);
+        SOFT(imdbsp_live() == base);
+    }
+}
+
+/* P1, the 23:5x review's 7 (a measure, recorded, never asserted; skipped unless IMDB_PG_SPOOL_MEASURE is set): the engine
+ * thread writes a portal's whole spool in its first Execute's turn, so another session's statement waits that out with the
+ * statement's own run. A result near the 1 GiB statement cap (big2 x 26 of big: 4,160,000 rows of 5 cells in a capacity of
+ * 4,194,304 rows, 1,006,632,960 bytes: the cap counts the cells' doubled capacity, and a join's rows are capped at 4,194,304)
+ * fetched 10 rows by a v3 portal (its spool written) and, apart, whole (its replies spilled past the connection's
+ * room, read by a reader as they come); meanwhile an IMDBWIR1 session sends SELECT 1 again and again: each wait's longest
+ * and the first part's time printed. As measured 12-01 (portals): every try was refused by a cap before any spool
+ * was written (the result cap; "a join of more than 4194304 rows"; the 1 GiB statement_memory, 909 ms into the run, the
+ * SELECT 1s waiting up to 907 ms): the spool's own write cost is NOT measured yet, the shape to be made smaller */
+typedef struct {
+    imdbc *b;
+    _Atomic bool stop;
+    uint64_t max_ms, n;
+} sel1_arg;
+static void *sel1_thr(void *p)
+{
+    sel1_arg *a = p;
+    while (!atomic_load(&a->stop)) {
+        reply r = {0};
+        uint64_t t0 = imdb_mono_ns();
+        if (q1(a->b, "SELECT 1", &r) || r.nerr) break;
+        uint64_t ms = (imdb_mono_ns() - t0) / 1000000u;
+        if (ms > a->max_ms) a->max_ms = ms;
+        a->n++;
+        usleep(1000);
+    }
+    return NULL;
+}
+static void t_server_pg_spool_measure(void)
+{
+    if (!getenv("IMDB_PG_SPOOL_MEASURE")) return;
+    g_nomem = true; /* (no memory budget: the statement cap its 1 GiB, not a budget's quarter) */
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    imdbc *a = login("admin", "pw-admin");
+    CHECK(a);
+    if (!a) {
+        unserve(db, s);
+        return;
+    }
+    load_rows(a, 400);
+    static const char big[] = "SELECT a.id, b.id AS bid, a.v, b.v AS bv, a.id + b.id AS s FROM big2 AS a, big AS b WHERE b.id < 26"; /* (5 cells a row) */
+    for (int mode = 0; mode < 2; mode++) { /* 0: a portal of 10 rows (its spool); 1: the same whole */
+        pgc c;
+        char err[300], code[8];
+        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        sel1_arg sa = {.b = a};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, sel1_thr, &sa) == 0);
+        usleep(200000);
+        uint64_t t0 = imdb_mono_ns(), h = FNV0, rows = 0, n0 = counts_of(s).requests;
+        char lg[512];
+        px_parse(c.fd, "", big, 0, NULL);
+        px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+        px_exec(c.fd, "p", mode ? 0 : 10);
+        pg_send(c.fd, 'S', NULL, 0);
+        if (!mode) SOFT(requests_past(s, n0 + 3)); /* (a reader that waits: the spool's write is all in the Execute's turn) */
+        pg_hashed(&c, lg, sizeof lg, &rows, &h);
+        uint64_t first_ms = (imdb_mono_ns() - t0) / 1000000u;
+        atomic_store(&sa.stop, true);
+        pthread_join(th, NULL);
+        imdbs_counts cn = counts_of(s);
+        fprintf(stderr, "    %s: %s (%s), %llu rows in %llu ms; another session's SELECT 1: %llu runs, its longest wait %llu ms; "
+                        "spool held %llu bytes\n", mode ? "whole" : "a portal of 10 rows", lg, g_pg_emsg, (unsigned long long)rows,
+                (unsigned long long)first_ms, (unsigned long long)sa.n, (unsigned long long)sa.max_ms,
+                (unsigned long long)cn.spool_held);
+        PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+        close(c.fd);
+    }
+    imdbc_close(a);
+    unserve(db, s);
+}
+
+/* P2 (D40 #5): ROLLBACK TO a savepoint closes the portals made inside it, held to PostgreSQL 14's answers (.work/scratch/
+ * portals/PGREF.md, pgref-p2.out, -p2b.out, -p2c.out: a raw v3 client against a private postgres:14): a portal bound and
+ * first executed before the savepoint lives on; one bound inside it is gone (34000, its words), executed in part, never
+ * executed, run to its end, the unnamed one; nested savepoints; RELEASE keeps them (and a ROLLBACK TO the savepoint it
+ * merged into closes them); a name used twice; ROLLBACK TO through the extended protocol (the portal running it made inside
+ * the savepoint gone too; the messages after the 34000 skipped to the Sync); an error inside the savepoint; a write's
+ * portal. Where imagedb closes and PostgreSQL goes on, by decision (the coordinator's 00:2x, QUESTIONS.md Q1, option 2): a
+ * portal whose held rows its first Execute computed inside a savepoint is closed at ROLLBACK TO it (imagedb computes them
+ * there, PostgreSQL at the Bind), so no row a rolled-back savepoint wrote is delivered: P2.1, P2.1b, P2.6, P2.11, P2.12,
+ * each asserted closed with PostgreSQL's answer beside it */
+static void t_server_pg_savepoints(void)
+{
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, NULL);
+    CHECK(db);
+    if (!db) return;
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "CREATE TABLE sv (id INT64 PRIMARY KEY)", "C[CREATE TABLE] Z[I]");
+    PGQ(&c, "INSERT INTO sv VALUES (1), (2), (3), (4), (5)", "C[INSERT 0 5] Z[I]");
+    static const char sel[] = "SELECT id FROM sv ORDER BY id";
+    /* P2.1, the deciding case: bound before SAVEPOINT s, first executed inside s, then ROLLBACK TO s: closed (its rows
+     * computed inside s; PostgreSQL's: D[2] s Z[T], its rows its Bind's) */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[1] s Z[T]");
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* P2.14: the same with RELEASE s and no ROLLBACK TO: it lives on (PostgreSQL's) */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    px_exec(c.fd, "p", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[1] D[2] s Z[T]");
+    PGQ(&c, "RELEASE s", "C[RELEASE] Z[T]");
+    px_exec(c.fd, "p", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[3] D[4] s Z[T]");
+    PGQ(&c, "COMMIT", "C[COMMIT] Z[I]");
+    /* P2.11 (the coordinator's (a)): bound before SAVEPOINT a; SAVEPOINT s; first executed inside s; RELEASE s (its rows now
+     * a's); ROLLBACK TO a: closed (PostgreSQL's: D[3] s Z[T], the portal made before a) */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 Z[T]");
+    PGQ(&c, "SAVEPOINT a", "C[SAVEPOINT] Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[1] s Z[T]");
+    PGQ(&c, "RELEASE s", "C[RELEASE] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[2] s Z[T]");
+    PGQ(&c, "ROLLBACK TO a", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* P2.12 (the coordinator's (b)): a write's portal (INSERT ... RETURNING) bound before s, first run inside s, fetched in
+     * part, then ROLLBACK TO s: its rows undone, the portal closed. PostgreSQL's goes on delivering the undone rows:
+     * D[12] D[13] s, then D[14] C[INSERT 0 1], while count(*) says 5 */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", "INSERT INTO sv VALUES (10), (11), (12), (13), (14) RETURNING id", 0, NULL);
+    px_bind(c.fd, "w", "", 0, NULL, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    px_exec(c.fd, "w", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[10] D[11] s Z[T]");
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    PGQ(&c, "SELECT COUNT(*) AS n FROM sv", "T[n:20] D[5] C[SELECT 1] Z[T]");
+    px_exec(c.fd, "w", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* P2.1d: bound before s, first executed after ROLLBACK TO s */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[1] D[2] s Z[T]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* P2.1b (QUESTIONS.md Q1): s writes 0 and 9 between the Bind and the first Execute. imagedb computes the rows at the
+     * first Execute, so they hold s's rows (a difference older than P2: PostgreSQL's are its Bind's, D[1] D[2] s), and at
+     * ROLLBACK TO s the portal is closed, never delivering 9 (PostgreSQL's goes on: D[3] D[4] D[5] C[SELECT 3]) */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    PGQ(&c, "INSERT INTO sv VALUES (0), (9)", "C[INSERT 0 2] Z[T]");
+    px_exec(c.fd, "p", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[0] D[1] s Z[T]");
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 10);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* P2.2: made before s, fetched in part before it and inside it, then ROLLBACK TO s: it lives on */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[2] s Z[T]");
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[3] s Z[T]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* P2.3: bound inside s and fetched in part; never executed; run to its end; the unnamed one: each gone at ROLLBACK TO s */
+    static const struct {
+        const char *portal;
+        int32_t first; /* -1: not executed */
+        const char *before;
+    } in[4] = {{"a", 1, "1 2 D[1] s Z[T]"}, {"b", -1, "1 2 Z[T]"}, {"c", 0, "1 2 D[1] D[2] D[3] D[4] D[5] C[SELECT 5] Z[T]"},
+               {"", 1, "1 2 D[1] s Z[T]"}};
+    for (int k = 0; k < 4; k++) {
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+        px_parse(c.fd, "", sel, 0, NULL);
+        px_bind(c.fd, in[k].portal, "", 0, NULL, 0, 0);
+        if (in[k].first >= 0) px_exec(c.fd, in[k].portal, (uint32_t)in[k].first);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, in[k].before);
+        PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+        px_exec(c.fd, in[k].portal, 1);
+        pg_send(c.fd, 'S', NULL, 0);
+        char lg[512];
+        g_pg_emsg[0] = 0;
+        uint64_t r0 = 0, h = FNV0;
+        pg_hashed(&c, lg, sizeof lg, &r0, &h);
+        SOFT(!strcmp(lg, "E[34000] Z[E]"));
+        char want[96];
+        snprintf(want, sizeof want, "portal \"%s\" does not exist", in[k].portal); /* PostgreSQL's words */
+        if (strcmp(g_pg_emsg, want)) fprintf(stderr, "    P2.3 %d: %s: %s\n", k, lg, g_pg_emsg);
+        SOFT(!strcmp(g_pg_emsg, want));
+        PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    }
+    /* P2.4: nested: bound in s2 inside s1, ROLLBACK TO s1: gone; bound in s1, ROLLBACK TO s2 keeps it, TO s1 closes it */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, "SAVEPOINT s1", "C[SAVEPOINT] Z[T]");
+    PGQ(&c, "SAVEPOINT s2", "C[SAVEPOINT] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+    PGQ(&c, "ROLLBACK TO s1", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, "SAVEPOINT s1", "C[SAVEPOINT] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+    PGQ(&c, "SAVEPOINT s2", "C[SAVEPOINT] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[2] s Z[T]");
+    PGQ(&c, "ROLLBACK TO s2", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[3] s Z[T]");
+    PGQ(&c, "ROLLBACK TO s1", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* P2.5: RELEASE keeps it; RELEASE s2 then ROLLBACK TO s1 closes it; bound in s1, RELEASE s1, SAVEPOINT s3, ROLLBACK TO
+     * s3 keeps it */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+    PGQ(&c, "RELEASE s", "C[RELEASE] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[2] s Z[T]");
+    PGQ(&c, "COMMIT", "C[COMMIT] Z[I]");
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, "SAVEPOINT s1", "C[SAVEPOINT] Z[T]");
+    PGQ(&c, "SAVEPOINT s2", "C[SAVEPOINT] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+    PGQ(&c, "RELEASE s2", "C[RELEASE] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[2] s Z[T]");
+    PGQ(&c, "ROLLBACK TO s1", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, "SAVEPOINT s1", "C[SAVEPOINT] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 Z[T]");
+    PGQ(&c, "RELEASE s1", "C[RELEASE] Z[T]");
+    PGQ(&c, "SAVEPOINT s3", "C[SAVEPOINT] Z[T]");
+    PGQ(&c, "ROLLBACK TO s3", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[1] D[2] s Z[T]");
+    PGQ(&c, "COMMIT", "C[COMMIT] Z[I]");
+    /* P2.6: a name used twice: bound in the first s, first executed after ROLLBACK TO s (the second): its rows computed
+     * inside the second s, so ROLLBACK TO it again closes it (PostgreSQL's: D[2] s Z[T], bound in the first s) */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[1] s Z[T]");
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* P2.6b: the name used twice, the portal bound and first executed in the first s: ROLLBACK TO s (the second) keeps it,
+     * twice; RELEASE s (the second), then ROLLBACK TO s (the first) closes it (PostgreSQL's, each) */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[2] s Z[T]");
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[3] s Z[T]");
+    PGQ(&c, "RELEASE s", "C[RELEASE] Z[T]");
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "p", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* P2.15 (the coordinator's 00:5x): one Query holding ROLLBACK TO a; SAVEPOINT c; ROLLBACK TO c, a portal made inside a
+     * (before c): closed by the first (each statement of a Query its own marks: pgx_sp_before/after in run()'s loop, so the
+     * last cut, c's, never hides a's); P2.16 the same three by Parse, Bind and Execute in one pipeline (PostgreSQL's, each) */
+    for (int ext = 0; ext < 2; ext++) {
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        PGQ(&c, "SAVEPOINT a", "C[SAVEPOINT] Z[T]");
+        px_parse(c.fd, "", sel, 0, NULL);
+        px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+        px_exec(c.fd, "p", 1);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+        if (!ext) {
+            PGQ(&c, "ROLLBACK TO a; SAVEPOINT c; ROLLBACK TO c", "C[ROLLBACK] C[SAVEPOINT] C[ROLLBACK] Z[T]");
+            px_exec(c.fd, "p", 1);
+            pg_send(c.fd, 'S', NULL, 0);
+            PGQ(&c, NULL, "E[34000] Z[E]");
+        } else {
+            static const char *const three[3][2] = {{"r1", "ROLLBACK TO a"}, {"s1", "SAVEPOINT c"}, {"r2", "ROLLBACK TO c"}};
+            for (int k = 0; k < 3; k++) {
+                px_parse(c.fd, three[k][0], three[k][1], 0, NULL);
+                px_bind(c.fd, "", three[k][0], 0, NULL, 0, 0);
+                px_exec(c.fd, "", 0);
+            }
+            px_exec(c.fd, "p", 1);
+            pg_send(c.fd, 'S', NULL, 0);
+            PGQ(&c, NULL, "1 2 C[ROLLBACK] 1 2 C[SAVEPOINT] 1 2 C[ROLLBACK] E[34000] Z[E]");
+        }
+        PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    }
+    /* the coordinator's 01:2x: the block parked while another session takes its turns (an autocommit write and reads
+     * between the SAVEPOINT and the ROLLBACK TO, the block's own write between them too: swap_out, swap_in): the serials
+     * are the transaction's, so a portal made inside s still closes and one made before it lives on */
+    {
+        pgc d;
+        CHECK(pg_open(&d, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+        PGQ(&d, "CREATE TABLE sv2 (id INT64 PRIMARY KEY)", "C[CREATE TABLE] Z[I]");
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        PGQ(&c, "INSERT INTO sv VALUES (20)", "C[INSERT 0 1] Z[T]");
+        px_parse(c.fd, "", sel, 0, NULL);
+        px_bind(c.fd, "o", "", 0, NULL, 0, 0);
+        px_exec(c.fd, "o", 1);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+        PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+        px_parse(c.fd, "", sel, 0, NULL);
+        px_bind(c.fd, "i", "", 0, NULL, 0, 0);
+        px_exec(c.fd, "i", 1);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+        PGQ(&d, "INSERT INTO sv2 VALUES (1)", "C[INSERT 0 1] Z[I]");
+        PGQ(&d, "SELECT COUNT(*) AS n FROM sv", "T[n:20] D[5] C[SELECT 1] Z[I]");
+        PGQ(&c, "INSERT INTO sv VALUES (21)", "C[INSERT 0 1] Z[T]");
+        PGQ(&d, "INSERT INTO sv2 VALUES (2)", "C[INSERT 0 1] Z[I]");
+        PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+        px_exec(c.fd, "o", 1);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "D[2] s Z[T]");
+        px_exec(c.fd, "i", 1);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "E[34000] Z[E]");
+        PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+        PGQ(&d, "SELECT COUNT(*) AS n FROM sv2", "T[n:20] D[2] C[SELECT 1] Z[I]");
+        close(d.fd);
+    }
+    /* P2.17, P2.18 (the coordinator's 02:2x: a client's error recovery, pgjdbc's autosave, psql's ON_ERROR_ROLLBACK): o made
+     * and fetched in part before s, i made inside s; an error inside s aborts the block; ROLLBACK TO s by a Query (P2.17) or
+     * by Parse, Bind and Execute in the aborted block with o's and i's Executes behind it in one pipeline (P2.18): o's next
+     * rows, i closed (PostgreSQL's, each) */
+    for (int ext = 0; ext < 2; ext++) {
+        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+        px_parse(c.fd, "", sel, 0, NULL);
+        px_bind(c.fd, "o", "", 0, NULL, 0, 0);
+        px_exec(c.fd, "o", 2);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "1 2 D[1] D[2] s Z[T]");
+        PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+        px_parse(c.fd, "", sel, 0, NULL);
+        px_bind(c.fd, "i", "", 0, NULL, 0, 0);
+        px_exec(c.fd, "i", 1);
+        pg_send(c.fd, 'S', NULL, 0);
+        PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+        PGQ(&c, "SELECT 1 / 0 AS x", "E[22012] Z[E]");
+        if (!ext) {
+            PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+            px_exec(c.fd, "o", 2);
+            pg_send(c.fd, 'S', NULL, 0);
+            PGQ(&c, NULL, "D[3] D[4] s Z[T]");
+            px_exec(c.fd, "i", 1);
+            pg_send(c.fd, 'S', NULL, 0);
+            PGQ(&c, NULL, "E[34000] Z[E]");
+        } else {
+            px_parse(c.fd, "r", "ROLLBACK TO s", 0, NULL);
+            px_bind(c.fd, "", "r", 0, NULL, 0, 0);
+            px_exec(c.fd, "", 0);
+            px_exec(c.fd, "o", 2);
+            px_exec(c.fd, "i", 1);
+            pg_send(c.fd, 'S', NULL, 0);
+            PGQ(&c, NULL, "1 2 C[ROLLBACK] D[3] D[4] s E[34000] Z[E]");
+        }
+        PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    }
+    /* P2.19: a Parse of a three-statement text: refused (42601: PostgreSQL's words "cannot insert multiple commands into a
+     * prepared statement", imagedb's its parser's at the second statement), the block aborted */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "x", "ROLLBACK TO a; SAVEPOINT c; ROLLBACK TO c", 0, NULL);
+    pg_send(c.fd, 'S', NULL, 0);
+    {
+        char lg[512];
+        g_pg_emsg[0] = 0;
+        uint64_t r0 = 0, h = FNV0;
+        pg_hashed(&c, lg, sizeof lg, &r0, &h);
+        fprintf(stderr, "    P2.19: %s (%s)\n", lg, g_pg_emsg);
+        SOFT(!strcmp(lg, "E[42601] Z[E]"));
+    }
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* P2.7: ROLLBACK TO through Parse, Bind and Execute (the unnamed portal running it made inside s), then a (made inside
+     * s: 34000), then SELECT 1 (skipped to the Sync); the block aborted until ROLLBACK TO s recovers it */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "a", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "a", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+    px_parse(c.fd, "rb", "ROLLBACK TO s", 0, NULL);
+    px_bind(c.fd, "", "rb", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    px_exec(c.fd, "a", 1);
+    px_parse(c.fd, "", "SELECT 1", 0, NULL);
+    px_bind(c.fd, "", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "", 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 C[ROLLBACK] E[34000] Z[E]");
+    PGQ(&c, "SELECT 2", "E[25P02] Z[E]");
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    PGQ(&c, "SELECT 3 AS x", "T[x:20] D[3] C[SELECT 1] Z[T]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* P2.8: an error inside s after o (made before s) and i (made inside it): o refused in the aborted block (25P02); after
+     * ROLLBACK TO s o lives on, i is gone */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "o", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "o", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "i", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "i", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[1] s Z[T]");
+    {
+        char lg[512];
+        pg_q(&c, "SELECT 1 / 0 AS x", lg, sizeof lg, false, NULL);
+        SOFT(strstr(lg, "E[22012]") && strstr(lg, "Z[E]"));
+    }
+    px_exec(c.fd, "o", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[25P02] Z[E]");
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    px_exec(c.fd, "o", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "D[2] s Z[T]");
+    px_exec(c.fd, "i", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* P2.9: a write's portal (INSERT ... RETURNING) fetched in part inside s: gone at ROLLBACK TO s, its rows undone */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    px_parse(c.fd, "", "INSERT INTO sv VALUES (10), (11), (12), (13), (14) RETURNING id", 0, NULL);
+    px_bind(c.fd, "w", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "w", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 D[10] D[11] s Z[T]");
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    PGQ(&c, "SELECT COUNT(*) AS n FROM sv", "T[n:20] D[5] C[SELECT 1] Z[T]");
+    px_exec(c.fd, "w", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    /* P2.10: a portal's Execute after its Close, outside a block (34000, its words) */
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "q", "", 0, NULL, 0, 0);
+    px_named(c.fd, 'C', 'P', "q");
+    px_exec(c.fd, "q", 1);
+    pg_send(c.fd, 'S', NULL, 0);
+    {
+        char lg[512];
+        g_pg_emsg[0] = 0;
+        uint64_t r0 = 0, h = FNV0;
+        pg_hashed(&c, lg, sizeof lg, &r0, &h);
+        SOFT(!strcmp(lg, "1 2 3 E[34000] Z[I]") && !strcmp(g_pg_emsg, "portal \"q\" does not exist"));
+    }
+    close(c.fd);
+    unserve(db, s);
+}
+
+/* P2 with P1: a spooled portal made inside s (its rows past the reply budget) gone at ROLLBACK TO s, its file with it; one
+ * bound before s and spooled inside it (its rows computed there) gone too (Q1, option 2); one bound and spooled before s
+ * kept, its file too, until the block's end */
+static void t_server_pg_savepoint_spool(void)
+{
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.reply_budget = 4u << 20;
+    imdbs *s = NULL;
+    imdb_db *db = serve_pg(&s, &o);
+    CHECK(db);
+    if (!db) return;
+    imdbc *a = login("admin", "pw-admin");
+    CHECK(a);
+    if (!a) {
+        unserve(db, s);
+        return;
+    }
+    load_rows(a, 400);
+    imdbc_close(a);
+    int64_t base = imdbsp_live();
+    pgc c;
+    char err[300], code[8];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    px_parse(c.fd, "w", "SELECT id, v, v AS v2 FROM big2 WHERE id < 100000 ORDER BY id", 0, NULL);
+    px_bind(c.fd, "pre", "w", 0, NULL, 0, 0);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "1 2 Z[T]");
+    spool_part(s, &c, "old", 2); /* bound and spooled before s */
+    PGQ(&c, "SAVEPOINT s", "C[SAVEPOINT] Z[T]");
+    uint64_t h = FNV0, n0 = counts_of(s).requests;
+    px_exec(c.fd, "pre", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    pg_ran(s, n0, 2);
+    PGH(&c, "s Z[T]", 2, &h);
+    spool_part(s, &c, "in", 2);
+    SOFT(spool_files(base + 3));
+    PGQ(&c, "ROLLBACK TO s", "C[ROLLBACK] Z[T]");
+    SOFT(spool_files(base + 1)); /* in's and pre's files gone, old's kept */
+    px_exec(c.fd, "old", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGH(&c, "s Z[T]", 2, &h);
+    px_exec(c.fd, "pre", 2);
+    pg_send(c.fd, 'S', NULL, 0);
+    PGQ(&c, NULL, "E[34000] Z[E]");
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    SOFT(spool_files(base));
+    SOFT(spools_empty(s));
+    close(c.fd);
+    unserve(db, s);
+}
+
 /* slice 2b, the advisor's 15:4x review: a portal's lifetime and the statements' table. (1) the table full and the unnamed
  * statement replaced while a portal holds it (an orphan frees no slot): refused (54000), never written past its end, the
  * session on; (2) a block the engine ends itself (idle_in_transaction_timeout), a block begun since: the old portal is
@@ -8979,6 +10138,9 @@ OVER_PG_TLS(t_server_pg_startup_group)
 OVER_PG_TLS(t_server_pg_ext_kill)
 OVER_PG_TLS(t_server_pg_bin)
 OVER_PG_TLS(t_server_pg_susp)
+OVER_PG_TLS(t_server_pg_spool) /* P1 (D40 #6) */
+OVER_PG_TLS(t_server_pg_spool_refused)
+OVER_PG_TLS(t_server_pg_savepoints) /* P2 (D40 #5) */
 OVER_PG_TLS(t_server_pg_lifetimes)
 OVER_PG_TLS(t_server_pg_cancel)
 /* PGCOPY: COPY through the v3 front end over TCP and TLS too */
@@ -9009,6 +10171,13 @@ const test_case server_tests[] = {
     {"server_pg_bin", t_server_pg_bin},
     {"server_pg_susp", t_server_pg_susp},
     {"server_pg_lifetimes", t_server_pg_lifetimes},
+    {"server_pg_spool", t_server_pg_spool}, /* P1 (D40 #6) */
+    {"server_pg_spool_refused", t_server_pg_spool_refused},
+    {"server_pg_spool_copy", t_server_pg_spool_copy}, {"server_pg_spool_race", t_server_pg_spool_race},
+    {"server_pg_savepoints", t_server_pg_savepoints}, /* P2 (D40 #5) */
+    {"server_pg_savepoint_spool", t_server_pg_savepoint_spool},
+    {"server_fds_needed", t_server_fds_needed}, /* P1 */
+    {"server_pg_spool_measure", t_server_pg_spool_measure}, /* P1: a measure, skipped unless IMDB_PG_SPOOL_MEASURE */
     {"server_pg_tls_rules", t_server_pg_tls_rules},
     {"server_pg_cancel", t_server_pg_cancel},
     {"server_pg_tls_cancel", t_server_pg_cancel_tls},
@@ -9050,6 +10219,9 @@ const test_case server_tests[] = {
     {"server_pg_tls_bin", t_server_pg_bin_tls},
     {"server_pg_tls_susp", t_server_pg_susp_tls},
     {"server_pg_tls_lifetimes", t_server_pg_lifetimes_tls},
+    {"server_pg_tls_spool", t_server_pg_spool_tls}, /* P1 (D40 #6) */
+    {"server_pg_tls_spool_refused", t_server_pg_spool_refused_tls},
+    {"server_pg_tls_savepoints", t_server_pg_savepoints_tls}, /* P2 (D40 #5) */
     {"server_group_commit", t_server_group_commit},
     {"server_group_scan", t_server_group_scan},
     {"server_group_kill", t_server_group_kill},

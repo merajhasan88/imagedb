@@ -792,10 +792,268 @@ static void t_e4_pg_catalog(void)
     e4_close(db);
 }
 
+/* P3 (D42 #6): pg_catalog.pg_constraint and pg_catalog.pg_index over e4_setup's catalog, held to PostgreSQL 14's rows for
+ * the same shapes (.work/scratch/portals/PGREF.md, pgref-p3.out: c1, c2, c3, k1), OIDs aside: a key (one column and two), a
+ * CHECK, FOREIGN KEYs of NO ACTION/CASCADE and NO ACTION/SET NULL (confupdtype, confdeltype, confmatchtype 's', conindid
+ * the parent's key's index, confrelid the parent), the other kinds' "char"s a blank, connoinherit true but for a CHECK;
+ * pg_index's key indexes (indisprimary), a UNIQUE index and an index, each joined to pg_class by OID; the dropped table's
+ * there AS OF before its drop; everyone's (a role holding nothing); a view naming either refused (format 1: its binders
+ * and the auditor's never meet them), a CHECK, a DEFAULT and a generated column too */
+static void t_e4_pg_constraint(void)
+{
+    SETUP();
+    EXPECT("SELECT conname, contype, condeferrable, condeferred, convalidated, contypid, conparentid, confupdtype, confdeltype, "
+           "confmatchtype, conislocal, coninhcount, connoinherit, connamespace FROM pg_catalog.pg_constraint ORDER BY conname",
+           "conname,contype,condeferrable,condeferred,convalidated,contypid,conparentid,confupdtype,confdeltype,confmatchtype,"
+           "conislocal,coninhcount,connoinherit,connamespace\n"
+           "\"c_pid_fkey\",\"f\",false,false,true,0,0,\"a\",\"c\",\"s\",true,0,true,2200\n"
+           "\"c_pkey\",\"p\",false,false,true,0,0,\" \",\" \",\" \",true,0,true,2200\n"
+           "\"c_q_fkey\",\"f\",false,false,true,0,0,\"a\",\"n\",\"s\",true,0,true,2200\n"
+           "\"d_pos\",\"c\",false,false,true,0,0,\" \",\" \",\" \",true,0,false,2200\n"
+           "\"k_pkey\",\"p\",false,false,true,0,0,\" \",\" \",\" \",true,0,true,2200\n"
+           "\"n_pkey\",\"p\",false,false,true,0,0,\" \",\" \",\" \",true,0,true,2200\n"
+           "\"p_pkey\",\"p\",false,false,true,0,0,\" \",\" \",\" \",true,0,true,2200\n");
+    EXPECT("SELECT r.conname, c.relname AS rel, i.relname AS ind, f.relname AS frel FROM pg_catalog.pg_constraint AS r JOIN "
+           "pg_catalog.pg_class AS c ON c.oid = r.conrelid LEFT JOIN pg_catalog.pg_class AS i ON i.oid = r.conindid LEFT JOIN "
+           "pg_catalog.pg_class AS f ON f.oid = r.confrelid ORDER BY r.conname",
+           "conname,rel,ind,frel\n\"c_pid_fkey\",\"c\",\"p_pkey\",\"p\"\n\"c_pkey\",\"c\",\"c_pkey\",\n"
+           "\"c_q_fkey\",\"c\",\"p_pkey\",\"p\"\n\"d_pos\",\"p\",,\n\"k_pkey\",\"k\",\"k_pkey\",\n\"n_pkey\",\"n\",\"n_pkey\",\n"
+           "\"p_pkey\",\"p\",\"p_pkey\",\n");
+    EXPECT("SELECT COUNT(DISTINCT oid) AS n, MIN(oid) > 16384 AS user_range FROM pg_catalog.pg_constraint", "n,user_range\n7,true\n");
+    EXPECT("SELECT i.relname AS idx, t.relname AS rel, x.indnatts, x.indnkeyatts, x.indisunique, x.indisprimary, x.indisexclusion, "
+           "x.indimmediate, x.indisclustered, x.indisvalid, x.indcheckxmin, x.indisready, x.indislive, x.indisreplident, "
+           "x.indexprs IS NULL AS no_exprs, x.indpred IS NULL AS no_pred FROM pg_catalog.pg_index AS x JOIN pg_catalog.pg_class "
+           "AS i ON i.oid = x.indexrelid JOIN pg_catalog.pg_class AS t ON t.oid = x.indrelid ORDER BY i.relname",
+           "idx,rel,indnatts,indnkeyatts,indisunique,indisprimary,indisexclusion,indimmediate,indisclustered,indisvalid,"
+           "indcheckxmin,indisready,indislive,indisreplident,no_exprs,no_pred\n"
+           "\"c_pkey\",\"c\",1,1,true,true,false,true,false,true,false,true,true,false,true,true\n"
+           "\"k_pkey\",\"k\",2,2,true,true,false,true,false,true,false,true,true,false,true,true\n"
+           "\"n_pkey\",\"n\",1,1,true,true,false,true,false,true,false,true,true,false,true,true\n"
+           "\"p_d\",\"p\",1,1,false,false,false,true,false,true,false,true,true,false,true,true\n"
+           "\"p_n\",\"p\",1,1,true,false,false,true,false,true,false,true,true,false,true,true\n"
+           "\"p_pkey\",\"p\",1,1,true,true,false,true,false,true,false,true,true,false,true,true\n");
+    /* psql's \d joins pg_index to pg_constraint by conindid for a key's or UNIQUE constraint's index */
+    EXPECT("SELECT c2.relname, i.indisprimary, i.indisunique, con.contype FROM pg_catalog.pg_class AS c, pg_catalog.pg_class AS "
+           "c2, pg_catalog.pg_index AS i LEFT JOIN pg_catalog.pg_constraint AS con ON (con.conrelid = i.indrelid AND con.conindid "
+           "= i.indexrelid AND con.contype IN ('p', 'u', 'x')) WHERE c.relname = 'p' AND c.oid = i.indrelid AND i.indexrelid = "
+           "c2.oid ORDER BY i.indisprimary DESC, c2.relname",
+           "relname,indisprimary,indisunique,contype\n\"p_pkey\",true,true,\"p\"\n\"p_d\",false,false,\n\"p_n\",false,true,\n");
+    char q[400];
+    snprintf(q, sizeof q, "SELECT conname, contype FROM pg_catalog.pg_constraint AS OF %llu WHERE conname LIKE 'gone%%' ORDER BY 1",
+             (unsigned long long)g_before);
+    EXPECT(q, "conname,contype\n\"gone_chk\",\"c\"\n\"gone_pid_fkey\",\"f\"\n\"gone_pkey\",\"p\"\n");
+    snprintf(q, sizeof q, "SELECT COUNT(*) FROM pg_catalog.pg_index AS OF %llu", (unsigned long long)g_before);
+    EXPECT(q, "count\n8\n"); /* (gone_pkey and gone_x beside the six) */
+    EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_constraint WHERE conname LIKE 'gone%'", "count\n0\n");
+    {
+        RUN("CREATE ROLE r_pgc");
+        imdb_session r;
+        imdb_session_init(&r, db);
+        r.enforce = true;
+        r.role = imdb_role_by_name(db, "r_pgc")->id;
+        EXPECT_IN(&r, "SELECT COUNT(*) FROM pg_catalog.pg_constraint", "count\n7\n");
+        EXPECT_IN(&r, "SELECT COUNT(*) FROM pg_catalog.pg_index", "count\n6\n");
+        imdb_session_close(&r);
+    }
+    REFUSED("CREATE VIEW vc AS SELECT conname FROM pg_catalog.pg_constraint", "a view cannot read the catalog view pg_catalog.pg_constraint");
+    REFUSED("CREATE VIEW vi AS SELECT indexrelid FROM pg_catalog.pg_index", "a view cannot read the catalog view pg_catalog.pg_index");
+    REFUSED("CREATE VIEW vj AS SELECT p.id FROM p WHERE p.id IN (SELECT indrelid FROM pg_catalog.pg_index)",
+            "a view cannot read the catalog view pg_catalog.pg_index");
+    REFUSED("DELETE FROM pg_catalog.pg_constraint", "is a catalog view: it is read only");
+    REFUSED("UPDATE pg_catalog.pg_index SET indisvalid = false", "is a catalog view: it is read only");
+    int bad = 0;
+    bad += !run_in(&g_s, "ALTER TABLE p ADD CONSTRAINT p_cx CHECK (id > (SELECT COUNT(*) FROM pg_catalog.pg_constraint))");
+    bad += !run_in(&g_s, "CREATE TABLE dz (id INT64 PRIMARY KEY, n INT64 DEFAULT (SELECT COUNT(*) FROM pg_catalog.pg_index))");
+    bad += !run_in(&g_s, "CREATE TABLE gz (id INT64 PRIMARY KEY, g INT64 GENERATED ALWAYS AS ((SELECT COUNT(*) FROM "
+                         "pg_catalog.pg_constraint)) STORED)");
+    SOFT(bad == 0); /* each refused (no row set in a CHECK, a DEFAULT or a generated column) */
+    EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relname IN ('dz', 'gz')", "count\n0\n");
+    e4_close(db);
+}
+
+/* P3 on a format-2 copy: a keyless table with a UNIQUE index (no constraint row, PostgreSQL's for a CREATE UNIQUE INDEX:
+ * k1_x), its index in pg_index (indisprimary false); a key added later (ADD PRIMARY KEY) its 'p' row and index; a FOREIGN
+ * KEY whose target is a UNIQUE index refused (imagedb's FOREIGN KEY references a PRIMARY KEY alone: a keyless parent's
+ * unique index 0A000, a keyed parent's other columns refused), so no conindid names a unique index (PostgreSQL's would:
+ * pgref-p3c.out, u1_x_key, k4_x); the coordinator's 03:2x: AS OF below the parent's ADD PRIMARY KEY, a FOREIGN KEY added
+ * after it (shown, as every constraint, in the table's last shape) names no index (the parent's key is the read point's:
+ * none there, pg_index without it), and its index at the head */
+static void t_e4_pg_constraint_f2(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_db *db = open_db(dir);
+    CHECK(db);
+    if (!db) return;
+    setenv("IMDB_FORMAT2_TESTS", "1", 1);
+    int rc = imdb_upgrade(db, 2, &e);
+    unsetenv("IMDB_FORMAT2_TESTS");
+    CHECK(rc == 0);
+    imdb_session_init(&g_s, db);
+    RUN("CREATE TABLE k1 (x INT64, y TEXT)");
+    RUN("CREATE UNIQUE INDEX k1_x ON k1 (x)");
+    RUN("CREATE TABLE k2 (a INT64 NOT NULL, b TEXT)");
+    EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_constraint", "count\n0\n");
+    EXPECT("SELECT c.relname, x.indisunique, x.indisprimary, x.indnatts FROM pg_catalog.pg_index AS x JOIN pg_catalog.pg_class "
+           "AS c ON c.oid = x.indexrelid ORDER BY 1", "relname,indisunique,indisprimary,indnatts\n\"k1_x\",true,false,1\n");
+    REFUSED("CREATE TABLE k1c (y INT64 REFERENCES k1 (x))", "a FOREIGN KEY to unique index k1_x of table k1");
+    uint64_t s0 = db->seq; /* below k2's key */
+    RUN("CREATE TABLE c0 (id INT64 PRIMARY KEY, pa INT64)");
+    RUN("ALTER TABLE k2 ADD PRIMARY KEY (a)");
+    RUN("ALTER TABLE c0 ADD FOREIGN KEY (pa) REFERENCES k2 (a)");
+    REFUSED("CREATE TABLE c1 (id INT64 PRIMARY KEY, pb TEXT REFERENCES k2 (b))", "primary key");
+    EXPECT("SELECT r.conname, r.contype, i.relname AS ind FROM pg_catalog.pg_constraint AS r LEFT JOIN pg_catalog.pg_class AS i "
+           "ON i.oid = r.conindid ORDER BY 1",
+           "conname,contype,ind\n\"c0_pa_fkey\",\"f\",\"k2_pkey\"\n\"c0_pkey\",\"p\",\"c0_pkey\"\n\"k2_pkey\",\"p\",\"k2_pkey\"\n");
+    EXPECT("SELECT c.relname, x.indisprimary FROM pg_catalog.pg_index AS x JOIN pg_catalog.pg_class AS c ON c.oid = x.indexrelid "
+           "ORDER BY 1", "relname,indisprimary\n\"c0_pkey\",true\n\"k1_x\",false\n\"k2_pkey\",true\n");
+    char q[300];
+    snprintf(q, sizeof q, "SELECT conname, contype, conindid = 0 AS no_index FROM pg_catalog.pg_constraint AS OF %llu ORDER BY 1",
+             (unsigned long long)(s0 + 1));
+    EXPECT(q, "conname,contype,no_index\n\"c0_pa_fkey\",\"f\",true\n\"c0_pkey\",\"p\",false\n"); /* (s0 + 1: c0's CREATE) */
+    snprintf(q, sizeof q, "SELECT COUNT(*) AS n FROM pg_catalog.pg_index AS OF %llu", (unsigned long long)(s0 + 1));
+    EXPECT(q, "n\n2\n"); /* (k1_x and c0_pkey: no k2_pkey there) */
+    e4_close(db);
+}
+
+/* chain13 (the 09:5x review: P3's FK actions 'r' and 'd' in no test): RESTRICT on delete and on update (ON UPDATE takes NO ACTION
+ * or RESTRICT alone: t_fk), SET DEFAULT on delete, as
+ * PostgreSQL 14 spells them in confdeltype and confupdtype (its catalog's documented letters: a no action, r restrict,
+ * c cascade, n set null, d set default); PostgreSQL 14 on the same statements gives these rows (fe/v127/pg-fk-actions.out) */
+static void t_e4_pg_fk_actions(void)
+{
+    SETUP();
+    RUN("CREATE TABLE fa (id INT64 PRIMARY KEY, pid INT64 DEFAULT 1 REFERENCES p (id) ON DELETE RESTRICT ON UPDATE RESTRICT)");
+    RUN("CREATE TABLE fb (id INT64 PRIMARY KEY, pid INT64 DEFAULT 1 REFERENCES p (id) ON DELETE SET DEFAULT)");
+    EXPECT("SELECT conname, confupdtype, confdeltype FROM pg_catalog.pg_constraint WHERE contype = 'f' AND conname LIKE 'f%' "
+           "ORDER BY conname",
+           "conname,confupdtype,confdeltype\n\"fa_pid_fkey\",\"r\",\"r\"\n\"fb_pid_fkey\",\"a\",\"d\"\n");
+    e4_close(db);
+}
+
+/* P3 (the coordinator's 00:5x): a bare pg_index or pg_constraint names the user's table where one exists (as main's bare
+ * pg_indexes and pg_class do: FROM reads a catalog view by its qualified name alone), on a format-1 copy: tables of those
+ * names made, a view over each, their answers on the live handle, after a CHECKPOINT and a snapshot open, and after a full
+ * replay (the lake removed), each VERIFY taken; the auditor takes the copy; the catalogs by their qualified names beside
+ * them, the two new tables' keys among their rows; ::regclass by PostgreSQL's search path (pg_catalog first: 2610, 2606) */
+static int e4_audit(const char *dir)
+{
+    const char *bin = getenv("IMDB_AUDIT_BIN");
+    if (!bin || !*bin) return 0; /* no auditor in this build */
+    char cmd[1600];
+    snprintf(cmd, sizeof cmd, "'%s' verify '%s' >/dev/null 2>&1", bin, dir);
+    return system(cmd) == 0 ? 0 : 1;
+}
+
+static void t_e4_pg_names(void)
+{
+    SETUP();
+    RUN("CREATE TABLE pg_index (a INT64 PRIMARY KEY, b TEXT)");
+    RUN("CREATE TABLE pg_constraint (a INT64 PRIMARY KEY, b TEXT)");
+    RUN("INSERT INTO pg_index VALUES (1, 'x')");
+    RUN("INSERT INTO pg_constraint VALUES (2, 'y')");
+    RUN("CREATE VIEW vpi AS SELECT a, b FROM pg_index");
+    RUN("CREATE VIEW vpc AS SELECT a, b FROM pg_constraint");
+    for (int path = 0; path < 3; path++) {
+        if (path) { /* 1: a CHECKPOINT, then a snapshot open; 2: the lake removed, a full replay */
+            if (path == 1) RUN("CHECKPOINT");
+            e4_close(db);
+            if (path == 2) rm_lake(g_dir);
+            db = open_db(g_dir);
+            CHECK(db);
+            if (!db) return;
+            imdb_session_init(&g_s, db);
+        }
+        EXPECT("SELECT * FROM pg_index", "a,b\n1,\"x\"\n");
+        EXPECT("SELECT * FROM pg_constraint", "a,b\n2,\"y\"\n");
+        EXPECT("SELECT * FROM vpi", "a,b\n1,\"x\"\n");
+        EXPECT("SELECT * FROM vpc", "a,b\n2,\"y\"\n");
+        EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_index", "count\n8\n");      /* e4_setup's six and the two tables' keys */
+        EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_constraint", "count\n9\n"); /* its seven and the two keys */
+        EXPECT("SELECT r.conname FROM pg_catalog.pg_constraint AS r JOIN pg_catalog.pg_class AS c ON c.oid = r.conrelid WHERE "
+               "c.relname LIKE 'pg%' ORDER BY 1", "conname\n\"pg_constraint_pkey\"\n\"pg_index_pkey\"\n");
+        EXPECT("SELECT 'pg_index'::regclass AS i, 'pg_constraint'::regclass AS c", "i,c\n2610,2606\n");
+        imdb_verify_report vr;
+        memset(&vr, 0, sizeof vr);
+        imdb_err ve = {0};
+        if (imdb_verify(db, &vr, &ve)) test_fail(__FILE__, __LINE__, ve.msg);
+    }
+    e4_close(db);
+    SOFT(e4_audit(g_dir) == 0);
+}
+
+/* P3 (the coordinator's 02:5x): pg_constraint against information_schema.table_constraints, and pg_index against pg_indexes,
+ * PostgreSQL 14's relation for the same tables (pgref-p3b.out): every pg_constraint row a table_constraints row of its name
+ * and kind (p PRIMARY KEY, u UNIQUE, c CHECK, f FOREIGN KEY), table_constraints' NOT NULL CHECKs its only rows beside them; a
+ * plain CREATE UNIQUE INDEX in neither; pg_index's indexes pg_indexes' exactly. A format-1 copy (a CREATE TABLE's UNIQUE is
+ * a unique index there: in neither constraint catalog, in both index catalogs: the two consistent, PostgreSQL lists it as a
+ * UNIQUE constraint in both) and a format-2 one (its UNIQUE constraint in both, as PostgreSQL's; a keyless table with a
+ * UNIQUE index: no constraint, its index in both) */
+static void e4_relation(int fmt)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_db *db = open_db(dir);
+    CHECK(db);
+    if (!db) return;
+    if (fmt == 2) {
+        setenv("IMDB_FORMAT2_TESTS", "1", 1);
+        int rc = imdb_upgrade(db, 2, &e);
+        unsetenv("IMDB_FORMAT2_TESTS");
+        CHECK(rc == 0);
+    }
+    imdb_session_init(&g_s, db);
+    RUN("CREATE TABLE r1 (id INT64 PRIMARY KEY, u TEXT UNIQUE, w TEXT, n INT64 NOT NULL CHECK (n > 0))");
+    RUN("CREATE UNIQUE INDEX r1_w ON r1 (w)");
+    RUN("CREATE TABLE r2 (id INT64 PRIMARY KEY, pid INT64 REFERENCES r1 (id))");
+    if (fmt == 2) {
+        RUN("CREATE TABLE k3 (x INT64, y TEXT)");
+        RUN("CREATE UNIQUE INDEX k3_x ON k3 (x)");
+    }
+    /* a FOREIGN KEY whose target is r1's UNIQUE column, not its key: refused (PostgreSQL takes it, conindid r1_u_key: pgref-p3c) */
+    SOFT(run_in(&g_s, "CREATE TABLE r3 (id INT64 PRIMARY KEY, ru TEXT REFERENCES r1 (u))") != 0);
+    const char *cons = fmt == 2 ? "conname,contype\n\"r1_n_check\",\"c\"\n\"r1_pkey\",\"p\"\n\"r1_u_key\",\"u\"\n\"r2_pid_fkey\",\"f\"\n"
+                                  "\"r2_pkey\",\"p\"\n"
+                                : "conname,contype\n\"r1_n_check\",\"c\"\n\"r1_pkey\",\"p\"\n\"r2_pid_fkey\",\"f\"\n\"r2_pkey\",\"p\"\n";
+    EXPECT("SELECT conname, contype FROM pg_catalog.pg_constraint ORDER BY 1", cons);
+    const char *tcs = fmt == 2 ? "constraint_name,constraint_type\n\"r1_n_check\",\"CHECK\"\n\"r1_pkey\",\"PRIMARY KEY\"\n"
+                                 "\"r1_u_key\",\"UNIQUE\"\n\"r2_pid_fkey\",\"FOREIGN KEY\"\n\"r2_pkey\",\"PRIMARY KEY\"\n"
+                               : "constraint_name,constraint_type\n\"r1_n_check\",\"CHECK\"\n\"r1_pkey\",\"PRIMARY KEY\"\n"
+                                 "\"r2_pid_fkey\",\"FOREIGN KEY\"\n\"r2_pkey\",\"PRIMARY KEY\"\n";
+    EXPECT("SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE constraint_name NOT LIKE "
+           "'%_not_null' ORDER BY 1", tcs);
+    /* the relation as queries: no pg_constraint row without its table_constraints row of that name and kind, and no
+     * table_constraints row but a NOT NULL without its pg_constraint row */
+    EXPECT("SELECT COUNT(*) AS n FROM pg_catalog.pg_constraint AS c LEFT JOIN information_schema.table_constraints AS t ON "
+           "t.constraint_name = c.conname AND t.constraint_type = CASE c.contype WHEN 'p' THEN 'PRIMARY KEY' WHEN 'u' THEN "
+           "'UNIQUE' WHEN 'c' THEN 'CHECK' ELSE 'FOREIGN KEY' END WHERE t.constraint_name IS NULL", "n\n0\n");
+    EXPECT("SELECT COUNT(*) AS n FROM information_schema.table_constraints AS t LEFT JOIN pg_catalog.pg_constraint AS c ON "
+           "c.conname = t.constraint_name WHERE c.conname IS NULL AND t.constraint_name NOT LIKE '%_not_null'", "n\n0\n");
+    EXPECT("SELECT COUNT(*) AS n FROM information_schema.table_constraints WHERE constraint_name LIKE '%_not_null'", "n\n3\n");
+    const char *idx = fmt == 2 ? "relname\n\"k3_x\"\n\"r1_pkey\"\n\"r1_u_key\"\n\"r1_w\"\n\"r2_pkey\"\n"
+                               : "relname\n\"r1_pkey\"\n\"r1_u_key\"\n\"r1_w\"\n\"r2_pkey\"\n";
+    EXPECT("SELECT i.relname FROM pg_catalog.pg_index AS x JOIN pg_catalog.pg_class AS i ON i.oid = x.indexrelid ORDER BY 1", idx);
+    const char *idx2 = fmt == 2 ? "indexname\n\"k3_x\"\n\"r1_pkey\"\n\"r1_u_key\"\n\"r1_w\"\n\"r2_pkey\"\n"
+                                : "indexname\n\"r1_pkey\"\n\"r1_u_key\"\n\"r1_w\"\n\"r2_pkey\"\n";
+    EXPECT("SELECT indexname FROM pg_catalog.pg_indexes ORDER BY 1", idx2);
+    /* the plain unique index: unique in pg_index, no constraint row (PostgreSQL's r1_w, k3_x) */
+    EXPECT("SELECT x.indisunique, x.indisprimary, (SELECT COUNT(*) FROM pg_catalog.pg_constraint AS c WHERE c.conindid = "
+           "x.indexrelid) AS cons FROM pg_catalog.pg_index AS x JOIN pg_catalog.pg_class AS i ON i.oid = x.indexrelid WHERE "
+           "i.relname = 'r1_w'", "indisunique,indisprimary,cons\ntrue,false,0\n");
+    e4_close(db);
+}
+static void t_e4_pg_relation(void) { e4_relation(1); }
+static void t_e4_pg_relation_f2(void) { e4_relation(2); }
+
 const test_case e4_tests[] = {
     {"e4_views", t_e4_views},       {"e4_asof", t_e4_asof},   {"e4_names", t_e4_names}, {"e4_refusals", t_e4_refusals},
     {"e4_serializable", t_e4_serializable}, {"e4_privs", t_e4_privs}, {"e4_probe", t_e4_probe},
     {"e4_ceiling", t_e4_ceiling}, {"e4_contexts", t_e4_contexts}, {"e4_writes", t_e4_writes}, {"e4_retire", t_e4_retire}, {"e4_keynames", t_e4_keynames},
     {"e4_pg_catalog", t_e4_pg_catalog},
+    {"e4_pg_constraint", t_e4_pg_constraint}, {"e4_pg_constraint_f2", t_e4_pg_constraint_f2}, /* P3 (D42 #6) */
+    {"e4_pg_fk_actions", t_e4_pg_fk_actions}, /* chain13: RESTRICT and SET DEFAULT */
+    {"e4_pg_names", t_e4_pg_names}, {"e4_pg_relation", t_e4_pg_relation}, {"e4_pg_relation_f2", t_e4_pg_relation_f2},
 };
 const size_t e4_ntests = sizeof e4_tests / sizeof *e4_tests;

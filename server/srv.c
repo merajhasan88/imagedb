@@ -1442,6 +1442,12 @@ static void ring_end(imdbs *s, conn *c)
 #define PGX_STMTS IMDB_MAX_PREPARED
 #define PGX_PORTALS 64u
 #define PGX_BYTES (16u << 20) /* a connection's portals' bytes together (their values' texts and bytes) */
+/* P1 (D40 #6): a suspended portal whose held rows would pass PGX_BYTES or the server's reply budget is held in a spool
+ * file of its own (pgsp) where the server has a spool directory: within the spools' bound and a role's share (--copy-spool,
+ * --role-copy-spool: pgsp_write) and the spool disk's headroom, at most PGX_SPOOLS of a connection's portals at once (a
+ * descriptor each: imdbs_fds_needed); its rows written PGX_SPOOL_CHUNK bytes at a time, each charged first */
+#define PGX_SPOOLS 4u
+#define PGX_SPOOL_CHUNK (256u << 10)
 typedef struct pgstmt {
     char v3[64], eng[16];
     int klass;                /* IMDB_STMT_PREPARABLE, or _PLAIN or _SHOW (slice 3a): its text run as written at an Execute */
@@ -1473,7 +1479,30 @@ typedef struct pgport {
     uint64_t txid;            /* its transaction (a block's BEGIN time, 0 outside one): another, and it is gone (34000) */
     bool rows;                /* (ended) it returned rows */
     char verb[24];            /* (its result's) for the tag of each Execute */
+    struct pgsp *sp;          /* P1: its held rows in a spool file of its own (res NULL then): the engine thread's */
+    uint64_t spser;           /* P2 (D40 #5): the innermost savepoint's serial at its Bind (PostgreSQL's createSubid), raised to the
+                               * one current at the Execute that computes and holds its rows (the coordinator's Q1, option 2:
+                               * they may hold that savepoint's writes, never delivered after it is rolled back): a ROLLBACK TO
+                               * a savepoint whose serial is at most this closes it (pgx_sp_after) */
 } pgport;
+/* P1 (D40 #6): a portal's held rows in a spool file (spool.c's: nameless, in the spool directory), from the row its first
+ * Execute stopped at: each row its own ROWS frame, a PGO_TZ frame before it where the result may hold TIMESTAMPTZs, as
+ * imdbw_rows_of encodes a whole fetch's (each value's offset its run's, conv.h), so a part sends the bytes a whole fetch
+ * would; read in order at each Execute by the engine thread and handed over as pg_rows_part's are (never parked in the
+ * reply queue) */
+typedef struct pgsp {
+    imdbsp *sp;
+    uint64_t w;      /* its bytes written */
+    uint64_t held;   /* its bytes charged to the spools (spool_move: imdbs.spool_held, its connection's, its role's), w and a
+                      * failed write's: given back by pgsp_free */
+    uint64_t off;    /* the next unsent row's frames */
+    uint64_t nrows;  /* the result's rows (the portal's sent counts them from its first) */
+    size_t mem;      /* its COLUMNS frame's bytes, charged as a held result's are (pgx.bytes, imdbs.portal_bytes) */
+    bool wrote;      /* a write's rows (has_count or has_commit): each part's chunks never refused (rows_flush's rule) */
+    char verb[24];
+    imdbw_buf cols;  /* the result's COLUMNS frame, put before each part's rows (pg_rows_part's) */
+    imdbw_msg done;  /* its DONE (imdbw_done_of's; the status and the count each last part's) */
+} pgsp;
 typedef struct pgx {
     pgstmt st[PGX_STMTS];
     uint16_t nst;
@@ -1487,9 +1516,28 @@ typedef struct pgx {
     char code[6]; /* the message's SQLSTATE where the front end itself refuses (PostgreSQL's: 26000, 34000, 42P05, 42P03, 08P01) */
 } pgx;
 
+/* P1: a portal's spool file closed (gone: it has no name) and its charges given back; locked: its caller holds the server's
+ * mu (the engine's stop), else taken here (an ERRORCHECK mutex taken twice refuses, and the unlock after it would release
+ * the caller's) */
+static void pgsp_free(pgx *x, pgport *p, bool locked)
+{
+    pgsp *g = p->sp;
+    if (!g) return;
+    p->sp = NULL;
+    imdbsp_close(g->sp);
+    if (!locked) pthread_mutex_lock(&x->s->mu);
+    spool_move(x->s, x->c, -(int64_t)g->held, 0);
+    x->s->portal_bytes -= g->mem;
+    if (!locked) pthread_mutex_unlock(&x->s->mu);
+    x->bytes -= g->mem;
+    imdbw_buf_free(&g->cols);
+    imdbw_free(g);
+}
+
 /* slice 2b: a portal's held result freed and its charge given back: on the engine thread alone (an engine block) */
 static void pgport_res_free(pgx *x, pgport *p)
 {
+    pgsp_free(x, p, false); /* P1: a spooled one's file */
     if (!p->res) return;
     imdb_result_free(p->res);
     imdbw_free(p->res); /* (the struct the wire's; its cells the engine's, freed above) */
@@ -1503,8 +1551,22 @@ static void pgport_res_free(pgx *x, pgport *p)
     }
 }
 
+/* P1: the same where the caller holds the server's mu (the engine's stop: pgx_hold_free_locked) */
+static void pgport_res_free_locked(pgx *x, pgport *p)
+{
+    pgsp_free(x, p, true);
+    if (!p->res) return;
+    imdb_result_free(p->res);
+    imdbw_free(p->res);
+    p->res = NULL;
+    x->s->portal_bytes -= p->rbytes;
+    x->bytes -= p->rbytes;
+    p->rbytes = 0;
+}
+
 static void pgport_free(pgx *x, pgport *p)
 {
+    pgsp_free(x, p, false); /* P1: (a connection's end: freed by the engine thread before it, pgx_hold_free) */
     if (p->nbytes) { /* the charge given back (taken at its Bind) */
         pthread_mutex_lock(&x->s->mu);
         x->s->portal_bytes -= p->nbytes;
@@ -1691,6 +1753,7 @@ static int pg_describe(conn *c, pgx *x, pgstmt *t, const pgport *po, bool params
 }
 
 static uint64_t pg_txid(const conn *c); /* below */
+static uint64_t pg_spser(const conn *c); /* P2: below */
 static int pg_parse(conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf *b, imdb_err *e)
 {
     pgfe_parse p;
@@ -1809,6 +1872,7 @@ static int pg_bind(conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf *
         p.stmt = k;
         p.nv = bd->nv;
         p.txid = pg_txid(c);
+        p.spser = pg_spser(c); /* P2 */
         p.nrf = bd->nrf;
         memcpy(p.rfmt, bd->rfmt, bd->nrf);
         if ((p.nv && !(p.v = imdbw_alloc(p.nv, sizeof *p.v))) || !(p.bytes = imdbw_alloc(need, 1)))
@@ -1863,10 +1927,45 @@ static int pg_bind(conn *c, pgx *x, const uint8_t *body, uint32_t n, imdbw_buf *
  * A block the engine ends itself (a timeout) or one begun since leaves a portal of another: gone, as PostgreSQL's */
 static uint64_t pg_txid(const conn *c) { return c->ses.txn.open ? c->ses.txn.begin_ns : 0; }
 
+/* P2 (D40 #5): the innermost savepoint's serial now (0: none) */
+static uint64_t pg_spser(const conn *c)
+{
+    uint64_t ser, cuts, cut;
+    imdb_txn_sp_marks(&c->ses.txn, &ser, &cuts, &cut);
+    return ser;
+}
+/* P2: a statement's savepoint marks before it runs: its transaction and the ROLLBACK TOs that transaction had run */
+typedef struct pgspm {
+    uint64_t tx, cuts;
+} pgspm;
+static pgspm pgx_sp_before(const conn *c)
+{
+    uint64_t ser, cuts, cut;
+    imdb_txn_sp_marks(&c->ses.txn, &ser, &cuts, &cut);
+    return (pgspm){pg_txid(c), cuts};
+}
+/* P2: and after it: a ROLLBACK TO it ran closes every portal of its transaction made at or after the savepoint it went back
+ * to (PostgreSQL's AtSubCleanup_Portals; RELEASE closes none: a released savepoint's portals keep their serials, above its
+ * parent's), a portal running it included, each with its held rows or spool file */
+static void pgx_sp_after(conn *c, pgx *x, pgspm m)
+{
+    uint64_t ser, cuts, cut;
+    if (!x || !m.tx || pg_txid(c) != m.tx) return;
+    imdb_txn_sp_marks(&c->ses.txn, &ser, &cuts, &cut);
+    if (cuts == m.cuts) return;
+    for (int q = (int)x->npo - 1; q >= 0; q--) /* (a drop moves the last portal, already passed, into q) */
+        if (x->po[q].txid == m.tx && x->po[q].spser >= cut) pgx_portal_drop(x, q);
+}
+
 /* slice 2b: every portal's held result freed (the engine thread, before its session closes: a close, the stop) */
 static void pgx_hold_free(conn *c)
 {
     for (uint16_t i = 0; c->px && i < c->px->npo; i++) pgport_res_free(c->px, &c->px->po[i]);
+}
+/* P1: the same where the caller holds the server's mu (the engine's stop) */
+static void pgx_hold_free_locked(conn *c)
+{
+    for (uint16_t i = 0; c->px && i < c->px->npo; i++) pgport_res_free_locked(c->px, &c->px->po[i]);
 }
 
 /* slice 2b: the end of a transaction block drops every portal but keep (PostgreSQL's: portals live within their
@@ -1888,11 +1987,199 @@ static void pg_fmt(imdbw_buf *b, const pgport *p) /* its rows' formats, to the t
     pgfe_put_frame(b, PGO_FMT, fb, 2u + p->nrf);
 }
 
+/* P1: n more bytes of g's rows written at its end, charged first: within the spools' bound (--copy-spool) and its role's
+ * share (--role-copy-spool), a write's rows past them (rows_flush's rule: its commit stands), never past the spool
+ * disk's headroom; e set (by name) on a refusal or a failed write */
+static int pgsp_write(imdbs *s, conn *c, pgsp *g, const imdbw_buf *b, imdb_err *e)
+{
+    uint64_t n = b->len;
+    bool dlow = s->o.disk_headroom && disk_low(s, IMDBSP_FREE_SPOOL, n);
+    pthread_mutex_lock(&s->mu);
+    uint64_t bound = s->o.copy_spool ? s->o.copy_spool : (4ull << 30);
+    bool sfull = s->spool_held + n > bound, rfull = !role_spool_room(s, c, n);
+    bool ok = !dlow && (g->wrote || (!sfull && !rfull));
+    if (ok) spool_move(s, c, (int64_t)n, 0), g->held += n;
+    else if (!g->wrote) s->n.res_refused++, s->n.disk_refused += dlow, s->n.role_spool_limits += !dlow && !sfull && rfull;
+    /* (a write's rows the disk refuses are held in memory: nothing refused) */
+    pthread_mutex_unlock(&s->mu);
+    if (!ok)
+        return imdb_fail(e, IMDB_ERR_LIMIT, "%s",
+                         dlow ? "a portal's rows held between its Executes past its connection's room, the server's spool disk "
+                                "below its headroom (--disk-headroom), fail; fetch them whole (an Execute of no row count)"
+                         : sfull ? "a portal's rows held between its Executes past its connection's room and the server's "
+                                   "spools (--copy-spool) fail; fetch them whole (an Execute of no row count), or read them in "
+                                   "parts (LIMIT, OFFSET or key ranges)"
+                                 : "a portal's rows held between its Executes past its connection's room and its role's spool "
+                                   "share (--role-copy-spool) fail; fetch them whole (an Execute of no row count), or read them "
+                                   "in parts (LIMIT, OFFSET or key ranges)");
+    imdb_err e2 = {0};
+    if (imdbsp_write(g->sp, g->w, b->p, b->len, &e2))
+        return imdb_fail(e, IMDB_ERR_IO, "a portal's rows held between its Executes could not be written to its spool file "
+                                         "(%s); fetch them whole (an Execute of no row count)", e2.msg);
+    g->w += n;
+    return IMDB_OK;
+}
+
+/* P1: res's rows from want on held in a spool file of p's own (its first part sent from res by the caller): 1 held there;
+ * 0 not (no spool directory, or a write's rows the spools or a failure refuse: held in memory, as before); < 0 a read's
+ * refused, e set (by name), nothing sent and nothing kept */
+static int pgsp_hold(imdbs *s, conn *c, pgx *x, pgport *p, const imdb_result *res, uint64_t want, bool wrote, imdb_err *e)
+{
+    if (s->spool_dfd < 0) return 0;
+    uint32_t n = 0;
+    for (uint16_t i = 0; i < x->npo; i++) n += x->po[i].sp != NULL;
+    if (n >= PGX_SPOOLS)
+        return wrote ? 0
+                     : imdb_fail(e, IMDB_ERR_LIMIT, "a connection holds at most %u portals' rows in spool files at once: "
+                                 "Close one, or fetch this one whole (an Execute of no row count)", PGX_SPOOLS);
+    pgsp *g = imdbw_alloc(1, sizeof *g);
+    if (!g) return wrote ? 0 : imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
+    imdbw_buf_init(&g->cols);
+    g->wrote = wrote, g->nrows = res->nrows;
+    snprintf(g->verb, sizeof g->verb, "%s", res->verb);
+    imdbw_done_of(res, &g->done);
+    g->done.status = (imdbw_text){NULL, 0}; /* (res's: each last part's tag in its place) */
+    p->sp = g; /* (pgsp_free from here on gives back whatever it took) */
+    imdbw_msg cols;
+    memset(&cols, 0, sizeof cols);
+    imdb_err e2 = {0};
+    int rc = imdbw_columns_of(res, &cols, &e2);
+    if (!rc && (!put_msg(&g->cols, &cols, NULL, 0) || g->cols.err)) rc = imdb_fail(&e2, IMDB_ERR_NOMEM, "out of memory");
+    if (!rc) {
+        g->mem = g->cols.len;
+        pthread_mutex_lock(&s->mu);
+        s->portal_bytes += g->mem;
+        pthread_mutex_unlock(&s->mu);
+        x->bytes += g->mem;
+        imdb_err eo = {0};
+        if (imdbsp_open(s->spool_dfd, &g->sp, &eo))
+            rc = imdb_fail(&e2, IMDB_ERR_IO, "a portal's rows held between its Executes could not be given a spool file (%s); "
+                                             "fetch them whole (an Execute of no row count)", eo.msg);
+    }
+    imdbw_buf one, ch;
+    imdbw_buf_init(&one);
+    imdbw_buf_init(&ch);
+    for (uint64_t next = want; !rc && next < res->nrows;) {
+        imdbw_buf_reset(&one);
+        if (imdbw_rows_of(res, &cols, &next, 1, PGO_TZ, &one, &e2)) { /* (one row: its frame cut at once) */
+            rc = e2.code;
+            break;
+        }
+        imdbw_put(&ch, one.p, one.len);
+        if (ch.err) {
+            rc = imdb_fail(&e2, IMDB_ERR_NOMEM, "out of memory");
+        } else if (ch.len >= PGX_SPOOL_CHUNK || next >= res->nrows) {
+            rc = pgsp_write(s, c, g, &ch, &e2);
+            imdbw_buf_reset(&ch);
+        }
+    }
+    imdbw_buf_free(&one);
+    imdbw_buf_free(&ch);
+    imdbw_msg_free(&cols);
+    if (!rc) return 1;
+    pgsp_free(x, p, false);
+    if (wrote) return 0;
+    *e = e2;
+    return -1;
+}
+
+/* P1: a spooled portal's rows from p->sent to end, read from its spool in order: pg_rows_part's frames (its formats, no
+ * RowDescription, COLUMNS, the rows, then PortalSuspended or this Execute's DONE); a frame of another kind, or one the
+ * file ends inside, a failure (the caller drops the portal: never a part cut silently) */
+static int pgsp_part(imdbs *s, conn *c, pgport *p, uint64_t end, imdbw_buf *b, imdb_err *e)
+{
+    pgsp *g = p->sp;
+    pg_fmt(b, p);
+    pgfe_put_frame(b, PGO_NOT, "", 0);
+    size_t at = b->len;
+    imdbw_put(b, g->cols.p, g->cols.len);
+    int rc = b->err ? imdb_fail(e, IMDB_ERR_NOMEM, "out of memory") : IMDB_OK;
+    size_t cap = 64u << 10;
+    uint8_t *rb = rc ? NULL : imdbw_alloc(cap, 1);
+    if (!rc && !rb) rc = imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
+    uint64_t from = p->sent, sent = p->sent, off = g->off;
+    while (!rc && sent < end) {
+        size_t want = off < g->w && g->w - off < cap ? (size_t)(g->w - off) : cap;
+        ssize_t k = off < g->w ? imdbsp_read(g->sp, off, rb, want) : 0;
+        if (k <= 0) {
+            rc = imdb_fail(e, IMDB_ERR_IO, "a portal's rows could not be read from its spool file (%s): the portal is closed",
+                           k < 0 ? strerror(errno) : "it ends before its rows");
+            break;
+        }
+        imdb_rd rd;
+        imdb_rd_init(&rd, rb, (size_t)k);
+        size_t used = 0, need = 0;
+        while (sent < end && imdb_rd_left(&rd) >= IMDBW_HEAD) {
+            uint32_t len = imdb_rd_u32(&rd);
+            uint8_t ty = imdb_rd_u8(&rd);
+            if (len < 1 || len > IMDBW_FRAME_MAX || (ty != IMDBW_ROWS && ty != PGO_TZ)) {
+                rc = imdb_fail(e, IMDB_ERR_CORRUPT, "a portal's spool file holds a frame of another kind: the portal is closed");
+                break;
+            }
+            size_t fl = 4u + (size_t)len;
+            if (fl > (size_t)k - used) { /* the frame runs past this read */
+                need = fl;
+                break;
+            }
+            imdbw_put(b, rb + used, fl);
+            used += fl;
+            rd.off = used;
+            if (b->err) {
+                rc = imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
+                break;
+            }
+            if (ty != IMDBW_ROWS) continue; /* a PGO_TZ frame: its ROWS frame next, never a flush between them */
+            sent++;
+            if (b->len >= FLUSH_AT) {
+                if (!rows_flush(s, c, b, at, g->wrote, false, e)) rc = e->code;
+                at = 0;
+                if (!rc && c->gone) rc = imdb_fail(e, IMDB_ERR_IO, "the client left");
+                if (rc) break;
+            }
+        }
+        if (rc) break;
+        if (!used) { /* no frame whole in this read: one longer than the buffer (grown to it), else the file ends inside one
+                      * (a read of a regular file is whole to its end: want is its bytes left, or the buffer's) */
+            if (need <= cap || off + need > g->w) {
+                rc = imdb_fail(e, IMDB_ERR_CORRUPT, "a portal's spool file ends inside a frame: the portal is closed");
+                break;
+            }
+            imdbw_free(rb);
+            cap = need;
+            if (!(rb = imdbw_alloc(cap, 1))) rc = imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
+            continue;
+        }
+        off += used;
+    }
+    imdbw_free(rb);
+    if (rc) {
+        rsp_end(s, c);
+        return rc;
+    }
+    p->sent = sent, g->off = off;
+    if (end < g->nrows) {
+        pg_raw(b, 's', NULL, 0); /* PortalSuspended */
+    } else {
+        imdbw_msg d = g->done;
+        d.count = end - from;
+        char tag[64];
+        pgfe_tag(g->verb, d.count, tag, sizeof tag);
+        d.status = (imdbw_text){(const uint8_t *)tag, (uint32_t)strlen(tag)};
+        if (!put_msg(b, &d, NULL, 0)) rc = imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
+    }
+    if (c->rsp) {
+        flush(s, c, b);
+        rsp_end(s, c);
+    }
+    return rc;
+}
+
 /* slice 2b: a held result's rows from p->sent to end (COLUMNS for the translator, its RowDescription not sent), then
  * PortalSuspended, or at the result's end the DONE of this Execute's rows (PostgreSQL's tag counts them); e set on a
  * failure */
 static int pg_rows_part(imdbs *s, conn *c, pgport *p, uint64_t end, imdbw_buf *b, imdb_err *e)
 {
+    if (!p->res && p->sp) return pgsp_part(s, c, p, end, b, e); /* P1 */
     const imdb_result *r = p->res;
     imdbw_msg cols;
     memset(&cols, 0, sizeof cols);
@@ -1942,8 +2229,8 @@ static int pg_rows_part(imdbs *s, conn *c, pgport *p, uint64_t end, imdbw_buf *b
 static void pgport_end(pgx *x, pgport *p, const imdb_result *r)
 {
     p->ended = true;
-    p->rows = r->has_rows && r->ncols;
-    snprintf(p->verb, sizeof p->verb, "%s", r->verb);
+    p->rows = r ? r->has_rows && r->ncols : true; /* P1: a spooled one's (r NULL) held rows */
+    snprintf(p->verb, sizeof p->verb, "%s", r ? r->verb : p->sp ? p->sp->verb : "");
     pgport_res_free(x, p);
 }
 
@@ -1966,7 +2253,7 @@ static int pg_execute(imdbs *s, conn *c, pgx *x, rq *r, const uint8_t *body, uin
     pgport *p = &x->po[q];
     pgstmt *t = &x->st[p->stmt];
     uint64_t want = maxrows > 0 ? (uint64_t)maxrows : UINT64_MAX; /* (a negative count is PostgreSQL's 0: every row) */
-    if ((p->res || p->ended) && c->ses.txn.open && (c->ses.txn.err_abort || c->ses.txn.doomed)) /* a held portal in an aborted or
+    if ((p->res || p->sp || p->ended) && c->ses.txn.open && (c->ses.txn.err_abort || c->ses.txn.doomed)) /* a held portal in an aborted or
                                                                                         * doomed block (a timeout): its rows bypass the
                                                                                         * engine's refusal; the portal first */
         return pgx_code(x, "25P02", imdb_fail(e, IMDB_ERR_STATE, "current transaction is aborted, commands ignored until end of transaction block"));
@@ -1980,10 +2267,12 @@ static int pg_execute(imdbs *s, conn *c, pgx *x, rq *r, const uint8_t *body, uin
         d.status = (imdbw_text){(const uint8_t *)tag, (uint32_t)strlen(tag)};
         return put_msg(b, &d, NULL, 0) ? IMDB_OK : imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
     }
-    if (p->res) { /* suspended: its next rows */
-        uint64_t end = p->res->nrows - p->sent > want ? p->sent + want : p->res->nrows;
+    if (p->res || p->sp) { /* suspended: its next rows (P1: from its spool file) */
+        uint64_t total = p->res ? p->res->nrows : p->sp->nrows;
+        uint64_t end = total - p->sent > want ? p->sent + want : total;
         int rc = pg_rows_part(s, c, p, end, b, e);
-        if (!rc && end >= p->res->nrows) pgport_end(x, p, p->res);
+        if (rc && p->sp) pgx_portal_drop(x, q); /* P1: a part that failed (its spool, a refused reply): the portal gone */
+        else if (!rc && end >= total) pgport_end(x, p, p->res);
         return rc;
     }
     if (t->klass == IMDB_STMT_PREPARABLE && !imdb_prepared_has(&c->ses, t->eng))
@@ -2030,6 +2319,8 @@ static int pg_execute(imdbs *s, conn *c, pgx *x, rq *r, const uint8_t *body, uin
     s->n.started++;
     pthread_mutex_unlock(&s->mu);
     bool was_open = c->ses.txn.open;
+    pgspm m0 = pgx_sp_before(c);       /* P2 */
+    uint64_t ser_run = pg_spser(c);    /* P2: the savepoint its rows are computed in (a held result takes its serial) */
     int rc = IMDB_OK;
     if (cin && s->spool_dfd < 0)
         rc = imdb_fail(e, IMDB_ERR_STATE, "COPY through the server needs a spool directory (--spool-dir, or --server-dir's spool/)");
@@ -2060,7 +2351,17 @@ static int pg_execute(imdbs *s, conn *c, pgx *x, rq *r, const uint8_t *body, uin
             room = s->portal_bytes + rb <= reply_budget(s);
             pthread_mutex_unlock(&s->mu);
         }
-        if (!room && !wrote) { /* a read refused by name (nothing it did stands); a write's rows held all the same */
+        int sv = room ? 0 : pgsp_hold(s, c, x, p, res, want, wrote, e); /* P1: past them, a spool file of its own */
+        if (sv < 0) { /* a read's refused by name (its spool's bound, its disk, a failed write): nothing sent, the portal gone */
+            rc = e->code;
+            pgx_portal_drop(x, q);
+        } else if (sv > 0) { /* its first part from res, the rest from its spool */
+            p->spser = p->spser > ser_run ? p->spser : ser_run; /* P2: its held rows may hold s's writes (QUESTIONS Q1, option 2) */
+            p->res = res, p->sent = 0;
+            rc = pg_rows_part(s, c, p, want, b, e);
+            p->res = NULL; /* (res freed below) */
+            if (rc) pgx_portal_drop(x, q);
+        } else if (!room && !wrote) { /* a read refused by name (nothing it did stands); a write's rows held all the same */
             rc = imdb_fail(e, IMDB_ERR_LIMIT, "a portal's rows held between its Executes past %u MiB (its connection's) or the "
                            "server's reply budget: fetch them whole (an Execute of no row count)", PGX_BYTES >> 20);
         } else {
@@ -2068,6 +2369,7 @@ static int pg_execute(imdbs *s, conn *c, pgx *x, rq *r, const uint8_t *body, uin
             s->portal_bytes += rb;
             pthread_mutex_unlock(&s->mu);
             x->bytes += rb;
+            p->spser = p->spser > ser_run ? p->spser : ser_run; /* P2: its held rows may hold s's writes (QUESTIONS Q1, option 2) */
             p->res = res, p->rbytes = rb, p->sent = 0;
             res = NULL;
             rc = pg_rows_part(s, c, p, want, b, e);
@@ -2084,6 +2386,7 @@ static int pg_execute(imdbs *s, conn *c, pgx *x, rq *r, const uint8_t *body, uin
         imdbw_free(res);
     }
     if (!rc && was_open && !c->ses.txn.open) pgx_block_end(x, name); /* its block ended here (a COMMIT, a ROLLBACK) */
+    pgx_sp_after(c, x, m0); /* P2: a ROLLBACK TO run here: the portals made since its savepoint gone (this one's too) */
     after_statement(s);
     return rc;
 }
@@ -2318,6 +2621,7 @@ static bool run(imdbs *s, rq *r)
         imdb_result_init(&res);
         int rc = IMDB_OK;
         bool rows = false;
+        pgspm spm = pgx_sp_before(c); /* P2 */
         switch (r->type) {
         case IMDBW_QUERY: {
             const imdbw_text *t = &m->texts[i];
@@ -2384,6 +2688,7 @@ static bool run(imdbs *s, rq *r)
         }
         imdb_result_free(&res);
         after_statement(s);
+        if (c->pg) pgx_sp_after(c, c->px, spm); /* P2 (D40 #5): a ROLLBACK TO: the portals made since its savepoint gone */
         r->at = ok ? i + 1 : n; /* an ERROR ends its batch: the statements after it never run (§4) */
         if (r->at >= n) break;
         if (b.len >= FLUSH_AT) flush(s, c, &b); /* (and below, at once when its client has nothing to read) */
@@ -2562,7 +2867,7 @@ static void *engine_main(void *arg)
         for (rq *r = c->rh, *nx; r; r = nx) nx = r->next, rq_free(r);
         qb_move(c, -(int64_t)c->qbytes);
         c->rh = c->rt = NULL, c->nq = 0;
-        pgx_hold_free(c); /* slice 2b */
+        pgx_hold_free_locked(c); /* slice 2b; P1: mu held here */
         if (c->ses_open) imdb_session_close(&c->ses);
         c->ses_open = false;
         c->closed = true;
@@ -4711,5 +5016,7 @@ int imdbs_cert_days(const imdbs *s) { return s->cert_days; }
 uint64_t imdbs_fds_needed(const imdbs_opts *o)
 {
     uint64_t maxc = o->max_conns ? o->max_conns : 256;
-    return maxc * (3 + SPOOL_FILES + 1) + (uint64_t)LINGER_REFUSED * 3 + 256; /* (256: the engine's, the listeners, the stop) */
+    /* P1: a v3 listener's connections hold their portals' spool files too (PGX_SPOOLS each) where there is a spool directory */
+    uint64_t pgsf = (o->pg_socket || o->pg_tcp) && (o->spool_dir || o->server_dir) ? PGX_SPOOLS : 0;
+    return maxc * (3 + SPOOL_FILES + 1 + pgsf) + (uint64_t)LINGER_REFUSED * 3 + 256; /* (256: the engine's, the listeners, the stop) */
 }

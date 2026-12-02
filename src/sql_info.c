@@ -74,6 +74,17 @@ static const icol c_pgdesc[] = {{"objoid", I}, {"classoid", I}, {"objsubid", I},
 static const icol c_pgdb[] = {{"oid", I},          {"datname", T},       {"datdba", I},       {"encoding", I},
                               {"datcollate", T},   {"datctype", T},      {"datistemplate", B}, {"datallowconn", B},
                               {"datconnlimit", I}, {"dattablespace", I}};
+/* P3 (D42 #6): pg_constraint and pg_index, PostgreSQL 14's columns that need no array (conkey, confkey, the operator
+ * arrays and conbin; indkey, indcollation, indclass and indoption: QUESTIONS.md Q2); "char" columns TEXT, smallint INT64 */
+static const icol c_pgcon[] = {{"oid", I},           {"conname", T},       {"connamespace", I}, {"contype", T},
+                               {"condeferrable", B}, {"condeferred", B},   {"convalidated", B}, {"conrelid", I},
+                               {"contypid", I},      {"conindid", I},      {"conparentid", I},  {"confrelid", I},
+                               {"confupdtype", T},   {"confdeltype", T},   {"confmatchtype", T}, {"conislocal", B},
+                               {"coninhcount", I},   {"connoinherit", B}};
+static const icol c_pgindex[] = {{"indexrelid", I},   {"indrelid", I},      {"indnatts", I},       {"indnkeyatts", I},
+                                 {"indisunique", B},  {"indisprimary", B},  {"indisexclusion", B}, {"indimmediate", B},
+                                 {"indisclustered", B}, {"indisvalid", B},  {"indcheckxmin", B},   {"indisready", B},
+                                 {"indislive", B},    {"indisreplident", B}, {"indexprs", T},      {"indpred", T}};
 #undef B
 #undef T
 #undef I
@@ -101,6 +112,8 @@ static const struct {
     [IMDB_INFO_PG_ATTRDEF] = {"pg_catalog.pg_attrdef", c_pgattrdef, sizeof c_pgattrdef / sizeof *c_pgattrdef},
     [IMDB_INFO_PG_DESCRIPTION] = {"pg_catalog.pg_description", c_pgdesc, sizeof c_pgdesc / sizeof *c_pgdesc},
     [IMDB_INFO_PG_DATABASE] = {"pg_catalog.pg_database", c_pgdb, sizeof c_pgdb / sizeof *c_pgdb}, /* s100 */
+    [IMDB_INFO_PG_CONSTRAINT] = {"pg_catalog.pg_constraint", c_pgcon, sizeof c_pgcon / sizeof *c_pgcon}, /* P3 */
+    [IMDB_INFO_PG_INDEX] = {"pg_catalog.pg_index", c_pgindex, sizeof c_pgindex / sizeof *c_pgindex},
 };
 
 /* the tests': catalog views built with their rows (a statement builds each once at a read point: t_e4) */
@@ -676,6 +689,10 @@ _Static_assert(PGOID_SEQ0 + IMDB_MAX_SEQUENCES <= PGOID_ENUM0, "sequences' OIDs 
 _Static_assert(PGOID_ENUM0 + IMDB_MAX_ENUMS + 1 <= PGOID_LABEL0 && IMDB_MAX_ENUM_LABELS <= 1024, "ENUM types' below labels'");
 _Static_assert(PGOID_LABEL0 + (IMDB_MAX_ENUMS + 1u) * 1024u <= PGOID_ATTRDEF0, "labels' OIDs below the defaults'");
 _Static_assert(PGOID_ATTRDEF0 + IMDB_MAX_TABLES * 65536ull <= 0x7FFFFFFFull, "a default's OID an int4's");
+/* P3: a table's constraints a block of 128: the key, its CHECKs, its FOREIGN KEYs, its UNIQUE constraints (by index) */
+enum { PGOID_CON0 = PGOID_ATTRDEF0 + IMDB_MAX_TABLES * 65536, PGOID_CON_BLOCK = 128 };
+_Static_assert(1 + IMDB_MAX_CHECKS + IMDB_MAX_FKS + IMDB_MAX_INDEXES <= PGOID_CON_BLOCK, "a table's constraints in its block");
+_Static_assert(PGOID_CON0 + IMDB_MAX_TABLES * (uint64_t)PGOID_CON_BLOCK <= 0x7FFFFFFFull, "a constraint's OID an int4's");
 
 uint32_t imdb_pg_oid(int kind, uint32_t id, uint32_t sub)
 {
@@ -686,6 +703,7 @@ uint32_t imdb_pg_oid(int kind, uint32_t id, uint32_t sub)
     case IMDB_PGOID_ENUM: return PGOID_ENUM0 + id;
     case IMDB_PGOID_ENUM_LABEL: return PGOID_LABEL0 + id * 1024u + sub;
     case IMDB_PGOID_ATTRDEF: return PGOID_ATTRDEF0 + id * 65536u + sub; /* (sub a position: u16) */
+    case IMDB_PGOID_CONSTRAINT: return PGOID_CON0 + id * PGOID_CON_BLOCK + sub; /* P3 */
     default: return 0;
     }
 }
@@ -755,6 +773,7 @@ uint32_t imdb_pg_catalog_rel(const char *name)
         uint32_t oid;
     } k[] = {{"pg_type", 1247},        {"pg_attribute", 1249}, {"pg_class", 1259}, {"pg_database", 1262},
              {"pg_attrdef", 2604},     {"pg_description", 2609}, {"pg_index", 2610}, {"pg_namespace", 2615},
+             {"pg_constraint", 2606}, /* P3: PostgreSQL 14's, its search path's pg_catalog first, as pg_index's */
              {"pg_enum", 3501}};
     for (size_t i = 0; i < sizeof k / sizeof *k; i++)
         if (!strcmp(name, k[i].name)) return k[i].oid;
@@ -976,6 +995,101 @@ static int v_pg_enum(imdb_db *db, uint64_t snap, ib *b)
     return IMDB_OK;
 }
 
+/* ---- P3 (D42 #6): pg_constraint and pg_index, everyone's (pg_indexes' rule), in the catalog's order and table_constraints':
+ * each table's key (the read point's: key_s), its format-2 UNIQUE constraints (IMDB_INDEX_CONSTRAINT; a CREATE UNIQUE INDEX
+ * is none, PostgreSQL's), its CHECKs, its FOREIGN KEYs (pg_constraint; table_constraints' NOT NULL rows are none, PostgreSQL
+ * 14's); its key's index then its indexes (pg_index: pg_indexes' set). PostgreSQL 14's values for what imagedb has:
+ * nothing deferrable, every constraint validated, local and not inherited, no exclusion, no expression or partial index.
+ * The columns that need an array are not built (QUESTIONS.md Q2) ---- */
+
+/* an FK's action as pg_constraint's confupdtype and confdeltype spell it */
+static const char *pg_fk_action(uint8_t a)
+{
+    switch (a) {
+    case IMDB_FK_RESTRICT: return "r";
+    case IMDB_FK_CASCADE: return "c";
+    case IMDB_FK_SET_NULL: return "n";
+    case IMDB_FK_SET_DEFAULT: return "d";
+    default: return "a";
+    }
+}
+
+static int pg_con_row(ib *b, uint32_t oid, const char *name, const char *type, uint32_t rel, uint32_t index, uint32_t frel,
+                      const char *upd, const char *del, bool noinherit)
+{
+    if (ib_row(b)) return b->e->code;
+    ib_int(b, oid), ib_str(b, name), ib_int(b, PG_NS_PUBLIC), ib_str(b, type), ib_bool(b, false), ib_bool(b, false);
+    ib_bool(b, true), ib_int(b, rel), ib_int(b, 0), ib_int(b, index), ib_int(b, 0), ib_int(b, frel);
+    ib_str(b, upd), ib_str(b, del), ib_str(b, frel ? "s" : " "), ib_bool(b, true), ib_int(b, 0), ib_bool(b, noinherit);
+    return IMDB_OK;
+}
+
+static int v_pg_constraint(imdb_db *db, uint64_t snap, ib *b)
+{
+    char name[IMDB_MAX_IDENT + 32];
+    int rc = IMDB_OK;
+    for (uint32_t i = 0; !rc && i < db->nt; i++) {
+        const imdb_table *t = db->t[i];
+        if (!table_at(t, snap)) continue;
+        uint32_t rel = imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 0);
+        if (key_s(b, t)->npk) { /* the read point's key (f2keys K5), table_constraints' */
+            key_name(b, t, name, sizeof name);
+            rc = pg_con_row(b, imdb_pg_oid(IMDB_PGOID_CONSTRAINT, t->s.id, 0), name, "p", rel,
+                            imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 1), 0, " ", " ", true);
+        }
+        for (uint32_t k = 0; !rc && k < t->nidx; k++) { /* format 2's UNIQUE constraints (table_constraints' order) */
+            const imdb_index_def *x = &t->idx[k].d;
+            if (!(x->flags & IMDB_INDEX_CONSTRAINT)) continue; /* a CREATE UNIQUE INDEX: no constraint (PostgreSQL's) */
+            rc = pg_con_row(b, imdb_pg_oid(IMDB_PGOID_CONSTRAINT, t->s.id, 1u + IMDB_MAX_CHECKS + IMDB_MAX_FKS + k), x->name, "u",
+                            rel, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 2 + k), 0, " ", " ", true);
+        }
+        for (uint16_t k = 0; !rc && k < t->hist.nchk; k++)
+            rc = pg_con_row(b, imdb_pg_oid(IMDB_PGOID_CONSTRAINT, t->s.id, 1u + k), t->hist.chk[k].name, "c", rel, 0, 0, " ",
+                            " ", false);
+        for (uint16_t f = 0; !rc && f < t->hist.nfk; f++) {
+            const imdb_fk *fk = &t->hist.fk[f];
+            const imdb_table *p = fk->parent < db->nt ? db->t[fk->parent] : NULL;
+            /* the parent's whole key, as the read point has it (key_s: below a format-2 ADD PRIMARY KEY none, so no index there,
+             * pg_index's answer too): its key's index; imagedb's FOREIGN KEY targets a PRIMARY KEY alone (a UNIQUE index's
+             * refused), so no other index is ever one's conindid */
+            bool key = p && key_s(b, p)->npk && fk->ncols == p->s.npk;
+            for (uint8_t k = 0; key && k < fk->ncols; k++) {
+                int pc = col_at_pos(p, fk->pcols[k]);
+                key = pc >= 0 && key_place(p, pc) > 0;
+            }
+            rc = pg_con_row(b, imdb_pg_oid(IMDB_PGOID_CONSTRAINT, t->s.id, 1u + IMDB_MAX_CHECKS + f), fk->name, "f", rel,
+                            key ? imdb_pg_oid(IMDB_PGOID_TABLE, p->s.id, 1) : 0, p ? imdb_pg_oid(IMDB_PGOID_TABLE, p->s.id, 0) : 0,
+                            pg_fk_action(fk->on_update), pg_fk_action(fk->on_delete), true);
+        }
+    }
+    return rc;
+}
+
+static int pg_index_row(ib *b, uint32_t oid, uint32_t rel, int64_t natts, bool unique, bool primary)
+{
+    if (ib_row(b)) return b->e->code;
+    ib_int(b, oid), ib_int(b, rel), ib_int(b, natts), ib_int(b, natts), ib_bool(b, unique), ib_bool(b, primary);
+    ib_bool(b, false), ib_bool(b, true), ib_bool(b, false), ib_bool(b, true), ib_bool(b, false), ib_bool(b, true);
+    ib_bool(b, true), ib_bool(b, false), ib_null(b), ib_null(b);
+    return IMDB_OK;
+}
+
+static int v_pg_index(imdb_db *db, uint64_t snap, ib *b)
+{
+    int rc = IMDB_OK;
+    for (uint32_t i = 0; !rc && i < db->nt; i++) {
+        const imdb_table *t = db->t[i];
+        if (!table_at(t, snap)) continue;
+        uint32_t rel = imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 0);
+        const imdb_schema *ks = key_s(b, t); /* the read point's key (f2keys K5), pg_indexes' */
+        if (ks->npk) rc = pg_index_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 1), rel, ks->npk, true, true);
+        for (uint32_t k = 0; !rc && k < t->nidx; k++)
+            rc = pg_index_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 2 + k), rel, t->idx[k].d.ncols,
+                              (t->idx[k].d.flags & IMDB_INDEX_UNIQUE) != 0, false);
+    }
+    return rc;
+}
+
 /* each table column's default (default_text's, information_schema's column_default) or its generation expression, as PostgreSQL
  * keeps both in pg_attrdef (an IDENTITY none); adbin its text, which pg_get_expr returns as is */
 static int v_pg_attrdef(imdb_db *db, uint64_t snap, ib *b)
@@ -1022,7 +1136,7 @@ int imdb_info_build(imdb_db *db, int which, uint64_t snap, const struct imdb_rol
     ib b = {.r = r, .e = e, .snap = snap};
     int rc;
     if ((which == IMDB_INFO_TABLE_CONSTRAINTS || which == IMDB_INFO_KEY_COLUMN_USAGE || which == IMDB_INFO_REFERENTIAL_CONSTRAINTS ||
-         which == IMDB_INFO_PG_INDEXES || which == IMDB_INFO_PG_CLASS) &&
+         which == IMDB_INFO_PG_INDEXES || which == IMDB_INFO_PG_CLASS || which == IMDB_INFO_PG_CONSTRAINT) &&
         names_make(db, snap, &b))
         return e->code;
     switch (which) {
@@ -1042,6 +1156,8 @@ int imdb_info_build(imdb_db *db, int which, uint64_t snap, const struct imdb_rol
     case IMDB_INFO_PG_ATTRDEF: rc = v_pg_attrdef(db, snap, &b); break;
     case IMDB_INFO_PG_DESCRIPTION: rc = IMDB_OK; break; /* imagedb keeps no COMMENT ON: no row */
     case IMDB_INFO_PG_DATABASE: rc = v_pg_database(&b); break; /* s100 */
+    case IMDB_INFO_PG_CONSTRAINT: rc = v_pg_constraint(db, snap, &b); break; /* P3 */
+    case IMDB_INFO_PG_INDEX: rc = v_pg_index(db, snap, &b); break;
     default: rc = v_pg_indexes(db, snap, &b); break;
     }
     imdb_free(b.names);

@@ -92,6 +92,9 @@ static const char *const k_corpus[] = {
     "SELECT ts AT TIME ZONE 'UTC' AS l, dt + 1 AS dn, tl - INTERVAL '1 hour' AS tm1 FROM t",
     "SELECT id FROM t AS OF 3",
     "SELECT x.id FROM (SELECT id FROM t WHERE id > 1) AS x",
+    "SELECT * FROM pg_catalog.pg_constraint", /* chain13: P3's catalogs, described as they run (the 09:5x review) */
+    "SELECT * FROM pg_catalog.pg_index",
+    "SELECT c.conname, i.indisunique FROM pg_catalog.pg_constraint AS c JOIN pg_catalog.pg_index AS i ON i.indexrelid = c.conindid",
 };
 
 static bool describe_matches(const char *sql, char *why, size_t n)

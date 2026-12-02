@@ -6,7 +6,8 @@
 //                                         ONLY: a write refused, 25006), isValid, the session's TimeZone; each printed as
 //                                         name=value. A refused login prints its SQLState and message. CB then deep:
 //                                         a PreparedStatement past prepareThreshold with typed values, a batch, a
-//                                         query timeout (the advisor's 08:44)
+//                                         query timeout (the advisor's 08:44); fetch (portals P1): a result past 16 MiB by
+//                                         setFetchSize with autocommit off against the same read whole
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -349,6 +350,53 @@ public class PgClient {
         }
     }
 
+
+    /* portals (P1, D40 #6): a result past 16 MiB (160,000 rows of 3 cells) read by setFetchSize with autocommit off (pgjdbc's
+     * named portal, Executes of a row count) against the same read whole (fetch size 0): each read's row count and a hash
+     * (FNV-1a) of every value's text */
+    private static void fetch(Connection c) throws SQLException {
+        try (Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE jf0 (id BIGINT PRIMARY KEY, v BIGINT)");
+            s.executeUpdate("CREATE TABLE jf (id BIGINT PRIMARY KEY, v BIGINT)");
+        }
+        try (PreparedStatement ins = c.prepareStatement("INSERT INTO jf0 VALUES (?, ?)")) {
+            for (int k = 0; k < 400; k++) {
+                ins.setLong(1, k);
+                ins.setLong(2, k % 7);
+                ins.addBatch();
+            }
+            ins.executeBatch();
+        }
+        try (Statement s = c.createStatement()) {
+            s.executeUpdate("INSERT INTO jf SELECT a.id * 1000 + b.id, a.v FROM jf0 AS a, jf0 AS b");
+        }
+        String q = "SELECT id, v, CAST('2026-03-08 06:59:59.5+00' AS TIMESTAMPTZ) AS z FROM jf ORDER BY id";
+        for (int fs : new int[] {0, 1000, 33333}) {
+            c.setAutoCommit(fs == 0);
+            long n = 0, h = 0xcbf29ce484222325L;
+            try (Statement s = c.createStatement()) {
+                s.setFetchSize(fs);
+                try (ResultSet r = s.executeQuery(q)) {
+                    while (r.next()) {
+                        n++;
+                        for (int k = 1; k <= 3; k++) {
+                            String v = r.getString(k);
+                            for (byte b : (v == null ? "~" : v).getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                                h = (h ^ (b & 0xff)) * 0x100000001b3L;
+                            h = (h ^ '|') * 0x100000001b3L;
+                        }
+                    }
+                }
+            } catch (SQLException e) {
+                System.out.println("pgjdbc fetch_" + fs + "=" + e.getSQLState() + ": " + e.getMessage().split("\n")[0]);
+                if (fs != 0) c.rollback();
+                continue;
+            }
+            if (fs != 0) c.commit();
+            System.out.println("pgjdbc fetch_" + fs + "=" + n + " rows, hash " + Long.toHexString(h));
+        }
+        c.setAutoCommit(true);
+    }
     public static void main(String[] a) throws Exception {
         if (a.length < 6 || !a[0].equals("tls")) {
             System.out.println("usage: tls HOST PORT CA USER PASSWORD [CB]");
@@ -399,6 +447,7 @@ public class PgClient {
             if (a.length > 7 && a[7].equals("deep")) deep(c);
             if (a.length > 7 && a[7].equals("survey")) survey(c);
             if (a.length > 7 && a[7].equals("tz")) tzcheck(c);
+            if (a.length > 7 && a[7].equals("fetch")) fetch(c); /* portals P1 */
             if (a.length > 7 && a[7].equals("errors")) {
                 try (Connection c2 = DriverManager.getConnection(url, p)) { errors(c, c2); }
             }

@@ -189,7 +189,8 @@ void imdbs_counts_get(imdbs *s, imdbs_counts *c);
 uint16_t imdbs_tcp_port(const imdbs *s);
 uint16_t imdbs_pg_tcp_port(const imdbs *s); /* N2a slice 3b: --pg-tcp's port (0: none) */
 /* 2b-2b: the file descriptors a server with these options may hold at once: each connection its socket, its wake pipe's
- * two ends, its reply spools (4) and a COPY FROM's; the refused logins lingering (64); the engine's own files */
+ * two ends, its reply spools (4) and a COPY FROM's (P1: and a v3 connection's portals' spools, 4, with a v3 listener and a
+ * spool directory); the refused logins lingering (64); the engine's own files */
 uint64_t imdbs_fds_needed(const imdbs_opts *o);
 int imdbs_cert_days(const imdbs *s);
 /* N1d, tests: each COPY TO write of a statement but its first waits ms first (0: none): output that comes slowly */

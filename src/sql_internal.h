@@ -645,6 +645,7 @@ enum {
     IMDB_INFO_PG_NAMESPACE, IMDB_INFO_PG_CLASS, IMDB_INFO_PG_ATTRIBUTE, IMDB_INFO_PG_TYPE, IMDB_INFO_PG_ENUM, /* N (s96) */
     IMDB_INFO_PG_ATTRDEF, IMDB_INFO_PG_DESCRIPTION,
     IMDB_INFO_PG_DATABASE, /* s100: pgjdbc's getCatalogs */
+    IMDB_INFO_PG_CONSTRAINT, IMDB_INFO_PG_INDEX, /* P3 (D42 #6) */
 };
 struct imdb_role;
 int imdb_info_find(const char *qualified);

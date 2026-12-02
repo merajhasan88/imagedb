@@ -954,6 +954,7 @@ typedef struct imdb_txn_lock { /* SELECT ... FOR UPDATE: must still be live at c
 typedef struct imdb_txn_sp { /* SAVEPOINT: a position in the op list */
     char name[IMDB_MAX_IDENT + 1];
     uint32_t pos;
+    uint64_t ser; /* P2 (D40 #5): its serial, the transaction's sp_ser at its SAVEPOINT (imdb_txn_sp_marks) */
 } imdb_txn_sp;
 
 /* N1e stage two: a role's caps, the server's options (0: none), applied while its session's role is not a superuser (read
@@ -988,6 +989,8 @@ typedef struct imdb_txn {
     uint32_t nlocks, caplocks;
     imdb_txn_sp *sps;
     uint32_t nsps, capsps;
+    uint64_t sp_ser, sp_cuts, sp_cut; /* P2 (D40 #5): the last savepoint serial given (from 1, in the SAVEPOINTs' order), the
+                                       * ROLLBACK TOs run, and the serial the last went back to (imdb_txn_sp_marks) */
     uint64_t begin_ns, last_ns; /* R4: its BEGIN and the end of its last statement (CLOCK_MONOTONIC) */
     uint64_t begin_us;          /* F2a: its BEGIN by imdb's clock (imdb_now_us): now() and the other clock values in it */
     uint32_t timeout_ms, idle_ms; /* SET transaction_timeout and idle_in_transaction_timeout at its BEGIN (0: none) */
@@ -1052,6 +1055,12 @@ void imdb_txn_discard(imdb_db *db, imdb_txn *x);
 int imdb_txn_savepoint(imdb_db *db, imdb_txn *x, const char *name, imdb_err *e);
 int imdb_txn_rollback_to(imdb_db *db, imdb_txn *x, const char *name, imdb_err *e);
 int imdb_txn_release(imdb_db *db, imdb_txn *x, const char *name, imdb_err *e);
+/* P2 (D40 #5): x's savepoints as a front end's portals read them (PostgreSQL closes a portal made inside a savepoint at
+ * ROLLBACK TO it): *ser the innermost savepoint's serial (0: none, or no transaction open), *cuts the ROLLBACK TOs x has
+ * run and *cut the serial the last went back to. Serials grow in the SAVEPOINTs' order (ROLLBACK TO keeps its savepoint's,
+ * RELEASE drops it), so something stamped with *ser when it was made is newer than a savepoint still standing exactly
+ * when its stamp is at least that savepoint's serial */
+void imdb_txn_sp_marks(const imdb_txn *x, uint64_t *ser, uint64_t *cuts, uint64_t *cut);
 
 /* DML (inside a transaction). New versions get begin = seq+1 (pending). */
 int imdb_insert(imdb_db *db, imdb_table *t, const imdb_value *vals, imdb_err *e);
