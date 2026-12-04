@@ -1047,6 +1047,786 @@ static void e4_relation(int fmt)
 static void t_e4_pg_relation(void) { e4_relation(1); }
 static void t_e4_pg_relation_f2(void) { e4_relation(2); }
 
+/* D42 #6 (arrays slice A2, A3): pg_am's rows (heap and btree, PostgreSQL 14's OIDs, handlers and types) and pg_class's
+ * relam, relpages and reltuples over e4_setup's catalog, as PostgreSQL 14.24 shows relations just made and never analyzed
+ * (.work/scratch/arrays/pg14.out: a table heap's, 0 pages, -1 tuples; an index btree's, 1 page, 0 tuples; a view none, 0,
+ * -1; a sequence none, 1, 1); pgjdbc's getIndexInfo join (pg_class to pg_am by relam); their bootstrap OIDs by ::regclass;
+ * neither pg_am nor pg_settings dooms a SERIALIZABLE transaction past DDL (neither reads the catalog's shapes), pg_class
+ * still does; never in a view */
+static void t_e4_pg_am_class(void)
+{
+    SETUP();
+    EXPECT("SELECT oid, amname, amhandler, amtype FROM pg_catalog.pg_am",
+           "oid,amname,amhandler,amtype\n2,\"heap\",\"heap_tableam_handler\",\"t\"\n403,\"btree\",\"bthandler\",\"i\"\n");
+    EXPECT("SELECT c.relname, c.relkind, c.relam, c.relpages, c.reltuples, a.amname FROM pg_catalog.pg_class AS c LEFT JOIN "
+           "pg_catalog.pg_am AS a ON a.oid = c.relam ORDER BY c.relname",
+           "relname,relkind,relam,relpages,reltuples,amname\n"
+           "\"c\",\"r\",2,0,-1,\"heap\"\n\"c_i_seq\",\"S\",0,1,1,\n\"c_pkey\",\"i\",403,1,0,\"btree\"\n"
+           "\"k\",\"r\",2,0,-1,\"heap\"\n\"k_pkey\",\"i\",403,1,0,\"btree\"\n\"n\",\"r\",2,0,-1,\"heap\"\n"
+           "\"n_pkey\",\"i\",403,1,0,\"btree\"\n\"p\",\"r\",2,0,-1,\"heap\"\n\"p_d\",\"i\",403,1,0,\"btree\"\n"
+           "\"p_n\",\"i\",403,1,0,\"btree\"\n\"p_pkey\",\"i\",403,1,0,\"btree\"\n\"sq\",\"S\",0,1,1,\n\"v\",\"v\",0,0,-1,\n");
+    EXPECT("SELECT ci.relname, am.amname FROM pg_catalog.pg_class ci JOIN pg_catalog.pg_am am ON (ci.relam = am.oid) WHERE "
+           "ci.relkind = 'i' AND ci.relname LIKE 'p%' ORDER BY 1",
+           "relname,amname\n\"p_d\",\"btree\"\n\"p_n\",\"btree\"\n\"p_pkey\",\"btree\"\n");
+    EXPECT("SELECT 'pg_am'::regclass AS a, 'pg_catalog.pg_depend'::regclass AS d", "a,d\n2601,2608\n");
+    REFUSED("SELECT 'pg_catalog.pg_settings'::regclass", "::regclass of the catalog view pg_catalog.pg_settings");
+    REFUSED("CREATE VIEW va AS SELECT amname FROM pg_catalog.pg_am", "a view cannot read the catalog view pg_catalog.pg_am");
+    REFUSED("CREATE VIEW vs AS SELECT name FROM pg_catalog.pg_settings", "a view cannot read the catalog view pg_catalog.pg_settings");
+    REFUSED("DELETE FROM pg_catalog.pg_am", "is a catalog view: it is read only");
+    imdb_session b;
+    imdb_session_init(&b, db);
+    RUN("BEGIN ISOLATION LEVEL SERIALIZABLE");
+    EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_am", "count\n2\n");
+    if (run_in(&b, "CREATE TABLE late (id INT64 PRIMARY KEY)")) test_fail(__FILE__, __LINE__, g_e.msg);
+    EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_am", "count\n2\n");
+    EXPECT("SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_index_keys'", "setting\n\"8\"\n");
+    REFUSED("SELECT COUNT(*) FROM pg_catalog.pg_class", "the catalog changed after this SERIALIZABLE");
+    RUN("ROLLBACK");
+    imdb_session_close(&b);
+    e4_close(db);
+}
+
+/* D42 #6 (arrays slice A1): pg_settings, the rows pgjdbc reads (its getImportedKeys' max_index_keys, its
+ * getDefaultTransactionIsolation's default_transaction_isolation), PostgreSQL 14's columns but enumvals, each value SHOW's
+ * (max_index_keys imagedb's 8: the most columns an index of its holds, a key's; PostgreSQL's 32 its build's), the isolation
+ * the session's (SET moves it and its source; RESET puts back its reset_val, the session's start; imagedb's built-in value
+ * snapshot isolation's "repeatable read"); max_index_keys read only; everyone's; AS OF the session's now */
+static void t_e4_pg_settings(void)
+{
+    SETUP();
+    EXPECT("SELECT setting FROM pg_catalog.pg_settings WHERE name='max_index_keys'", "setting\n\"8\"\n"); /* pgjdbc's text */
+    EXPECT("SHOW max_index_keys", "max_index_keys\n\"8\"\n");
+    EXPECT("SELECT * FROM pg_catalog.pg_settings",
+           "name,setting,unit,category,short_desc,extra_desc,context,vartype,source,min_val,max_val,boot_val,reset_val,"
+           "sourcefile,sourceline,pending_restart\n"
+           "\"default_transaction_isolation\",\"repeatable read\",,\"Client Connection Defaults / Statement Behavior\","
+           "\"Sets the transaction isolation level of each new transaction.\",,\"user\",\"enum\",\"default\",,,"
+           "\"repeatable read\",\"repeatable read\",,,false\n"
+           "\"max_index_keys\",\"8\",,\"Preset Options\",\"Shows the maximum number of index keys.\",,\"internal\",\"integer\","
+           "\"default\",\"8\",\"8\",\"8\",\"8\",,,false\n");
+    RUN("SET default_transaction_isolation = 'serializable'");
+    EXPECT("SELECT setting, source, reset_val FROM pg_catalog.pg_settings WHERE name='default_transaction_isolation'",
+           "setting,source,reset_val\n\"serializable\",\"session\",\"repeatable read\"\n");
+    EXPECT("SHOW default_transaction_isolation", "default_transaction_isolation\n\"serializable\"\n");
+    RUN("RESET default_transaction_isolation");
+    EXPECT("SELECT setting, source FROM pg_catalog.pg_settings WHERE name='default_transaction_isolation'",
+           "setting,source\n\"repeatable read\",\"default\"\n");
+    REFUSED("SET max_index_keys = 9", "parameter \"max_index_keys\" cannot be changed");
+    REFUSED("RESET max_index_keys", "parameter \"max_index_keys\" cannot be changed");
+    char q[300];
+    snprintf(q, sizeof q, "SELECT COUNT(*) FROM pg_catalog.pg_settings AS OF %llu", (unsigned long long)g_before);
+    EXPECT(q, "count\n2\n");
+    EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'", "count\n0\n"); /* (a later step) */
+    {
+        RUN("CREATE ROLE r_set");
+        imdb_session r;
+        imdb_session_init(&r, db);
+        r.enforce = true;
+        r.role = imdb_role_by_name(db, "r_set")->id;
+        EXPECT_IN(&r, "SELECT name FROM pg_catalog.pg_settings ORDER BY name",
+                  "name\n\"default_transaction_isolation\"\n\"max_index_keys\"\n");
+        imdb_session_close(&r);
+    }
+    e4_close(db);
+}
+
+/* D42 #6 (arrays slice A5): pg_get_indexdef(oid) and (oid, column, pretty), PostgreSQL 14.24's answers on the same shapes
+ * (.work/scratch/arrays/pg14.out, pg14c.out, pg14d.out): column 0 the definition (pg_indexes' indexdef, row for row: one
+ * speller), column k the k-th key column's name, past the columns or below 0 ''; pretty drops public. while the session's
+ * search_path holds public; an OID of no index (a table's, a view's, none) NULL; a keyword's name quoted (quote_identifier),
+ * in pg_indexes too; AS OF a dropped table's index; the 2-argument form 42883; never in a stored text; under SERIALIZABLE
+ * the catalog views' rule */
+static void t_e4_pg_indexdef(void)
+{
+    SETUP();
+    EXPECT("SELECT c.relname, pg_get_indexdef(c.oid) AS d FROM pg_catalog.pg_class AS c WHERE c.relkind = 'i' ORDER BY 1",
+           "relname,d\n"
+           "\"c_pkey\",\"CREATE UNIQUE INDEX c_pkey ON public.c USING btree (id)\"\n"
+           "\"k_pkey\",\"CREATE UNIQUE INDEX k_pkey ON public.k USING btree (b, a)\"\n"
+           "\"n_pkey\",\"CREATE UNIQUE INDEX n_pkey ON public.n USING btree (id)\"\n"
+           "\"p_d\",\"CREATE INDEX p_d ON public.p USING btree (d)\"\n"
+           "\"p_n\",\"CREATE UNIQUE INDEX p_n ON public.p USING btree (n)\"\n"
+           "\"p_pkey\",\"CREATE UNIQUE INDEX p_pkey ON public.p USING btree (id)\"\n");
+    EXPECT("SELECT COUNT(*) AS n, COUNT(*) FILTER (WHERE pg_get_indexdef(c.oid) = x.indexdef) AS same FROM "
+           "pg_catalog.pg_indexes AS x JOIN pg_catalog.pg_class AS c ON c.relname = x.indexname",
+           "n,same\n6,6\n");
+    EXPECT("SELECT g.n, pg_get_indexdef(c.oid, g.n, false) AS f, pg_get_indexdef(c.oid, g.n, true) AS t FROM "
+           "pg_catalog.pg_class AS c, generate_series(-1, 3) AS g(n) WHERE c.relname = 'k_pkey' ORDER BY g.n",
+           "n,f,t\n-1,\"\",\"\"\n"
+           "0,\"CREATE UNIQUE INDEX k_pkey ON public.k USING btree (b, a)\",\"CREATE UNIQUE INDEX k_pkey ON k USING btree (b, a)\"\n"
+           "1,\"b\",\"b\"\n2,\"a\",\"a\"\n3,\"\",\"\"\n");
+    EXPECT("SELECT pg_get_indexdef(c.oid) IS NULL AS t, pg_get_indexdef(c.oid, 1, false) IS NULL AS t3 FROM pg_catalog.pg_class "
+           "AS c WHERE c.relname IN ('p', 'v', 'sq') ORDER BY c.relname",
+           "t,t3\ntrue,true\ntrue,true\ntrue,true\n");
+    EXPECT("SELECT pg_get_indexdef(0) IS NULL AS a, pg_get_indexdef(999999) IS NULL AS b, pg_get_indexdef(-5) IS NULL AS c, "
+           "pg_get_indexdef(CAST(NULL AS INT64)) IS NULL AS d, pg_get_indexdef(16384 + 31) IS NULL AS e",
+           "a,b,c,d,e\ntrue,true,true,true,true\n");
+    EXPECT("SELECT pg_get_indexdef('p_pkey'::regclass, 1, false) AS a, pg_catalog.pg_get_indexdef('k_pkey'::regclass, 2, true) AS b",
+           "a,b\n\"id\",\"a\"\n");
+    REFUSED("SELECT pg_get_indexdef('p_pkey'::regclass, 1, 'false')", "takes an INT64"); /* (PostgreSQL's unknown literal: a
+                                                                                          * BOOL; imagedb converts no value) */
+    EXPECT("SELECT pg_get_indexdef('p_n'::regclass, 1, false)", "pg_get_indexdef\n\"n\"\n"); /* PostgreSQL's column name */
+    RUN("SET search_path = pg_catalog"); /* pretty qualifies a relation the path does not find (PostgreSQL's) */
+    EXPECT("SELECT pg_get_indexdef('public.p_pkey'::regclass, 0, true) AS t", "t\n\"CREATE UNIQUE INDEX p_pkey ON public.p USING btree (id)\"\n");
+    RUN("RESET search_path");
+    EXPECT("SELECT pg_get_indexdef('p_pkey'::regclass, 0, true) AS t", "t\n\"CREATE UNIQUE INDEX p_pkey ON p USING btree (id)\"\n");
+    char q[400];
+    snprintf(q, sizeof q, "SELECT pg_get_indexdef(oid) AS d FROM pg_catalog.pg_class AS OF %llu WHERE relname = 'gone_x'",
+             (unsigned long long)g_before);
+    EXPECT(q, "d\n\"CREATE INDEX gone_x ON public.gone USING btree (x)\"\n");
+    /* a keyword's name quoted as quote_identifier quotes it (pg14d.out: "time", "position", "user"; value is unreserved) */
+    RUN("CREATE TABLE kw (id INT64 PRIMARY KEY, position INT64, user INT64, value INT64)");
+    RUN("CREATE INDEX time ON kw (position, user, value)");
+    EXPECT("SELECT indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'kw' ORDER BY indexname",
+           "indexdef\n\"CREATE UNIQUE INDEX kw_pkey ON public.kw USING btree (id)\"\n"
+           "\"CREATE INDEX \"\"time\"\" ON public.kw USING btree (\"\"position\"\", \"\"user\"\", value)\"\n");
+    EXPECT("SELECT pg_get_indexdef(c.oid) = x.indexdef AS same, trim(both '\"' from pg_get_indexdef(c.oid, 2, false)) AS c2 FROM "
+           "pg_catalog.pg_class AS c JOIN pg_catalog.pg_indexes AS x ON x.indexname = c.relname WHERE c.relname = 'time'",
+           "same,c2\ntrue,\"user\"\n");
+    REFUSED("SELECT pg_get_indexdef(16385, 1)", "function pg_get_indexdef of 2 arguments does not exist");
+    REFUSED("SELECT pg_get_indexdef('x')", "function pg_get_indexdef takes an INT64");
+    REFUSED("SELECT pg_get_indexdef(16385, 1, 1)", "function pg_get_indexdef takes an INT64");
+    REFUSED("SELECT pg_get_indexdef()", "PG_GET_INDEXDEF takes 1 to 3 arguments");
+    REFUSED("CREATE VIEW vx AS SELECT pg_get_indexdef(1) AS d", "a view's query holds no pg_get_indexdef(...) call");
+    REFUSED("ALTER TABLE p ADD CONSTRAINT p_cx CHECK (pg_get_indexdef(id) IS NULL)",
+            "a CHECK's or a generated column's text holds no pg_get_indexdef(...) call");
+    CHECK(!imdb_view_by_name(db, "vx"));
+    {
+        imdb_session b;
+        imdb_session_init(&b, db);
+        RUN("BEGIN ISOLATION LEVEL SERIALIZABLE");
+        EXPECT("SELECT pg_get_indexdef('p_d'::regclass) AS d", "d\n\"CREATE INDEX p_d ON public.p USING btree (d)\"\n");
+        if (run_in(&b, "CREATE TABLE late2 (id INT64 PRIMARY KEY)")) test_fail(__FILE__, __LINE__, g_e.msg);
+        REFUSED("SELECT pg_get_indexdef(16385)", "the catalog changed after this SERIALIZABLE transaction's snapshot");
+        RUN("ROLLBACK");
+        imdb_session_close(&b);
+    }
+    e4_close(db);
+}
+
+/* D42 #6 (arrays): pgjdbc 42.7.5's four metadata texts as it sends them to a server of version 14 (its
+ * PgDatabaseMetaData: getPrimaryKeys, getIndexInfo, getImportedKeys, getExportedKeys on Meta130's par and chi;
+ * .work/scratch/arrays/pg14e.sql holds them and PostgreSQL 14's rows): every piece that needs no array answers (its
+ * max_index_keys and isolation queries, getIndexInfo's columns but its two arrays), and each text now stops where an array
+ * stands, by name (QUESTIONS.md B: _pg_expandarray, a subscript); when B lands these become PostgreSQL's rows */
+static const char k_jdbc_pk[] =
+    "SELECT        result.TABLE_CAT AS \"TABLE_CAT\",        result.TABLE_SCHEM AS \"TABLE_SCHEM\",        result.TABLE_NAME AS "
+    "\"TABLE_NAME\",        result.COLUMN_NAME AS \"COLUMN_NAME\",        result.KEY_SEQ AS \"KEY_SEQ\",        result.PK_NAME AS "
+    "\"PK_NAME\"FROM      (SELECT current_database() AS TABLE_CAT, n.nspname AS TABLE_SCHEM,   ct.relname AS TABLE_NAME, "
+    "a.attname AS COLUMN_NAME,   (information_schema._pg_expandarray(i.indkey)).n AS KEY_SEQ, ci.relname AS PK_NAME,   "
+    "information_schema._pg_expandarray(i.indkey) AS KEYS, a.attnum AS A_ATTNUM, i.indnkeyatts as KEY_COUNT FROM "
+    "pg_catalog.pg_class ct   JOIN pg_catalog.pg_attribute a ON (ct.oid = a.attrelid)   JOIN pg_catalog.pg_namespace n ON "
+    "(ct.relnamespace = n.oid)   JOIN pg_catalog.pg_index i ON ( a.attrelid = i.indrelid)   JOIN pg_catalog.pg_class ci ON "
+    "(ci.oid = i.indexrelid) WHERE true  AND n.nspname = 'public' AND ct.relname = 'par' AND i.indisprimary  ) result where  "
+    "result.A_ATTNUM = (result.KEYS).x  AND result.KEY_SEQ <= KEY_COUNT  ORDER BY result.table_name, result.pk_name, "
+    "result.key_seq";
+static const char k_jdbc_ii[] =
+    "SELECT     tmp.TABLE_CAT AS \"TABLE_CAT\",     tmp.TABLE_SCHEM AS \"TABLE_SCHEM\",     tmp.TABLE_NAME AS \"TABLE_NAME\",     "
+    "tmp.NON_UNIQUE AS \"NON_UNIQUE\",     tmp.INDEX_QUALIFIER AS \"INDEX_QUALIFIER\",     tmp.INDEX_NAME AS \"INDEX_NAME\",     "
+    "tmp.TYPE AS \"TYPE\",     tmp.ORDINAL_POSITION AS \"ORDINAL_POSITION\",     trim(both '\"' from "
+    "pg_catalog.pg_get_indexdef(tmp.CI_OID, tmp.ORDINAL_POSITION, false)) AS \"COLUMN_NAME\",   CASE tmp.AM_NAME     WHEN "
+    "'btree' THEN CASE tmp.I_INDOPTION[tmp.ORDINAL_POSITION - 1] & 1::smallint       WHEN 1 THEN 'D'       ELSE 'A'     END     "
+    "ELSE NULL   END AS \"ASC_OR_DESC\",     tmp.CARDINALITY AS \"CARDINALITY\",     tmp.PAGES AS \"PAGES\",     "
+    "tmp.FILTER_CONDITION AS \"FILTER_CONDITION\"FROM (SELECT current_database() AS TABLE_CAT,  n.nspname AS TABLE_SCHEM,   "
+    "ct.relname AS TABLE_NAME, NOT i.indisunique AS NON_UNIQUE,   NULL AS INDEX_QUALIFIER, ci.relname AS INDEX_NAME,   CASE "
+    "i.indisclustered     WHEN true THEN 1    ELSE CASE am.amname       WHEN 'hash' THEN 2      ELSE 3    END   END AS TYPE,   "
+    "(information_schema._pg_expandarray(i.indkey)).n AS ORDINAL_POSITION,   ci.reltuples AS CARDINALITY,   ci.relpages AS "
+    "PAGES,   pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS FILTER_CONDITION,   ci.oid AS CI_OID,   i.indoption AS "
+    "I_INDOPTION,   am.amname AS AM_NAME FROM pg_catalog.pg_class ct   JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = "
+    "n.oid)   JOIN pg_catalog.pg_index i ON (ct.oid = i.indrelid)   JOIN pg_catalog.pg_class ci ON (ci.oid = i.indexrelid)   "
+    "JOIN pg_catalog.pg_am am ON (ci.relam = am.oid) WHERE true  AND n.nspname = 'public' AND ct.relname = 'par') AS tmp ORDER "
+    "BY \"NON_UNIQUE\", \"TYPE\", \"INDEX_NAME\", \"ORDINAL_POSITION\" ";
+#define K_JDBC_FK_HEAD                                                                                                    \
+    "SELECT current_database() AS \"PKTABLE_CAT\", pkn.nspname AS \"PKTABLE_SCHEM\", pkc.relname AS \"PKTABLE_NAME\", "        \
+    "pka.attname AS \"PKCOLUMN_NAME\", current_database() AS \"FKTABLE_CAT\", fkn.nspname AS \"FKTABLE_SCHEM\", fkc.relname "   \
+    "AS \"FKTABLE_NAME\", fka.attname AS \"FKCOLUMN_NAME\", pos.n AS \"KEY_SEQ\", CASE con.confupdtype  WHEN 'c' THEN 0 WHEN "    \
+    "'n' THEN 2 WHEN 'd' THEN 4 WHEN 'r' THEN 1 WHEN 'p' THEN 1 WHEN 'a' THEN 3 ELSE NULL END AS \"UPDATE_RULE\", CASE "        \
+    "con.confdeltype  WHEN 'c' THEN 0 WHEN 'n' THEN 2 WHEN 'd' THEN 4 WHEN 'r' THEN 1 WHEN 'p' THEN 1 WHEN 'a' THEN 3 ELSE NULL " \
+    "END AS \"DELETE_RULE\", con.conname AS \"FK_NAME\", pkic.relname AS \"PK_NAME\", CASE  WHEN con.condeferrable AND "          \
+    "con.condeferred THEN 5 WHEN con.condeferrable THEN 6 ELSE 7 END AS \"DEFERRABILITY\"  FROM  pg_catalog.pg_namespace pkn, "   \
+    "pg_catalog.pg_class pkc, pg_catalog.pg_attribute pka,  pg_catalog.pg_namespace fkn, pg_catalog.pg_class fkc, "              \
+    "pg_catalog.pg_attribute fka,  pg_catalog.pg_constraint con,  pg_catalog.generate_series(1, 8) pos(n),  pg_catalog.pg_class " \
+    "pkic WHERE pkn.oid = pkc.relnamespace AND pkc.oid = pka.attrelid AND pka.attnum = con.confkey[pos.n] AND con.confrelid = "  \
+    "pkc.oid  AND fkn.oid = fkc.relnamespace AND fkc.oid = fka.attrelid AND fka.attnum = con.conkey[pos.n] AND con.conrelid = "  \
+    "fkc.oid  AND con.contype = 'f' AND (pkic.relkind = 'i' OR pkic.relkind = 'I') AND pkic.oid = con.conindid "
+static const char k_jdbc_imp[] = K_JDBC_FK_HEAD " AND fkn.nspname = 'public' AND fkc.relname = 'chi' ORDER BY "
+                                 "pkn.nspname,pkc.relname, con.conname,pos.n";
+static const char k_jdbc_exp[] = K_JDBC_FK_HEAD " AND pkn.nspname = 'public' AND pkc.relname = 'par' ORDER BY "
+                                 "fkn.nspname,fkc.relname,con.conname,pos.n";
+
+static void t_e4_pgjdbc_meta(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_db *db = open_db(dir);
+    CHECK(db);
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    RUN("CREATE TABLE par (id INT64 PRIMARY KEY, u TEXT NOT NULL)");
+    RUN("CREATE UNIQUE INDEX par_u ON par (u)");
+    RUN("CREATE TABLE chi (id INT64 PRIMARY KEY, p INT64 REFERENCES par (id))");
+    RUN("CREATE INDEX chi_p ON chi (p)");
+    EXPECT("SELECT setting FROM pg_catalog.pg_settings WHERE name='max_index_keys'", "setting\n\"8\"\n");
+    EXPECT("SELECT setting FROM pg_catalog.pg_settings WHERE name='default_transaction_isolation'",
+           "setting\n\"repeatable read\"\n");
+    /* getIndexInfo's inner SELECT but its two arrays (ORDINAL_POSITION 1: each index here holds one column), with the outer
+     * trim(both '"' from pg_get_indexdef(...)): PostgreSQL 14's rows for par (pg14e.out: par_pkey id, par_u u; type 3,
+     * cardinality 0, pages 1, no filter) */
+    EXPECT("SELECT ci.relname AS index_name, NOT i.indisunique AS non_unique, NULL AS index_qualifier, CASE i.indisclustered "
+           "WHEN true THEN 1 ELSE CASE am.amname WHEN 'hash' THEN 2 ELSE 3 END END AS type, ci.reltuples AS cardinality, "
+           "ci.relpages AS pages, pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS filter_condition, trim(both '\"' from "
+           "pg_catalog.pg_get_indexdef(ci.oid, 1, false)) AS column_name, am.amname AS am_name FROM pg_catalog.pg_class ct "
+           "JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid) JOIN pg_catalog.pg_index i ON (ct.oid = i.indrelid) "
+           "JOIN pg_catalog.pg_class ci ON (ci.oid = i.indexrelid) JOIN pg_catalog.pg_am am ON (ci.relam = am.oid) WHERE true "
+           "AND n.nspname = 'public' AND ct.relname = 'par' ORDER BY 2, 4, 1",
+           "index_name,non_unique,index_qualifier,type,cardinality,pages,filter_condition,column_name,am_name\n"
+           "\"par_pkey\",false,,3,0,1,,\"id\",\"btree\"\n\"par_u\",false,,3,0,1,,\"u\",\"btree\"\n");
+    /* catalog arrays, stage 1: getImportedKeys and getExportedKeys answer, PostgreSQL 14's row (pg14e.out) but its
+     * current_database() (imagedb's one database: imagedb); getPrimaryKeys and getIndexInfo stop at _pg_expandarray (stage
+     * 2, waiting: design B (c)); a text's own message never copied (each is longer than REFUSED's buffer) */
+    static const char fk_row[] =
+        "PKTABLE_CAT,PKTABLE_SCHEM,PKTABLE_NAME,PKCOLUMN_NAME,FKTABLE_CAT,FKTABLE_SCHEM,FKTABLE_NAME,FKCOLUMN_NAME,KEY_SEQ,"
+        "UPDATE_RULE,DELETE_RULE,FK_NAME,PK_NAME,DEFERRABILITY\n"
+        "\"imagedb\",\"public\",\"par\",\"id\",\"imagedb\",\"public\",\"chi\",\"p\",1,3,3,\"chi_p_fkey\",\"par_pkey\",7\n";
+    for (int k = 0; k < 2; k++) {
+        const char *got = csv(k ? k_jdbc_exp : k_jdbc_imp);
+        if (strcmp(got, fk_row)) {
+            char m[1400];
+            snprintf(m, sizeof m, "pgjdbc %s: want PostgreSQL's row, got: %.900s", k ? "getExportedKeys" : "getImportedKeys", got);
+            test_fail(__FILE__, __LINE__, m);
+        }
+    }
+    static const struct {
+        const char *sql, *part;
+    } stops[] = {{k_jdbc_pk, "function information_schema._pg_expandarray does not exist"},
+                 {k_jdbc_ii, "function information_schema._pg_expandarray does not exist"}};
+    for (size_t i = 0; i < sizeof stops / sizeof *stops; i++) {
+        const char *got = csv(stops[i].sql);
+        if (strncmp(got, "ERR ", 4) || !strstr(got, stops[i].part)) {
+            char m[900];
+            snprintf(m, sizeof m, "pgjdbc text %zu: want an error naming '%s', got: %.600s", i, stops[i].part, got);
+            test_fail(__FILE__, __LINE__, m);
+        }
+    }
+    e4_close(db);
+}
+
+/* D42 #6 (arrays slice A; the coordinator's 17:3x): an enforced role holding nothing (no grant, no superuser) reads
+ * pg_settings, pg_am and SHOW max_index_keys, everyone's as PostgreSQL's catalog is (pg_constraint's rule, r_pgc), with
+ * the answers a superuser's session gets */
+static void t_e4_pg_role_a(void)
+{
+    SETUP();
+    RUN("CREATE ROLE r_none");
+    imdb_session r;
+    imdb_session_init(&r, db);
+    r.enforce = true;
+    r.role = imdb_role_by_name(db, "r_none")->id;
+    EXPECT_IN(&r, "SELECT name, setting, source FROM pg_catalog.pg_settings ORDER BY name",
+              "name,setting,source\n\"default_transaction_isolation\",\"repeatable read\",\"default\"\n"
+              "\"max_index_keys\",\"8\",\"default\"\n");
+    EXPECT_IN(&r, "SELECT setting FROM pg_catalog.pg_settings WHERE name='max_index_keys'", "setting\n\"8\"\n");
+    EXPECT_IN(&r, "SELECT oid, amname, amtype FROM pg_catalog.pg_am", "oid,amname,amtype\n2,\"heap\",\"t\"\n403,\"btree\",\"i\"\n");
+    EXPECT_IN(&r, "SHOW max_index_keys", "max_index_keys\n\"8\"\n");
+    REFUSED_IN(&r, "SET max_index_keys = 9", ""); /* (refused: a name no role may set, and read only) */
+    imdb_session_close(&r);
+    e4_close(db);
+}
+
+/* D42 #6 (catalog arrays, stage 1; BRIEF-ARRAYS-2): pg_index's indkey and indoption (int2vector, lower bound 0) and
+ * pg_constraint's conkey and confkey (smallint[], lower bound 1) over e4_setup's catalog, read by subscripts, as PostgreSQL
+ * 14.24 reads them (.work/scratch/arrays/pg14.out, pg14b.out: the same shapes' answers): pg_attribute's attnums in the
+ * key's or index's order (k's key (b, a): 2 1), a CHECK's columns ascending, confkey a FOREIGN KEY's alone; NULL outside the
+ * bounds, a NULL index NULL, past int4 22003, a TEXT or BOOL index 42804; IS NULL taken; pgjdbc's FOREIGN KEY join by
+ * subscripts; SELECT * as P3's (the arrays left out), a named array in no result (refused by name, a derived table's
+ * passing one through taken); every other use refused by name (a comparison, ORDER BY, GROUP BY, MIN, CAST, a join's ON,
+ * an assignment, a subscript of no array, a second dimension, every stored text); the stored codecs refuse the tag; a
+ * format-1 table whose columns are named array, indkey and conkey read and viewed as before */
+static const char *first_line(const char *s, char *out, size_t n)
+{
+    size_t k = 0;
+    while (s[k] && s[k] != '\n' && k + 1 < n) out[k] = s[k], k++;
+    out[k] = 0;
+    return out;
+}
+
+static void t_e4_pg_arrays(void)
+{
+    SETUP();
+    EXPECT("SELECT i.relname, x.indkey[0] AS k0, x.indkey[1] AS k1, x.indkey[2] AS k2, x.indkey[-1] AS km, x.indoption[0] AS o0, "
+           "x.indoption[1] AS o1 FROM pg_catalog.pg_index AS x JOIN pg_catalog.pg_class AS i ON i.oid = x.indexrelid ORDER BY 1",
+           "relname,k0,k1,k2,km,o0,o1\n\"c_pkey\",1,,,,0,\n\"k_pkey\",2,1,,,0,0\n\"n_pkey\",1,,,,0,\n\"p_d\",3,,,,0,\n"
+           "\"p_n\",2,,,,0,\n\"p_pkey\",1,,,,0,\n");
+    EXPECT("SELECT conname, conkey[0] AS k0, conkey[1] AS k1, conkey[2] AS k2, conkey[3] AS k3, confkey[1] AS f1, confkey IS NULL "
+           "AS fnull FROM pg_catalog.pg_constraint ORDER BY conname",
+           "conname,k0,k1,k2,k3,f1,fnull\n\"c_pid_fkey\",,2,,,1,false\n\"c_pkey\",,1,,,,true\n\"c_q_fkey\",,3,,,1,false\n"
+           "\"d_pos\",,3,,,,true\n\"k_pkey\",,2,1,,,true\n\"n_pkey\",,1,,,,true\n\"p_pkey\",,1,,,,true\n");
+    EXPECT("SELECT (conkey)[1] AS p, conkey [ 2 ] AS s, conkey[CAST(NULL AS INT64)] IS NULL AS n, conkey[1 + 1] AS e FROM "
+           "pg_catalog.pg_constraint WHERE conname = 'k_pkey'", "p,s,n,e\n2,1,true,1\n");
+    EXPECT("SELECT COUNT(conkey) AS ck, COUNT(confkey) AS cf FROM pg_catalog.pg_constraint", "ck,cf\n7,2\n");
+    EXPECT("SELECT conkey[1] FROM pg_catalog.pg_constraint WHERE conname = 'k_pkey'", "conkey\n2\n"); /* PostgreSQL's name */
+    EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_constraint WHERE confkey IS NULL", "count\n5\n");
+    /* pgjdbc's getImportedKeys' join: each FOREIGN KEY column's pair by con.confkey[pos.n] and con.conkey[pos.n] */
+    EXPECT("SELECT con.conname, pka.attname AS pcol, fka.attname AS fcol, pos.n FROM pg_catalog.pg_constraint con, "
+           "generate_series(1, 8) pos(n), pg_catalog.pg_attribute pka, pg_catalog.pg_attribute fka WHERE con.contype = 'f' AND "
+           "pka.attrelid = con.confrelid AND pka.attnum = con.confkey[pos.n] AND fka.attrelid = con.conrelid AND fka.attnum = "
+           "con.conkey[pos.n] ORDER BY 1, 4",
+           "conname,pcol,fcol,n\n\"c_pid_fkey\",\"id\",\"pid\",1\n\"c_q_fkey\",\"id\",\"q\",1\n");
+    /* a derived table passes an array through; its element read outside */
+    EXPECT("SELECT s.k[1] AS e1, s.k[2] AS e2 FROM (SELECT conkey AS k FROM pg_catalog.pg_constraint WHERE conname = 'k_pkey') "
+           "AS s", "e1,e2\n2,1\n");
+    /* SELECT * as P3's: the arrays left out (res_arrays), the rest in their places */
+    char h[600];
+    CHECK(!strcmp(first_line(csv("SELECT * FROM pg_catalog.pg_constraint"), h, sizeof h),
+                  "oid,conname,connamespace,contype,condeferrable,condeferred,convalidated,conrelid,contypid,conindid,conparentid,"
+                  "confrelid,confupdtype,confdeltype,confmatchtype,conislocal,coninhcount,connoinherit"));
+    CHECK(!strcmp(first_line(csv("SELECT * FROM pg_catalog.pg_index"), h, sizeof h),
+                  "indexrelid,indrelid,indnatts,indnkeyatts,indisunique,indisprimary,indisexclusion,indimmediate,indisclustered,"
+                  "indisvalid,indcheckxmin,indisready,indislive,indisreplident,indexprs,indpred"));
+    EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_index", "count\n6\n");
+    EXPECT("SELECT * FROM (SELECT conname, conkey FROM pg_catalog.pg_constraint WHERE conname = 'k_pkey') AS s",
+           "conname\n\"k_pkey\"\n");
+    /* never a result's column: refused by name, a run and a describe alike */
+    REFUSED("SELECT indkey FROM pg_catalog.pg_index", "result column indkey is a catalog array (int2vector, smallint[])");
+    REFUSED("SELECT conname, conkey AS k FROM pg_catalog.pg_constraint", "result column k is a catalog array");
+    REFUSED("SELECT (SELECT conkey FROM pg_catalog.pg_constraint WHERE conname = 'k_pkey') AS s", "result column s is a catalog array");
+    REFUSED("SELECT * FROM (SELECT conkey FROM pg_catalog.pg_constraint) AS s", "result column conkey is a catalog array");
+    {
+        imdb_err e = {0};
+        imdb_result d;
+        static const char qa[] = "SELECT indoption FROM pg_catalog.pg_index";
+        int rc = imdb_prepare(&g_s, "qa", qa, strlen(qa), &e);
+        CHECK(rc == 0);
+        if (!rc) {
+            rc = imdb_describe(&g_s, "qa", &d, NULL, NULL, &e);
+            SOFT(rc == IMDB_ERR_UNSUPPORTED && strstr(e.msg, "result column indoption is a catalog array"));
+            if (!rc) imdb_result_free(&d);
+            imdb_err ed = {0};
+            (void)imdb_deallocate(&g_s, "qa", &ed);
+        }
+    }
+    /* every other use refused by name */
+    REFUSED("SELECT conname FROM pg_catalog.pg_constraint WHERE conkey = conkey", "a comparison of catalog array");
+    REFUSED("SELECT conname FROM pg_catalog.pg_constraint WHERE conkey = '1'", "a comparison over a catalog array");
+    REFUSED("SELECT x.conname FROM (SELECT conname, conkey FROM pg_catalog.pg_constraint ORDER BY 2) AS x",
+            "ORDER BY over a catalog array");
+    REFUSED("SELECT conname FROM pg_catalog.pg_constraint ORDER BY conkey", "ORDER BY over a catalog array");
+    REFUSED("SELECT COUNT(*) FROM pg_catalog.pg_constraint GROUP BY conkey", "GROUP BY over a catalog array");
+    REFUSED("SELECT MIN(conkey) FROM pg_catalog.pg_constraint", "catalog array");
+    REFUSED("SELECT MAX(conkey[1]) IS NULL AS m, MIN(confkey) IS NULL AS n FROM pg_catalog.pg_constraint", "MIN of a catalog array");
+    REFUSED("SELECT CAST(conkey AS TEXT) FROM pg_catalog.pg_constraint", "CAST of a catalog array");
+    REFUSED("SELECT conkey::TEXT FROM pg_catalog.pg_constraint", "CAST of a catalog array");
+    REFUSED("SELECT a.conname FROM pg_catalog.pg_constraint AS a JOIN pg_catalog.pg_constraint AS b ON a.conkey = b.conkey",
+            "a join's ON over a catalog array");
+    REFUSED("SELECT conname FROM pg_catalog.pg_constraint WHERE conkey IN (conkey)", "catalog array");
+    REFUSED("SELECT conkey['1'] IS NULL FROM pg_catalog.pg_constraint", "array subscript must have type integer");
+    REFUSED("SELECT conkey[true] IS NULL FROM pg_catalog.pg_constraint", "array subscript must have type integer");
+    REFUSED("SELECT conkey[1.5] IS NULL FROM pg_catalog.pg_constraint", "array subscript must have type integer");
+    REFUSED("SELECT conkey[2147483648] IS NULL FROM pg_catalog.pg_constraint", "integer out of range");
+    REFUSED("SELECT conkey[1][1] IS NULL FROM pg_catalog.pg_constraint", "a subscript of an element");
+    REFUSED("SELECT conkey[NULL] IS NULL FROM pg_catalog.pg_constraint", "NULL cannot be an operand"); /* (PostgreSQL's NULL) */
+    REFUSED("SELECT id[1] FROM p", "cannot subscript type INT64: imagedb has no arrays");
+    REFUSED("SELECT ARRAY[1]", "imagedb has no arrays");
+    RUN("CREATE TABLE ta (id INT64 PRIMARY KEY, v INT64)");
+    REFUSED("INSERT INTO ta SELECT 1, conkey FROM pg_catalog.pg_constraint WHERE conname = 'k_pkey'", "catalog array");
+    REFUSED("CREATE VIEW va AS SELECT id[1] AS x FROM p", "a view's query holds no array subscript");
+    REFUSED("ALTER TABLE p ADD CHECK (id[1] > 0)", "a CHECK's or a generated column's text holds no array subscript");
+    REFUSED("CREATE TABLE tg (id INT64 PRIMARY KEY, g INT64 GENERATED ALWAYS AS (id[1]) STORED)", "holds no array subscript");
+    CHECK(!imdb_view_by_name(db, "va") && !imdb_table_by_name(db, "tg"));
+    EXPECT("SELECT COUNT(*) FROM ta", "count\n0\n");
+    /* the stored codecs refuse the tag, by construction (no column has it): imdb_value_check and the schema check */
+    {
+        imdb_column col;
+        memset(&col, 0, sizeof col);
+        snprintf(col.name, sizeof col.name, "a");
+        col.flags = IMDB_COL_NULLABLE;
+        uint8_t by[2] = {1, 0};
+        imdb_value v;
+        memset(&v, 0, sizeof v);
+        v.type = IMDB_T_I2ARRAY;
+        v.s = by;
+        v.len = 2;
+        static const uint8_t tys[] = {IMDB_T_INT64, IMDB_T_TEXT, IMDB_T_BYTEA, IMDB_T_BOOL};
+        for (size_t i = 0; i < sizeof tys; i++) {
+            imdb_err ce = {0};
+            col.type = tys[i];
+            SOFT(imdb_value_check(&col, &v, &ce) != 0 && strstr(ce.msg, "catalog array"));
+        }
+        imdb_schema s;
+        memset(&s, 0, sizeof s);
+        snprintf(s.name, sizeof s.name, "t");
+        s.ncols = 1;
+        s.npk = 1;
+        s.subject = -1;
+        snprintf(s.cols[0].name, sizeof s.cols[0].name, "a");
+        s.cols[0].type = IMDB_T_I2ARRAY;
+        s.cols[0].flags = IMDB_COL_PK;
+        imdb_err se = {0};
+        SOFT(imdb_schema_check(&s, 1, &se) != 0 && strstr(se.msg, "unknown type"));
+    }
+    /* format 1's names: a table's columns named array, indkey and conkey read, viewed and reopened as before */
+    RUN("CREATE TABLE fa (id INT64 PRIMARY KEY, array INT64, indkey TEXT, conkey INT64)");
+    RUN("INSERT INTO fa VALUES (1, 7, 'x', 9)");
+    RUN("CREATE VIEW fv AS SELECT array, indkey, conkey FROM fa");
+    EXPECT("SELECT array, indkey, conkey FROM fa", "array,indkey,conkey\n7,\"x\",9\n");
+    EXPECT("SELECT array + 1 AS a, conkey FROM fv WHERE indkey = 'x'", "a,conkey\n8,9\n");
+    e4_close(db);
+    imdb_db *db2 = open_db(g_dir);
+    CHECK(db2);
+    if (!db2) return;
+    imdb_session_init(&g_s, db2);
+    EXPECT("SELECT array, indkey, conkey FROM fv", "array,indkey,conkey\n7,\"x\",9\n");
+    e4_close(db2);
+    CHECK(e4_audit(g_dir) == 0);
+}
+
+/* ---- psql4: psql 14's \d t, its texts as it sends them (pgref-p3.out: psql 14 -E against PostgreSQL 14.24, P3's tables
+ * c1, c2, c3, k1), each with the OID quoted, as psql writes it. A format-2 copy (k1 keyless, c1's UNIQUE a constraint:
+ * PostgreSQL's shapes). Each query's rows (the header aside: psql reads by place) against PostgreSQL's as psql shows them;
+ * where imagedb still refuses one, the refusal's words (NEEDS.txt: C1 a column's ::regclass, C2 arrays, C3 a set-returning
+ * function in a SELECT list and VALUES as an arm, pg_get_triggerdef) ---- */
+
+#define EXPECT_ROWS(sql, want)                                                                                         \
+    do {                                                                                                               \
+        const char *got_ = csv(sql);                                                                                   \
+        const char *nl_ = strncmp(got_, "ERR ", 4) ? strchr(got_, '\n') : NULL;                                        \
+        if (!nl_ || strcmp(nl_ + 1, want)) {                                                                           \
+            static char m_[1 << 16];                                                                                   \
+            snprintf(m_, sizeof m_, "%s\n--- got ---\n%s\n--- want rows ---\n%s", sql, got_, want);                    \
+            test_fail(__FILE__, __LINE__, m_);                                                                         \
+            return;                                                                                                    \
+        }                                                                                                              \
+    } while (0)
+
+/* REFUSED for a text built in a 4 KiB buffer (psql's): its message's room past the text (no truncation to warn of) */
+#define REFUSED_L(sql, part)                                                                                           \
+    do {                                                                                                               \
+        const char *got_ = csv(sql);                                                                                   \
+        if (strncmp(got_, "ERR ", 4) || !strstr(got_, part)) {                                                         \
+            static char m_[1 << 14];                                                                                   \
+            snprintf(m_, sizeof m_, "%s: want an error naming '%s', got: %.600s", sql, part, got_);                    \
+            test_fail(__FILE__, __LINE__, m_);                                                                         \
+            return;                                                                                                    \
+        }                                                                                                              \
+    } while (0)
+
+/* a relation's OID by its name (pg_class's), 0 for none */
+static unsigned rel_oid(const char *name)
+{
+    char q[200];
+    snprintf(q, sizeof q, "SELECT oid FROM pg_catalog.pg_class WHERE relname = '%s'", name);
+    const char *got = csv(q);
+    unsigned v = 0;
+    if (strncmp(got, "oid\n", 4) || sscanf(got + 4, "%u", &v) != 1) return 0;
+    return v;
+}
+
+/* psql 14's texts (describe.c's, as pgref-p3.out records them sent): Q1 takes the name, the rest the OID */
+#define K_PSQL_Q1 "SELECT c.oid,\n  n.nspname,\n  c.relname\nFROM pg_catalog.pg_class c\n     LEFT JOIN " \
+                                "pg_catalog.pg_namespace n ON n.oid = c.relnamespace\nWHERE c.relname OPERATOR(pg_catalog.~) " \
+                                "'^(%s)$' COLLATE pg_catalog.default\n  AND pg_catalog.pg_table_is_visible(c.oid)\nORDER BY 2, 3;"
+#define K_PSQL_Q2 \
+    "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, " \
+    "false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE " \
+    "c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\nFROM " \
+    "pg_catalog.pg_class c\n LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\nLEFT JOIN pg_catalog.pg_am am ON " \
+    "(c.relam = am.oid)\nWHERE c.oid = '%u';"
+#define K_PSQL_Q3 \
+    "SELECT a.attname,\n  pg_catalog.format_type(a.atttypid, a.atttypmod),\n  (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, " \
+    "true)\n   FROM pg_catalog.pg_attrdef d\n   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n  " \
+    "a.attnotnull,\n  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n   WHERE c.oid = a.attcollation " \
+    "AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n  a.attidentity,\n  a.attgenerated\nFROM " \
+    "pg_catalog.pg_attribute a\nWHERE a.attrelid = '%u' AND a.attnum > 0 AND NOT a.attisdropped\nORDER BY a.attnum;"
+#define K_PSQL_Q4 \
+    "SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, " \
+    "0, true),\n  pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, i.indisreplident, " \
+    "c2.reltablespace\nFROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i\n  LEFT JOIN " \
+    "pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))\nWHERE " \
+    "c.oid = '%u' AND c.oid = i.indrelid AND i.indexrelid = c2.oid\nORDER BY i.indisprimary DESC, c2.relname;"
+#define K_PSQL_Q5 "SELECT r.conname, pg_catalog.pg_get_constraintdef(r.oid, true)\nFROM pg_catalog.pg_constraint " \
+                                "r\nWHERE r.conrelid = '%u' AND r.contype = 'c'\nORDER BY 1;"
+#define K_PSQL_Q6 "SELECT true as sametable, conname,\n  pg_catalog.pg_get_constraintdef(r.oid, true) as condef,\n  " \
+                                "conrelid::pg_catalog.regclass AS ontable\nFROM pg_catalog.pg_constraint r\nWHERE r.conrelid = " \
+                                "'%u' AND r.contype = 'f'\n     AND conparentid = 0\nORDER BY conname"
+#define K_PSQL_Q7 "SELECT conname, conrelid::pg_catalog.regclass AS ontable,\n       " \
+                                "pg_catalog.pg_get_constraintdef(oid, true) AS condef\n  FROM pg_catalog.pg_constraint c\n WHERE " \
+                                "confrelid IN (SELECT pg_catalog.pg_partition_ancestors('%u')\n                     UNION ALL " \
+                                "VALUES ('%u'::pg_catalog.regclass))\n       AND contype = 'f' AND conparentid = 0\nORDER BY " \
+                                "conname;"
+#define K_PSQL_Q8 \
+    "SELECT pol.polname, pol.polpermissive,\n  CASE WHEN pol.polroles = '{0}' THEN NULL ELSE " \
+    "pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') " \
+    "END,\n  pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),\n  pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),\n  " \
+    "CASE pol.polcmd\n    WHEN 'r' THEN 'SELECT'\n    WHEN 'a' THEN 'INSERT'\n    WHEN 'w' THEN 'UPDATE'\n    WHEN 'd' THEN " \
+    "'DELETE'\n    END AS cmd\nFROM pg_catalog.pg_policy pol\nWHERE pol.polrelid = '%u' ORDER BY 1;"
+#define K_PSQL_Q9 \
+    "SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,\n" \
+    "pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,\n  'd' = any(stxkind) AS ndist_enabled,\n  'f' = any(stxkind) AS " \
+    "deps_enabled,\n  'm' = any(stxkind) AS mcv_enabled,\nstxstattarget\nFROM pg_catalog.pg_statistic_ext\nWHERE stxrelid = " \
+    "'%u'\nORDER BY nsp, stxname;"
+#define K_PSQL_Q10 "SELECT pubname\nFROM pg_catalog.pg_publication p\nJOIN pg_catalog.pg_publication_rel pr ON " \
+                                 "p.oid = pr.prpubid\nWHERE pr.prrelid = '%u'\nUNION ALL\nSELECT pubname\nFROM " \
+                                 "pg_catalog.pg_publication p\nWHERE p.puballtables AND " \
+                                 "pg_catalog.pg_relation_is_publishable('%u')\nORDER BY 1;"
+#define K_PSQL_Q11 \
+    "SELECT t.tgname, pg_catalog.pg_get_triggerdef(t.oid, true), t.tgenabled, t.tgisinternal,\n  CASE WHEN t.tgparentid != 0 " \
+    "THEN\n    (SELECT u.tgrelid::pg_catalog.regclass\n     FROM pg_catalog.pg_trigger AS u,\n          " \
+    "pg_catalog.pg_partition_ancestors(t.tgrelid) WITH ORDINALITY AS a(relid, depth)\n     WHERE u.tgname = t.tgname AND " \
+    "u.tgrelid = a.relid\n           AND u.tgparentid = 0\n     ORDER BY a.depth LIMIT 1)\n  END AS parent\nFROM " \
+    "pg_catalog.pg_trigger t\nWHERE t.tgrelid = '%u' AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D') \n    " \
+    "OR EXISTS (SELECT 1 FROM pg_catalog.pg_depend WHERE objid = t.oid \n        AND refclassid = " \
+    "'pg_catalog.pg_trigger'::pg_catalog.regclass))\nORDER BY 1;"
+#define K_PSQL_Q12 "SELECT c.oid::pg_catalog.regclass\nFROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\nWHERE " \
+                                 "c.oid = i.inhparent AND i.inhrelid = '%u'\n  AND c.relkind != 'p' AND c.relkind != 'I'\nORDER BY " \
+                                 "inhseqno;"
+
+static void t_e4_psql_d(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_db *db = open_db(dir);
+    CHECK(db);
+    if (!db) return;
+    setenv("IMDB_FORMAT2_TESTS", "1", 1);
+    int rc = imdb_upgrade(db, 2, &e);
+    unsetenv("IMDB_FORMAT2_TESTS");
+    CHECK(rc == 0);
+    imdb_session_init(&g_s, db);
+    /* P3's tables (portals/p3.sql), INT64 for BIGINT (one type: format_type's bigint) */
+    RUN("CREATE TABLE c1 (id INT64 PRIMARY KEY, u TEXT UNIQUE, n INT64 CHECK (n > 0))");
+    RUN("CREATE TABLE c2 (a INT64, b INT64, v TEXT, PRIMARY KEY (a, b), CONSTRAINT c2_v_chk CHECK (v <> ''))");
+    uint64_t s0 = db->seq; /* before c3: nothing references c1 or c2 */
+    RUN("CREATE TABLE c3 (id INT64 PRIMARY KEY, p INT64 REFERENCES c1 (id) ON DELETE CASCADE ON UPDATE RESTRICT, q INT64, "
+        "ra INT64, rb INT64, CONSTRAINT c3_q_fk FOREIGN KEY (q) REFERENCES c1 (id) ON DELETE SET NULL, CONSTRAINT c3_r_fk "
+        "FOREIGN KEY (ra, rb) REFERENCES c2 (a, b))");
+    RUN("CREATE TABLE k1 (x INT64, y TEXT)");
+    RUN("CREATE UNIQUE INDEX k1_x ON k1 (x)");
+    RUN("CREATE INDEX c1_n ON c1 (n)");
+    RUN("CREATE INDEX c2_vb ON c2 (v, b)");
+    unsigned o1 = rel_oid("c1"), o2 = rel_oid("c2"), o3 = rel_oid("c3"), ok1 = rel_oid("k1");
+    CHECK(o1 && o2 && o3 && ok1);
+    if (!o1 || !o2 || !o3 || !ok1) {
+        e4_close(db);
+        return;
+    }
+    static char q[4096], w[1024];
+    /* Q1: the lookup (OPERATOR(pg_catalog.~), COLLATE pg_catalog.default, pg_table_is_visible) */
+    static const char *const names[] = {"c1", "c2", "c3", "k1"};
+    const unsigned oids[] = {o1, o2, o3, ok1};
+    for (int i = 0; i < 4; i++) {
+        snprintf(q, sizeof q, K_PSQL_Q1, names[i]);
+        snprintf(w, sizeof w, "%u,\"public\",\"%s\"\n", oids[i], names[i]);
+        EXPECT_ROWS(q, w);
+    }
+    snprintf(q, sizeof q, K_PSQL_Q1, "c[123]"); /* (a pattern, as psql's \d c? sends '^(c.)$': c1_n and the rest kept out) */
+    snprintf(w, sizeof w, "%u,\"public\",\"c1\"\n%u,\"public\",\"c2\"\n%u,\"public\",\"c3\"\n", o1, o2, o3);
+    EXPECT_ROWS(q, w);
+    /* Q2: the table's facts. PostgreSQL's, recovered from what psql sent next: c1 and c2 a CHECK each (Q5 sent), c1, c2, c3
+     * relhastriggers (Q6, Q7, Q11 sent: each on a side of a FOREIGN KEY), k1 none; every one an index (Q4 sent); heap */
+    static const char *const q2want[] = {
+        "1,\"r\",true,false,true,false,false,false,false,\"\",0,\"\",\"p\",\"d\",\"heap\"\n",
+        "1,\"r\",true,false,true,false,false,false,false,\"\",0,\"\",\"p\",\"d\",\"heap\"\n",
+        "0,\"r\",true,false,true,false,false,false,false,\"\",0,\"\",\"p\",\"d\",\"heap\"\n",
+        "0,\"r\",true,false,false,false,false,false,false,\"\",0,\"\",\"p\",\"d\",\"heap\"\n"};
+    for (int i = 0; i < 4; i++) {
+        snprintf(q, sizeof q, K_PSQL_Q2, oids[i]);
+        EXPECT_ROWS(q, q2want[i]);
+    }
+    /* Q3: the columns (Column, Type, Default, Nullable, Collation: pgref-p3.out's four tables) */
+    static const char *const q3want[] = {
+        "\"id\",\"bigint\",,true,,\"\",\"\"\n\"u\",\"text\",,false,,\"\",\"\"\n\"n\",\"bigint\",,false,,\"\",\"\"\n",
+        "\"a\",\"bigint\",,true,,\"\",\"\"\n\"b\",\"bigint\",,true,,\"\",\"\"\n\"v\",\"text\",,false,,\"\",\"\"\n",
+        "\"id\",\"bigint\",,true,,\"\",\"\"\n\"p\",\"bigint\",,false,,\"\",\"\"\n\"q\",\"bigint\",,false,,\"\",\"\"\n"
+        "\"ra\",\"bigint\",,false,,\"\",\"\"\n\"rb\",\"bigint\",,false,,\"\",\"\"\n",
+        "\"x\",\"bigint\",,false,,\"\",\"\"\n\"y\",\"text\",,false,,\"\",\"\"\n"};
+    for (int i = 0; i < 4; i++) {
+        snprintf(q, sizeof q, K_PSQL_Q3, oids[i]);
+        /* the coordinator, 12-02: imagedb refuses Q3: its second SELECT-list subquery is correlated on a AND joins two tables
+         * in its own FROM (pg_collation c, pg_type t), a later step of the engine's (a one-table correlated subquery works,
+         * measured on main), so \d stops here; q3want is PostgreSQL 14's answer, for when that step is built */
+        REFUSED(q, "a bare item's or an aggregate's column, or a statement further out, is a later step");
+    }
+    (void)q3want;
+    /* Q4: the indexes, psql's "Indexes:" lines (c1_pkey PRIMARY KEY, btree (id); c1_n btree (n); c1_u_key UNIQUE CONSTRAINT,
+     * btree (u); c2_pkey PRIMARY KEY, btree (a, b); c2_vb btree (v, b); c3_pkey; k1_x UNIQUE, btree (x)) */
+    static const char *const q4want[] = {
+        "\"c1_pkey\",true,true,false,true,\"CREATE UNIQUE INDEX c1_pkey ON c1 USING btree (id)\",\"PRIMARY KEY (id)\",\"p\","
+        "false,false,false,0\n\"c1_n\",false,false,false,true,\"CREATE INDEX c1_n ON c1 USING btree (n)\",,,,,false,0\n"
+        "\"c1_u_key\",false,true,false,true,\"CREATE UNIQUE INDEX c1_u_key ON c1 USING btree (u)\",\"UNIQUE (u)\",\"u\",false,"
+        "false,false,0\n",
+        "\"c2_pkey\",true,true,false,true,\"CREATE UNIQUE INDEX c2_pkey ON c2 USING btree (a, b)\",\"PRIMARY KEY (a, b)\",\"p\","
+        "false,false,false,0\n\"c2_vb\",false,false,false,true,\"CREATE INDEX c2_vb ON c2 USING btree (v, b)\",,,,,false,0\n",
+        "\"c3_pkey\",true,true,false,true,\"CREATE UNIQUE INDEX c3_pkey ON c3 USING btree (id)\",\"PRIMARY KEY (id)\",\"p\","
+        "false,false,false,0\n",
+        "\"k1_x\",false,true,false,true,\"CREATE UNIQUE INDEX k1_x ON k1 USING btree (x)\",,,,,false,0\n"};
+    for (int i = 0; i < 4; i++) {
+        snprintf(q, sizeof q, K_PSQL_Q4, oids[i]);
+        EXPECT_ROWS(q, q4want[i]);
+    }
+    /* Q5: the CHECKs (c1's PostgreSQL's text; c2's PostgreSQL deparses as CHECK (v <> ''::text): imagedb's kept text, a
+     * difference) */
+    snprintf(q, sizeof q, K_PSQL_Q5, o1);
+    EXPECT_ROWS(q, "\"c1_n_check\",\"CHECK (n > 0)\"\n");
+    snprintf(q, sizeof q, K_PSQL_Q5, o2);
+    EXPECT_ROWS(q, "\"c2_v_chk\",\"CHECK (v <> '')\"\n");
+    /* the FOREIGN KEYs' texts Q6 and Q7 print (psql's "Foreign-key constraints:" and "Referenced by:" lines: PostgreSQL's
+     * exactly), read here without the ::regclass column those two queries need */
+    snprintf(q, sizeof q, "SELECT conname, pg_catalog.pg_get_constraintdef(r.oid, true) FROM pg_catalog.pg_constraint r WHERE "
+             "r.conrelid = '%u' AND r.contype = 'f' AND conparentid = 0 ORDER BY conname", o3);
+    EXPECT_ROWS(q, "\"c3_p_fkey\",\"FOREIGN KEY (p) REFERENCES c1(id) ON UPDATE RESTRICT ON DELETE CASCADE\"\n"
+                   "\"c3_q_fk\",\"FOREIGN KEY (q) REFERENCES c1(id) ON DELETE SET NULL\"\n"
+                   "\"c3_r_fk\",\"FOREIGN KEY (ra, rb) REFERENCES c2(a, b)\"\n");
+    snprintf(q, sizeof q, "SELECT conname, conrelid::pg_catalog.regclass::pg_catalog.text AS ontable, "
+             "pg_catalog.pg_get_constraintdef(oid, true) AS condef FROM pg_catalog.pg_constraint c WHERE confrelid IN ('%u') AND "
+             "contype = 'f' AND conparentid = 0 ORDER BY conname", o1);
+    EXPECT_ROWS(q, "\"c3_p_fkey\",\"c3\",\"FOREIGN KEY (p) REFERENCES c1(id) ON UPDATE RESTRICT ON DELETE CASCADE\"\n"
+                   "\"c3_q_fk\",\"c3\",\"FOREIGN KEY (q) REFERENCES c1(id) ON DELETE SET NULL\"\n");
+    /* where psql stops today: c1, c2, c3 at Q6 (a column's ::regclass, C1); k1 (no CHECK, no FOREIGN KEY) at Q8 (arrays, C2) */
+    snprintf(q, sizeof q, K_PSQL_Q6, o3);
+    REFUSED_L(q, "::regclass takes a string literal");
+    snprintf(q, sizeof q, K_PSQL_Q7, o1, o1);
+    REFUSED_L(q, "function pg_partition_ancestors does not exist");
+    snprintf(q, sizeof q, K_PSQL_Q8, ok1);
+    REFUSED_L(q, "function array_to_string does not exist");
+    snprintf(q, sizeof q, K_PSQL_Q9, ok1);
+    REFUSED_L(q, "::regnamespace");
+    /* Q10 needs no array: no publication (PostgreSQL's answer for a database without one) */
+    snprintf(q, sizeof q, K_PSQL_Q10, o1, o1);
+    EXPECT_ROWS(q, "");
+    snprintf(q, sizeof q, K_PSQL_Q11, o1);
+    REFUSED_L(q, "function pg_get_triggerdef does not exist");
+    snprintf(q, sizeof q, K_PSQL_Q12, o1);
+    REFUSED_L(q, "::regclass takes a string literal");
+    /* the pieces on their own: pg_table_is_visible (NULL for no relation; false off the path; a table named as a pg_catalog
+     * relation hidden by it unless the path puts public first), pg_relation_is_publishable (a table's alone) */
+    snprintf(q, sizeof q, "SELECT pg_catalog.pg_table_is_visible(%u) AS v, pg_catalog.pg_table_is_visible(99) IS NULL AS n, "
+             "pg_catalog.pg_relation_is_publishable('%u') AS t, pg_catalog.pg_relation_is_publishable(%u) AS i", o1, o1, o1 + 1);
+    EXPECT(q, "v,n,t,i\ntrue,true,true,false\n");
+    RUN("CREATE TABLE pg_index (a INT64 PRIMARY KEY)");
+    unsigned opi = 0;
+    {
+        const char *got = csv("SELECT oid FROM pg_catalog.pg_class WHERE relname = 'pg_index'");
+        if (!strncmp(got, "oid\n", 4)) opi = (unsigned)strtoul(got + 4, NULL, 10);
+    }
+    CHECK(opi != 0);
+    snprintf(q, sizeof q, "SELECT pg_table_is_visible(%u) AS h, pg_table_is_visible(%u) AS v", opi, o1);
+    EXPECT(q, "h,v\nfalse,true\n");
+    RUN("SET search_path = public, pg_catalog");
+    EXPECT(q, "h,v\ntrue,true\n");
+    RUN("SET search_path = pg_catalog");
+    EXPECT(q, "h,v\nfalse,false\n");
+    /* off the path, a FOREIGN KEY's parent and ::regclass::text name public's relation qualified (PostgreSQL's) */
+    snprintf(q, sizeof q, "SELECT pg_get_constraintdef(oid) AS d, conrelid::regclass::text AS r FROM pg_catalog.pg_constraint "
+             "WHERE conname = 'c3_q_fk'");
+    EXPECT(q, "d,r\n\"FOREIGN KEY (q) REFERENCES public.c1(id) ON DELETE SET NULL\",\"public.c3\"\n");
+    RUN("RESET search_path");
+    /* x::regclass::text and x::regtype::text (PostgreSQL's regclassout, regtypeout: the digits for no relation, - for 0) */
+    EXPECT("SELECT 'c1'::regclass::text AS a, 0::regclass::text AS b, 99::pg_catalog.regclass::pg_catalog.text AS c, "
+           "'k1_x'::regclass::text AS d, 'pg_class'::regclass::text AS e",
+           "a,b,c,d,e\n\"c1\",\"-\",\"99\",\"k1_x\",\"pg_class\"\n");
+    snprintf(q, sizeof q, "SELECT a.atttypid::pg_catalog.regtype::pg_catalog.text AS t FROM pg_catalog.pg_attribute a WHERE "
+             "a.attrelid = '%u' ORDER BY a.attnum", o1);
+    EXPECT(q, "t\n\"bigint\"\n\"text\"\n\"bigint\"\n");
+    /* format_type: a typmod's form, bpchar given -1 its own name, ??? for no type, NULL for a NULL type */
+    EXPECT("SELECT format_type(1043, 12) AS a, format_type(1700, 655366) AS b, format_type(1042, -1) AS c, format_type(1042, 9) "
+           "AS d, format_type(99999, -1) AS e, format_type(CAST(NULL AS INT64), -1) IS NULL AS f",
+           "a,b,c,d,e,f\n\"character varying(8)\",\"numeric(10,2)\",\"bpchar\",\"character(5)\",\"???\",true\n");
+    /* pg_get_constraintdef of no constraint: NULL */
+    EXPECT("SELECT pg_get_constraintdef(1) IS NULL AS n", "n\ntrue\n");
+    /* the quoted OID's rule: canonical digits alone, beside an oid column alone */
+    snprintf(q, sizeof q, "SELECT relname FROM pg_catalog.pg_class WHERE oid IN ('%u', '%u') ORDER BY 1", o1, o2);
+    EXPECT(q, "relname\n\"c1\"\n\"c2\"\n");
+    REFUSED("SELECT relname FROM pg_catalog.pg_class WHERE oid = '016384'", "invalid input syntax for type oid");
+    REFUSED("SELECT relname FROM pg_catalog.pg_class WHERE oid = 'c1'", "invalid input syntax for type oid");
+    REFUSED("SELECT relname FROM pg_catalog.pg_class WHERE oid = '4294967296'", "invalid input syntax for type oid");
+    REFUSED("SELECT relname FROM pg_catalog.pg_class WHERE relnatts = '3'", "expects an integer"); /* (no oid column) */
+    REFUSED("SELECT id FROM c1 WHERE id = '1'", "expects an integer");                         /* (a table's: unchanged) */
+    /* pg_collation's three, and the new catalogs empty: no publication, trigger or inheritance */
+    EXPECT("SELECT oid, collname, collprovider, collencoding, collcollate FROM pg_catalog.pg_collation ORDER BY oid",
+           "oid,collname,collprovider,collencoding,collcollate\n100,\"default\",\"d\",-1,\"\"\n950,\"C\",\"c\",-1,\"C\"\n"
+           "951,\"POSIX\",\"c\",-1,\"POSIX\"\n");
+    EXPECT("SELECT (SELECT COUNT(*) FROM pg_catalog.pg_trigger) + (SELECT COUNT(*) FROM pg_catalog.pg_inherits) + (SELECT "
+           "COUNT(*) FROM pg_catalog.pg_publication) + (SELECT COUNT(*) FROM pg_catalog.pg_publication_rel) AS n", "n\n0\n");
+    REFUSED("CREATE VIEW vx AS SELECT collname FROM pg_catalog.pg_collation", "a view cannot read the catalog view pg_catalog.pg_collation");
+    REFUSED("CREATE VIEW vy AS SELECT tgname FROM pg_catalog.pg_trigger", "a view cannot read the catalog view pg_catalog.pg_trigger");
+    /* the read point's: before c3, nothing on either side of a FOREIGN KEY */
+    snprintf(q, sizeof q, "SELECT relname, relhastriggers, relchecks FROM pg_catalog.pg_class AS OF %llu WHERE relkind = 'r' "
+             "ORDER BY 1", (unsigned long long)s0);
+    EXPECT(q, "relname,relhastriggers,relchecks\n\"c1\",false,1\n\"c2\",false,1\n");
+    /* every relation's replica identity: d a table's, n the rest's (PostgreSQL's) */
+    EXPECT("SELECT relkind, relreplident, COUNT(*) AS n FROM pg_catalog.pg_class GROUP BY relkind, relreplident ORDER BY 1",
+           "relkind,relreplident,n\n\"i\",\"n\",8\n\"r\",\"d\",5\n");
+    e4_close(db);
+}
+
+/* psql4 (the coordinator's 18:5x): the catalog views' columns a format-1 copy now shows, pinned whole: pg_class's ten
+ * appended after section A's three (every earlier place kept: imdb_pg_relation_oid reads the first three by place),
+ * pg_attribute's attcollation and pg_type's typcollation appended, and the new views' columns (PostgreSQL 14's, but
+ * pg_trigger's tgattr: QUESTIONS.md C2); with e4_setup's p, its row's facts \d reads */
+static void t_e4_psql_headers(void)
+{
+    SETUP();
+    EXPECT("SELECT * FROM pg_catalog.pg_class WHERE relname = 'none_such'",
+           "oid,relname,relnamespace,relkind,relowner,relnatts,relhasindex,relpersistence,relispartition,relam,relpages,"
+           "reltuples,relchecks,relhasrules,relhastriggers,relrowsecurity,relforcerowsecurity,reltablespace,reloftype,"
+           "relreplident,reltoastrelid,relpartbound\n");
+    EXPECT("SELECT * FROM pg_catalog.pg_attribute WHERE attname = 'none_such'",
+           "attrelid,attname,atttypid,attlen,attnum,atttypmod,attnotnull,atthasdef,attidentity,attgenerated,attisdropped,"
+           "attcollation\n");
+    EXPECT("SELECT * FROM pg_catalog.pg_type WHERE typname = 'none_such'",
+           "oid,typname,typnamespace,typlen,typtype,typcategory,typbasetype,typtypmod,typnotnull,typelem,typarray,"
+           "typcollation\n");
+    EXPECT("SELECT * FROM pg_catalog.pg_collation WHERE collname = 'none_such'",
+           "oid,collname,collnamespace,collowner,collprovider,collisdeterministic,collencoding,collcollate,collctype,"
+           "collversion\n");
+    EXPECT("SELECT * FROM pg_catalog.pg_publication", "oid,pubname,pubowner,puballtables,pubinsert,pubupdate,pubdelete,"
+                                                      "pubtruncate,pubviaroot\n");
+    EXPECT("SELECT * FROM pg_catalog.pg_publication_rel", "oid,prpubid,prrelid\n");
+    EXPECT("SELECT * FROM pg_catalog.pg_trigger",
+           "oid,tgrelid,tgparentid,tgname,tgfoid,tgtype,tgenabled,tgisinternal,tgconstrrelid,tgconstrindid,tgconstraint,"
+           "tgdeferrable,tginitdeferred,tgnargs,tgargs,tgqual,tgoldtable,tgnewtable\n");
+    EXPECT("SELECT * FROM pg_catalog.pg_inherits", "inhrelid,inhparent,inhseqno,inhdetachpending\n");
+    /* p: a CHECK (d_pos), on a FOREIGN KEY's parent side (c's two), indexed; c: on the child side, no CHECK; k: neither */
+    EXPECT("SELECT relname, relchecks, relhasrules, relhastriggers, relrowsecurity, relforcerowsecurity, reltablespace, "
+           "reloftype, relreplident, reltoastrelid, relpartbound IS NULL AS nb FROM pg_catalog.pg_class WHERE relname IN ('p', "
+           "'c', 'k', 'p_pkey', 'v', 'sq') ORDER BY relname",
+           "relname,relchecks,relhasrules,relhastriggers,relrowsecurity,relforcerowsecurity,reltablespace,reloftype,"
+           "relreplident,reltoastrelid,nb\n"
+           "\"c\",0,false,true,false,false,0,0,\"d\",0,true\n\"k\",0,false,false,false,false,0,0,\"d\",0,true\n"
+           "\"p\",1,false,true,false,false,0,0,\"d\",0,true\n\"p_pkey\",0,false,false,false,false,0,0,\"n\",0,true\n"
+           "\"sq\",0,false,false,false,false,0,0,\"n\",0,true\n\"v\",0,false,false,false,false,0,0,\"n\",0,true\n");
+    /* each new catalog view refused in a view (its query and a nested SELECT), and read by no CHECK, DEFAULT or generated
+     * column (no row set there): nothing made (format 1's binders and the auditor's never meet them) */
+    static const char *const nv[] = {"pg_collation", "pg_publication", "pg_publication_rel", "pg_trigger", "pg_inherits"};
+    /* (12-02) a named column, not *: a view's SELECT * meets its own refusal first ("write them instead of *") */
+    static const char *const nc[] = {"oid", "oid", "oid", "oid", "inhrelid"};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof nv / sizeof *nv; i++) {
+        char q[400], w[200];
+        snprintf(w, sizeof w, "a view cannot read the catalog view pg_catalog.%s", nv[i]);
+        snprintf(q, sizeof q, "CREATE VIEW vn%zu AS SELECT %s FROM pg_catalog.%s", i, nc[i], nv[i]);
+        REFUSED(q, w);
+        snprintf(q, sizeof q, "CREATE VIEW vm%zu AS SELECT p.id FROM p WHERE p.id IN (SELECT COUNT(*) FROM pg_catalog.%s)", i,
+                 nv[i]);
+        REFUSED(q, w);
+        snprintf(q, sizeof q, "ALTER TABLE p ADD CONSTRAINT p_c%zu CHECK (id > (SELECT COUNT(*) FROM pg_catalog.%s))", i, nv[i]);
+        bad += !run_in(&g_s, q);
+        snprintf(q, sizeof q, "CREATE TABLE dz%zu (id INT64 PRIMARY KEY, n INT64 DEFAULT (SELECT COUNT(*) FROM pg_catalog.%s))",
+                 i, nv[i]);
+        bad += !run_in(&g_s, q);
+        snprintf(q, sizeof q, "CREATE TABLE gz%zu (id INT64 PRIMARY KEY, g INT64 GENERATED ALWAYS AS ((SELECT COUNT(*) FROM "
+                 "pg_catalog.%s)) STORED)", i, nv[i]);
+        bad += !run_in(&g_s, q);
+    }
+    SOFT(bad == 0); /* each refused */
+    EXPECT("SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relname LIKE 'dz%' OR relname LIKE 'gz%' OR relname LIKE 'vn%' OR "
+           "relname LIKE 'vm%'", "count\n0\n");
+    EXPECT("SELECT relchecks FROM pg_catalog.pg_class WHERE relname = 'p'", "relchecks\n1\n"); /* (no CHECK added) */
+    e4_close(db);
+}
+
 const test_case e4_tests[] = {
     {"e4_views", t_e4_views},       {"e4_asof", t_e4_asof},   {"e4_names", t_e4_names}, {"e4_refusals", t_e4_refusals},
     {"e4_serializable", t_e4_serializable}, {"e4_privs", t_e4_privs}, {"e4_probe", t_e4_probe},
@@ -1055,5 +1835,10 @@ const test_case e4_tests[] = {
     {"e4_pg_constraint", t_e4_pg_constraint}, {"e4_pg_constraint_f2", t_e4_pg_constraint_f2}, /* P3 (D42 #6) */
     {"e4_pg_fk_actions", t_e4_pg_fk_actions}, /* chain13: RESTRICT and SET DEFAULT */
     {"e4_pg_names", t_e4_pg_names}, {"e4_pg_relation", t_e4_pg_relation}, {"e4_pg_relation_f2", t_e4_pg_relation_f2},
+    {"e4_pg_am_class", t_e4_pg_am_class}, {"e4_pg_settings", t_e4_pg_settings}, /* D42 #6, arrays slice A */
+    {"e4_pg_indexdef", t_e4_pg_indexdef}, {"e4_pgjdbc_meta", t_e4_pgjdbc_meta},
+    {"e4_pg_role_a", t_e4_pg_role_a}, /* (the coordinator's 17:3x) */
+    {"e4_pg_arrays", t_e4_pg_arrays}, /* D42 #6: catalog arrays, stage 1 */
+    {"e4_psql_d", t_e4_psql_d}, {"e4_psql_headers", t_e4_psql_headers}, /* psql4: psql 14's \d */
 };
 const size_t e4_ntests = sizeof e4_tests / sizeof *e4_tests;

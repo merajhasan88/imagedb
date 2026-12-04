@@ -228,6 +228,21 @@ int imdb_sql_lex(const char *s, size_t n, sql_tok **out, uint32_t *ntok, imdb_er
                 return imdb_fail(e, IMDB_ERR_SYNTAX, "unexpected character at offset %zu", i);
             case '[': tk->kind = TK_LB; break; /* s100 (3): current_schemas' subscript alone (fail_at names the rest) */
             case ']': tk->kind = TK_RB; break;
+            case '&': { /* D42 #6 (arrays A4): & alone. PostgreSQL's lexer reads a run of operator characters as one operator
+                         * (its run stops at a -- or a / * comment), so &-1, && and &= are operators of their own, none an
+                         * integer's: 42883, never & then a sign */
+                size_t j = i + 1;
+                while (j < n && strchr("+-*/<>=~!@#%^&|`?", s[j]) && s[j] &&
+                       !(s[j] == '-' && j + 1 < n && s[j + 1] == '-') && !(s[j] == '/' && j + 1 < n && s[j + 1] == '*'))
+                    j++;
+                if (j > i + 1) {
+                    imdb_free(t);
+                    return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION,
+                                       "operator does not exist: %.*s (offset %zu): imagedb takes & alone", (int)(j - i), s + i, i);
+                }
+                tk->kind = TK_AMP;
+                break;
+            }
             case '~': /* s100 (2): ~ and ~*, PostgreSQL's regular expression match (case-sensitive, ASCII-folded) */
                 if (i + 1 < n && s[i + 1] == '*') tk->kind = TK_RXI, tk->len = 2;
                 else tk->kind = TK_RX;
@@ -276,7 +291,7 @@ typedef struct parser {
     bool seqcall;            /* F2a-2: nextval or setval called anywhere in the statement: it writes */
     bool randcall;           /* F3d: gen_random_uuid called anywhere in it */
     bool s89call;            /* s89 (C): current_schema, current_database or version called anywhere in it */
-    uint8_t pgx;             /* s100: the front ends' forms taken anywhere in it (PGX_*), the top statement's at the end */
+    uint16_t pgx;            /* s100: the front ends' forms taken anywhere in it (PGX_*), the top statement's at the end */
 } parser;
 
 static int parse_nested(parser *p, sql_stmt *outer, const char *name); /* P2 S4 */
@@ -735,10 +750,69 @@ static uint8_t fn_named(const parser *p, uint32_t at)
              {"nextval", FN_NEXTVAL}, {"currval", FN_CURRVAL}, {"setval", FN_SETVAL}, {"lastval", FN_LASTVAL}, /* F2a-2 */
              {"gen_random_uuid", FN_GEN_RANDOM_UUID}, {"octet_length", FN_OCTET_LENGTH}, /* F3d */
              {"current_schema", FN_CURRENT_SCHEMA}, {"current_database", FN_CURRENT_DATABASE}, {"version", FN_VERSION}, /* s89 (C) */
-             {"pg_get_expr", FN_PG_GET_EXPR}}; /* N (s96) */
+             {"pg_get_expr", FN_PG_GET_EXPR}, /* N (s96) */
+             {"pg_get_indexdef", FN_PG_GET_INDEXDEF}, /* D42 #6 (arrays A5) */
+             {"pg_table_is_visible", FN_PG_TABLE_IS_VISIBLE}, {"pg_relation_is_publishable", FN_PG_RELATION_IS_PUBLISHABLE},
+             {"format_type", FN_FORMAT_TYPE}, {"pg_get_constraintdef", FN_PG_GET_CONSTRAINTDEF}}; /* psql4 */
     for (size_t i = 0; i < sizeof k / sizeof *k; i++)
         if (tok_is_kw(p, at, k[i].name)) return k[i].fn;
     return 0;
+}
+
+/* D42 #6: a word after TRIM's BOTH, LEADING or TRAILING that goes on an operand (x IS NULL, x IN ..., x AND y): the word
+ * before it is then a column of that name (format 1 takes one: trim(both) and trim(both || 'x') read it), not a direction */
+static bool trim_cont(const parser *p, uint32_t at)
+{
+    static const char *const w[] = {"is", "in", "like", "not", "between", "and", "or", "at"};
+    for (size_t i = 0; i < sizeof w / sizeof *w; i++)
+        if (tok_is_kw(p, at, w[i])) return true;
+    return false;
+}
+
+/* D42 #6 (pgjdbc's getIndexInfo: trim(both '"' from pg_get_indexdef(...))): PostgreSQL's TRIM after "trim(" (eaten):
+ * [BOTH | LEADING | TRAILING] then chars FROM x, FROM x [, chars], or x [, chars], as its grammar's trim_list reads them:
+ * the node trim (BOTH or none), ltrim (LEADING) or rtrim (TRAILING) of (x [, chars]). A direction word is one where FROM or
+ * an operand follows it. Every form but trim(x) (format 1's: spaces off both ends) is PGX_TRIM: no stored text holds one */
+static int trim_args(parser *p, uint8_t *fn, uint16_t *args, uint32_t *n, unsigned depth)
+{
+    *fn = FN_TRIM;
+    bool form = false;
+    if (tok_is_kw(p, p->i, "both") || tok_is_kw(p, p->i, "leading") || tok_is_kw(p, p->i, "trailing")) {
+        uint8_t nk = p->t[p->i + 1].kind; /* an identifier is not the end: p->i + 1 is a token */
+        if (tok_is_kw(p, p->i + 1, "from") || nk == TK_STR || nk == TK_PARAM || nk == TK_LP || nk == TK_INT || nk == TK_DEC ||
+            nk == TK_FLOAT || (nk == TK_IDENT && !trim_cont(p, p->i + 1))) {
+            *fn = tok_is_kw(p, p->i, "leading") ? FN_LTRIM : tok_is_kw(p, p->i, "trailing") ? FN_RTRIM : FN_TRIM;
+            p->i++;
+            form = true;
+        }
+    }
+    if (kw(p, "from")) { /* FROM x [, chars] */
+        if (expr_list(p, depth, args, n)) return p->e->code;
+        p->pgx |= PGX_TRIM;
+        return IMDB_OK;
+    }
+    uint16_t el[2];
+    if (bexpr(p, &el[0], depth + 1)) return p->e->code;
+    if (kw(p, "from")) { /* chars FROM x: trim(x, chars) */
+        uint16_t src;
+        uint32_t m;
+        if (expr_list(p, depth, &src, &m)) return p->e->code;
+        if (m != 1) return imdb_fail(p->e, IMDB_ERR_INVALID, "TRIM takes 1 to 2 arguments");
+        el[1] = el[0];
+        el[0] = src;
+        *n = 2;
+        p->pgx |= PGX_TRIM;
+        return list_build(p, el, 2, args);
+    }
+    *n = 1;
+    if (tok(p, TK_COMMA)) { /* x, chars */
+        if (bexpr(p, &el[1], depth + 1)) return p->e->code;
+        if (p->t[p->i].kind == TK_COMMA) return imdb_fail(p->e, IMDB_ERR_INVALID, "TRIM takes 1 to 2 arguments");
+        *n = 2;
+    }
+    if (expect(p, TK_RP, ")")) return p->e->code;
+    if (form || *n == 2) p->pgx |= PGX_TRIM;
+    return list_build(p, el, *n, args);
 }
 
 /* name(args): POSITION(a IN b) in the standard's form, the others with commas; the binder checks the arguments */
@@ -749,9 +823,13 @@ static int fn_call(parser *p, uint8_t fn, uint16_t *out, unsigned depth)
     if (fn == FN_GEN_RANDOM_UUID) p->randcall = true; /* F3d */
     if (fn == FN_CURRENT_SCHEMA || fn == FN_CURRENT_DATABASE || fn == FN_VERSION || fn == FN_PG_GET_EXPR) /* s89 (C); s96 */
         p->s89call = true;
+    if (fn == FN_PG_GET_INDEXDEF) p->pgx |= PGX_INDEXDEF; /* D42 #6 (arrays A5) */
+    if (fn >= FN_PG_TABLE_IS_VISIBLE && fn <= FN_PG_GET_CONSTRAINTDEF) p->pgx |= PGX_CATFN; /* psql4 */
     uint16_t args;
     uint32_t n;
-    if (fn == FN_POSITION) {
+    if (fn == FN_TRIM) { /* D42 #6: PostgreSQL's forms (trim_args); trim(x) as before */
+        if (trim_args(p, &fn, &args, &n, depth)) return p->e->code;
+    } else if (fn == FN_POSITION) {
         uint16_t el[2];
         if (aexpr(p, &el[0], depth + 1) || expect_kw(p, "in") || aexpr(p, &el[1], depth + 1) || expect(p, TK_RP, ")") ||
             list_build(p, el, 2, &args))
@@ -764,6 +842,7 @@ static int fn_call(parser *p, uint8_t fn, uint16_t *out, unsigned depth)
     } else if (expr_list(p, depth, &args, &n)) {
         return p->e->code;
     }
+    if ((fn == FN_LTRIM || fn == FN_RTRIM) && n == 2) p->pgx |= PGX_TRIM; /* D42 #6: ltrim(x, chars), rtrim(x, chars) */
     if (n > 255) return imdb_fail(p->e, IMDB_ERR_LIMIT, "a function call of more than 255 arguments");
     if (ex_new(p, EX_FN, args, 0, out)) return p->e->code;
     p->st->ex[*out].fn = fn;
@@ -1148,8 +1227,34 @@ static int postfix(parser *p, uint16_t *out, unsigned depth)
 {
     static const char *const oidt[] = {"oid", "regcollation", "regconfig", "regdictionary", "regnamespace",
                                        "regoper", "regoperator", "regproc", "regprocedure", "regrole"};
+    uint32_t at0 = p->i; /* D42 #6: a subscript follows a column or a parenthesized expression (PostgreSQL's indirection) */
+    if (tok_is_kw(p, p->i, "array") && p->t[p->i + 1].kind == TK_LB) /* (an identifier is not the end: p->i + 1 exists) */
+        return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "an array subscript or ARRAY[...] (offset %u): imagedb has no arrays "
+                         "(ARRAY[...] none: a catalog array's element alone, indkey[0])", p->t[p->i + 1].off);
     if (primary(p, out, depth)) return p->e->code;
+    if (p->t[p->i].kind == TK_LB && (p->st->ex[*out].op == EX_COL || p->t[at0].kind == TK_LP)) {
+        /* D42 #6 (catalog arrays, stage 1): x[i], above :: (a[k] & 1::smallint is (a[k]) & (1::smallint)), the node
+         * FN_SUBSCRIPT (the array, the index): the binder takes a catalog array alone; one dimension (a[i][j] refused by
+         * name: PostgreSQL's NULL), no slice (a lone : is the lexer's refusal); PGX_ARRAY keeps it out of every stored text */
+        p->i++;
+        uint16_t el[2] = {*out, 0}, args;
+        if (bexpr(p, &el[1], depth + 1)) return p->e->code;
+        if (p->t[p->i].kind != TK_RB) return imdb_fail(p->e, IMDB_ERR_SYNTAX, "syntax error at offset %u: expected ]",
+                                                       p->t[p->i].off);
+        p->i++;
+        if (p->t[p->i].kind == TK_LB)
+            return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "a subscript of an element (offset %u): a catalog array has one "
+                             "dimension", p->t[p->i].off);
+        if (list_build(p, el, 2, &args) || ex_new(p, EX_FN, args, 0, out)) return p->e->code;
+        p->st->ex[*out].fn = FN_SUBSCRIPT;
+        p->st->ex[*out].nargs = 2;
+        p->pgx |= PGX_ARRAY;
+    }
     while (tok(p, TK_DCOLON)) {
+        /* psql4: ::pg_catalog.name, every built-in type's schema (psql's ::pg_catalog.regtype::pg_catalog.text): the name
+         * read as unqualified, but an ENUM's (public's, never pg_catalog's) */
+        bool qcat = tok_is_kw(p, p->i, "pg_catalog") && p->t[p->i + 1].kind == TK_DOT && p->t[p->i + 2].kind == TK_IDENT;
+        if (qcat) p->i += 2;
         for (size_t k = 0; k < sizeof oidt / sizeof *oidt; k++)
             if (tok_is_kw(p, p->i, oidt[k]))
                 return imdb_fail(p->e, IMDB_ERR_UNSUPPORTED, "::%s: of PostgreSQL's object identifier types imagedb takes "
@@ -1160,6 +1265,33 @@ static int postfix(parser *p, uint16_t *out, unsigned depth)
         char tn[IMDB_MAX_IDENT + 1] = "";
         uint16_t a = *out;
         bool vc = false; /* format 2: a VARCHAR's mark */
+        uint32_t tt = 0; /* psql4: x::regclass::text (or ::regtype), x no literal: :: [pg_catalog .] text after it */
+        if (oidk && p->t[p->i + 1].kind == TK_DCOLON) {
+            tt = p->i + 2;
+            if (tok_is_kw(p, tt, "pg_catalog") && p->t[tt + 1].kind == TK_DOT) tt += 2;
+            tt = tok_is_kw(p, tt, "text") ? tt : 0;
+        }
+        if (tt) {
+            /* the OID's name as text (PostgreSQL's regclassout, regtypeout): a function of its value at the read point,
+             * not a cast (an OID column's ::regclass alone, without ::text, is QUESTIONS.md C1's: refused at its bind); a
+             * string literal's OID first ('c1'::regclass, s100's node), so 'c1'::regclass::text is c1, PostgreSQL's */
+            const sql_expr *ax = &p->st->ex[a];
+            uint16_t arg = a;
+            if (ax->op == EX_LIT && (ax->lit.kind == LIT_STR || ax->lit.kind == LIT_NULL)) {
+                if (ex_new(p, EX_CAST, a, 0, &arg)) return p->e->code;
+                sql_expr *cx = &p->st->ex[arg];
+                cx->ctype = IMDB_T_INT64;
+                cx->dcolon = true;
+                cx->oidk = oidk;
+            }
+            p->i = tt + 1;
+            uint16_t el[1] = {arg}, args;
+            if (list_build(p, el, 1, &args) || ex_new(p, EX_FN, args, 0, out)) return p->e->code;
+            p->st->ex[*out].fn = oidk == 1 ? FN_REGCLASS_TEXT : FN_REGTYPE_TEXT;
+            p->st->ex[*out].nargs = 1;
+            p->pgx |= PGX_CATFN;
+            continue;
+        }
         if (oidk) { /* s100 (1): a name's OID, an INT64 */
             p->i++;
             c.type = IMDB_T_INT64;
@@ -1177,6 +1309,8 @@ static int postfix(parser *p, uint16_t *out, unsigned depth)
         x->cvarchar = vc && c.type == IMDB_T_TEXT; /* format 2: a VARCHAR's mark */
         x->dcolon = true;
         x->oidk = oidk;
+        if (c.type == IMDB_T_ENUM && qcat) /* psql4: pg_catalog holds no ENUM of imagedb's (PostgreSQL's 42704) */
+            return imdb_fail_c(p->e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_OBJECT, "type pg_catalog.%s does not exist", tn);
         if (c.type == IMDB_T_ENUM) memcpy(x->col, tn, sizeof tn); /* its type's name, resolved at binding (CAST's) */
     }
     return IMDB_OK;
@@ -1203,11 +1337,43 @@ static int unary(parser *p, uint16_t *out, unsigned depth)
     return postfix(p, out, depth);
 }
 
+/* psql4 (psql 14's '^(t)$' COLLATE pg_catalog.default): COLLATE name at token at, the name pg_catalog.default,
+ * pg_catalog."x" or "x" (quoted): its tokens' count, 0 when not that shape (format 1 takes collate as a name: an alias, a
+ * column, a table's alias, never one followed by a quoted name or by pg_catalog's), the name the last token */
+static uint32_t collate_at(const parser *p, uint32_t at)
+{
+    if (!tok_is_kw(p, at, "collate")) return 0;
+    if (p->t[at + 1].kind == TK_QIDENT) return 2;
+    if (!tok_is_kw(p, at + 1, "pg_catalog") || p->t[at + 2].kind != TK_DOT) return 0;
+    uint8_t k = p->t[at + 3].kind;
+    return k == TK_QIDENT || k == TK_IDENT ? 4 : 0;
+}
+
 /* P2: x AT TIME ZONE z where PostgreSQL ranks it: below a sign, above * and /, left to right (x AT TIME ZONE a AT TIME
  * ZONE b converts twice); the zone an operand of the level above; the node is timezone(z, x), its function form */
 static int at_expr(parser *p, uint16_t *out, unsigned depth)
 {
     if (unary(p, out, depth)) return p->e->code;
+    uint32_t cn;
+    while ((cn = collate_at(p, p->i))) { /* psql4: x COLLATE name, PostgreSQL's rank (below a sign, above AT TIME ZONE) */
+        const sql_tok *nt = &p->t[p->i + cn - 1]; /* the name's token */
+        const char *nm = p->s + nt->off;
+        uint32_t nl = nt->len;
+        if (nt->kind == TK_QIDENT) nm++, nl -= 2; /* its quotes ("" inside no name taken here: compared as written) */
+        bool ok = nt->kind == TK_QIDENT ? (nl == 7 && !memcmp(nm, "default", 7)) || (nl == 1 && nm[0] == 'C') ||
+                                              (nl == 5 && !memcmp(nm, "POSIX", 5))
+                                        : tok_is_kw(p, p->i + cn - 1, "default");
+        if (!ok) /* PostgreSQL's 42704 (a collation of another name, or an unquoted C, folded to c) */
+            return imdb_fail_c(p->e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_OBJECT, "collation \"%.*s\" for encoding \"UTF8\" "
+                               "does not exist (imagedb's one collation is C's: \"default\", \"C\" and \"POSIX\" name it)",
+                               (int)nl, nm);
+        p->i += cn;
+        p->pgx |= PGX_COLLATE;
+        uint16_t el[1] = {*out}, args;
+        if (list_build(p, el, 1, &args) || ex_new(p, EX_FN, args, 0, out)) return p->e->code;
+        p->st->ex[*out].fn = FN_COLLATE;
+        p->st->ex[*out].nargs = 1;
+    }
     while (tok_is_kw(p, p->i, "at") && tok_is_kw(p, p->i + 1, "time") && tok_is_kw(p, p->i + 2, "zone")) {
         p->i += 3;
         uint16_t el[2] = {0, *out}, args;
@@ -1245,6 +1411,30 @@ static int aexpr(parser *p, uint16_t *out, unsigned depth)
     }
 }
 
+/* psql4 (psql 14's processSQLNamePattern: c.relname OPERATOR(pg_catalog.~) '^(t)$'): PostgreSQL's qualified operator form at
+ * token at, OPERATOR ( [schema .] op ): its tokens' count, 0 when the tokens are not that shape (format 1 takes operator as a
+ * name: an alias, a column; never one followed by this shape, which no format-1 statement holds); *rx the regular
+ * expression operator's code when the schema is pg_catalog (or none) and the operator one of the four, else 0 (refused by
+ * the caller: PostgreSQL ranks OPERATOR(...) as "any other operator", the level ~ already has here, so only ~'s family
+ * keeps its meaning at that level). Each token's kind read only when the one before it is no end */
+static uint32_t operator_at(const parser *p, uint32_t at, uint8_t *rx)
+{
+    if (!tok_is_kw(p, at, "operator") || p->t[at + 1].kind != TK_LP) return 0;
+    uint32_t i = at + 2;
+    bool cat = true;
+    if (p->t[i].kind == TK_IDENT && p->t[i + 1].kind == TK_DOT) {
+        cat = tok_is_kw(p, i, "pg_catalog");
+        i += 2;
+    }
+    uint8_t k = p->t[i].kind;
+    uint8_t r = k == TK_RX ? CMP_RX : k == TK_RXI ? CMP_RXI : k == TK_NRX ? CMP_NRX : k == TK_NRXI ? CMP_NRXI : 0;
+    bool op = r || k == TK_EQ || k == TK_NE || k == TK_LT || k == TK_LE || k == TK_GT || k == TK_GE || k == TK_PLUS ||
+              k == TK_MINUS || k == TK_STAR || k == TK_SLASH || k == TK_PERCENT || k == TK_CONCAT || k == TK_AMP;
+    if (!op || p->t[i + 1].kind != TK_RP) return 0;
+    *rx = cat ? r : 0;
+    return i + 2 - at;
+}
+
 /* P2 S1: a || b || ...: below + and -, above the comparisons (as PostgreSQL ranks it), each a two-argument CONCAT.
  * s100 (2): ~, ~*, !~ and !~* at this level too, PostgreSQL's "any other operator", left to right with || (a || b ~ c is
  * (a || b) ~ c; -x ~ y and x::t ~ y bind the sign and the cast first), each an EX_CMP of its own code: PGX_REGEX */
@@ -1254,6 +1444,15 @@ static int cexpr(parser *p, uint16_t *out, unsigned depth)
     for (;;) {
         uint8_t k = p->t[p->i].kind;
         uint8_t rx = k == TK_RX ? CMP_RX : k == TK_RXI ? CMP_RXI : k == TK_NRX ? CMP_NRX : k == TK_NRXI ? CMP_NRXI : 0;
+        uint32_t ot = operator_at(p, p->i, &rx); /* psql4: OPERATOR(pg_catalog.~), the same operator at the same level */
+        if (ot) {
+            if (!rx)
+                return imdb_fail_c(p->e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION, "OPERATOR(...) at offset %u: "
+                                   "imagedb takes the regular expression operators alone in this form (~, ~*, !~, !~*)",
+                                   p->t[p->i].off);
+            p->i += ot - 1; /* to the operator's last token: the one the plain form eats below */
+            p->pgx |= PGX_OPERATOR;
+        }
         if (rx) {
             p->i++;
             uint16_t r;
@@ -1262,10 +1461,16 @@ static int cexpr(parser *p, uint16_t *out, unsigned depth)
             p->pgx |= PGX_REGEX;
             continue;
         }
-        if (!tok(p, TK_CONCAT)) return IMDB_OK;
+        bool amp = p->t[p->i].kind == TK_AMP; /* D42 #6 (arrays A4): a & b at this level too, PostgreSQL's (3 & 1 = 1 is
+                                                * (3 & 1) = 1, 6 & 3 + 1 is 6 & (3 + 1)), left to right with || and ~ */
+        if (!amp && !tok(p, TK_CONCAT)) return IMDB_OK;
+        if (amp) {
+            p->i++;
+            p->pgx |= PGX_BITAND;
+        }
         uint16_t el[2] = {*out, 0}, args;
         if (aexpr(p, &el[1], depth) || list_build(p, el, 2, &args) || ex_new(p, EX_FN, args, 0, out)) return p->e->code;
-        p->st->ex[*out].fn = FN_CONCAT;
+        p->st->ex[*out].fn = amp ? FN_BITAND : FN_CONCAT;
         p->st->ex[*out].nargs = 2;
     }
 }

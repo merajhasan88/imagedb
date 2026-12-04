@@ -50,6 +50,8 @@ int imdbw_columns_of(const imdb_result *r, imdbw_msg *cols, imdb_err *e)
         if (!nl) snprintf(c->name, sizeof c->name, "?column?"); /* PostgreSQL's name for a column with none */
         else memcpy(c->name, r->names[i], nl);
         c->type = imdbw_type_of_engine(r->ctype[i]);
+        if (r->ctype[i] == IMDB_T_I2ARRAY) /* D42 #6: never sent (the engine's res_arrays keeps one out of a result) */
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "result column %u is a catalog array (int2vector, smallint[]): never sent", i + 1u);
         if (r->ctype[i] && !c->type) return imdb_fail(e, IMDB_ERR_STATE, "a result column of engine type %u", r->ctype[i]);
         if (r->cwide[i] && (c->type == IMDBW_T_INT64 || c->type == IMDBW_T_DECIMAL)) c->type = IMDBW_T_DECIMAL;
         if (c->type == IMDBW_T_DECIMAL) c->scale = r->cscale[i]; /* precision 0: not known (38 digits) */
@@ -132,6 +134,8 @@ int imdbw_value_of(const imdb_result *r, uint64_t row, uint16_t col, const imdbw
             v->len = d->off[cl->v.i + 1] - d->off[cl->v.i];
             break;
         }
+        case IMDB_T_I2ARRAY: /* D42 #6: by name (never in a result: res_arrays) */
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "result column %u: a catalog array (int2vector, smallint[]) is never sent", col + 1u);
         default: return imdb_fail(e, IMDB_ERR_STATE, "result column %u: a value of engine type %u", col + 1u, et);
         }
     }

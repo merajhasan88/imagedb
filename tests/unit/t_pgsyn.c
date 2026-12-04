@@ -1592,6 +1592,322 @@ static void t_pgsyn_pgjdbc_fields(void)
     done(db);
 }
 
+/* ---- D42 #6 (arrays slice A4): PostgreSQL's & of integers (pgjdbc's getIndexInfo: indoption[k] & 1::smallint), every
+ * answer PostgreSQL 14.24's on the same text (.work/scratch/arrays/pg14.out, pg14b.out): its level (PostgreSQL's "any
+ * other operator": below + - * /, above the comparisons, left to right), two's complement, a column's and a WHERE's; a run of
+ * operator characters holding & one operator of its own (&-, &&: 42883, never & then a sign); every other type refused
+ * (42883: PostgreSQL has no & of a numeric, a float, a boolean or a text, and imagedb converts no value); a bare NULL
+ * refused as imagedb refuses one in arithmetic (PostgreSQL's NULL); never in a stored text ---- */
+static void t_pgsyn_bitand(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_db *db = open_fresh(dir);
+    CHECK(db);
+    CHECK(cast_setup() == 0);
+    EXPECT("SELECT 3 & 1 AS a, 5 & 3 AS b, -1 & 255 AS c, -8 & -3 AS d, 1&1 AS e, 4 & - 1 AS f",
+           "a,b,c,d,e,f\n1,1,255,-8,1,4\n");
+    EXPECT("SELECT 3 & 1 = 1 AS e, 1 + 2 & 3 AS p, 6 & 3 + 1 AS q, 2 & 3 * 2 AS m, 7 & 6 & 3 AS l, -3 & 1 AS n",
+           "e,p,q,m,l,n\ntrue,3,4,2,2,1\n");
+    EXPECT("SELECT 3 & 1 < 2 AS lt, NOT 1 & 1 = 1 AS nt, 3 & 1 IS NULL AS isn, 3 & 1 BETWEEN 0 AND 2 AS bt, 3 & 1 IN (1) AS inn",
+           "lt,nt,isn,bt,inn\ntrue,false,false,true,true\n");
+    EXPECT("SELECT 9223372036854775807 & -1 AS a, (-9223372036854775807 - 1) & -1 AS b, 3::smallint & 1::smallint AS c",
+           "a,b,c\n9223372036854775807,-9223372036854775808,1\n");
+    EXPECT("SELECT CASE 3::smallint & 1::smallint WHEN 1 THEN 'D' ELSE 'A' END AS w", "w\n\"D\"\n"); /* getIndexInfo's form */
+    EXPECT("SELECT 3 &/* c */1 AS a, 3 &--c\n1 AS b", "a,b\n1,1\n"); /* a comment ends the operator's run */
+    EXPECT("SELECT id, a & 6 AS x FROM t ORDER BY id", "id,x\n1,2\n2,4\n3,\n"); /* 10 & 6, -20 & 6, NULL */
+    EXPECT("SELECT id FROM t WHERE a & 2 = 2 ORDER BY id", "id\n1\n");
+    EXPECT("SELECT SUM(a) & 1 AS s FROM t", "s\n0\n"); /* -10 & 1 */
+    REFUSED("SELECT 4 &-1", IMDB_ERR_NOTFOUND, "operator does not exist: &-");
+    REFUSED("SELECT 1 && 1", IMDB_ERR_NOTFOUND, "operator does not exist: &&");
+    REFUSED("SELECT 1 &= 1", IMDB_ERR_NOTFOUND, "operator does not exist: &=");
+    REFUSED("SELECT 1.5 & 1", IMDB_ERR_NOTFOUND, "operator does not exist: DECIMAL & INT64");
+    REFUSED("SELECT CAST(1.5 AS FLOAT64) & 1", IMDB_ERR_NOTFOUND, "operator does not exist: FLOAT64 & INT64");
+    REFUSED("SELECT true & 1", IMDB_ERR_NOTFOUND, "operator does not exist: BOOL & INT64");
+    REFUSED("SELECT 1 & '1'", IMDB_ERR_NOTFOUND, "operator does not exist: INT64 & TEXT"); /* (PostgreSQL's unknown literal 1) */
+    REFUSED("SELECT s & 1 FROM t", IMDB_ERR_NOTFOUND, "operator does not exist: TEXT & INT64");
+    REFUSED("SELECT d & 1 FROM t", IMDB_ERR_NOTFOUND, "operator does not exist: DECIMAL & INT64");
+    REFUSED("SELECT NULL & 1", IMDB_ERR_INVALID, "NULL cannot be an operand");
+    REFUSED("SELECT 1 &", IMDB_ERR_SYNTAX, "syntax error");
+    REFUSED("SELECT & 1", IMDB_ERR_SYNTAX, "syntax error");
+    /* never in a stored text (format 1's binders lex no &): each door by name; a DEFAULT takes a literal alone */
+    REFUSED("CREATE VIEW vb AS SELECT id, a & 1 AS b FROM t", IMDB_ERR_UNSUPPORTED, "a view's query holds no & operator");
+    REFUSED("CREATE VIEW vb AS SELECT id FROM t WHERE a & 1 = 0", IMDB_ERR_UNSUPPORTED, "holds no & operator");
+    REFUSED("CREATE TABLE cb (id INT64 PRIMARY KEY, a INT64 CHECK (a & 1 = 0))", IMDB_ERR_UNSUPPORTED,
+            "a CHECK's or a generated column's text holds no & operator");
+    REFUSED("ALTER TABLE t ADD CHECK (a & 1 = 0)", IMDB_ERR_UNSUPPORTED, "holds no & operator");
+    REFUSED("CREATE TABLE gb (id INT64 PRIMARY KEY, a INT64, g INT64 GENERATED ALWAYS AS (a & 3) STORED)", IMDB_ERR_UNSUPPORTED,
+            "holds no & operator");
+    REFUSED("CREATE TABLE db2 (id INT64 PRIMARY KEY, a INT64 DEFAULT 6 & 3)", IMDB_ERR_SYNTAX, "syntax error");
+    CHECK(!imdb_table_by_name(db, "cb") && !imdb_table_by_name(db, "gb") && !imdb_table_by_name(db, "db2") &&
+          !imdb_view_by_name(db, "vb"));
+    TAKEN("CREATE VIEW vb2 AS SELECT id, '&' AS s FROM t"); /* a string's &: no token, as before */
+    EXPECT("SELECT s FROM vb2 WHERE id = 1", "s\n\"&\"\n");
+    SOFT(verify_db(db) == 0);
+    done(db);
+    CHECK(audit_ok(dir));
+}
+
+/* ---- D42 #6 (pgjdbc's getIndexInfo: trim(both '"' from pg_get_indexdef(...))): PostgreSQL's TRIM forms, [BOTH | LEADING |
+ * TRAILING] [chars] FROM x and trim(x, chars), and ltrim and rtrim of two arguments, PostgreSQL 14.24's answers on the same
+ * texts (.work/scratch/arrays/pg14e.out): a set of characters, by characters (UTF-8's too), off one end or both; an empty set
+ * takes nothing; a column named both stays a column; trim(x) as before; every new form refused in a stored text ---- */
+static void t_pgsyn_trim(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_db *db = open_fresh(dir);
+    CHECK(db);
+    CHECK(cast_setup() == 0);
+    EXPECT("SELECT trim(both '\"' from '\"a\"b\"') AS b, trim(leading 'x' from 'xxaxx') AS l, trim(trailing 'x' from 'xxaxx') AS t, "
+           "trim(both from '  a  ') AS bf, trim('  a  ') AS one, trim(from '  a  ') AS f, trim('xy' from 'yxaxy') AS nolead, "
+           "ltrim('xxa', 'x') AS lt, rtrim('axx', 'x') AS rt, trim('xxaxx', 'x') AS two",
+           "b,l,t,bf,one,f,nolead,lt,rt,two\n\"a\"\"b\",\"axx\",\"xxa\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\"\n");
+    EXPECT("SELECT trim(both '' from 'a') AS e, trim(both 'ab' from 'abcba') AS s2, trim(BOTH 'x' FROM 'xxx') AS al, "
+           "trim(leading from '  a  ') || '|' AS lf, trim(trailing from '  a  ') || '|' AS tf",
+           "e,s2,al,lf,tf\n\"a\",\"c\",\"\",\"a  |\",\"  a|\"\n");
+    EXPECT("SELECT trim(both '\xc3\xa9' from '\xc3\xa9" "a\xc3\xa9') AS u, trim(both '\xc3\xa9\"' from '\"\xc3\xa9\"a\xc3\xa9') AS v, "
+           "trim(both '\xc3\xa9' from '\xc3\xa8" "a') AS w",
+           "u,v,w\n\"a\",\"a\",\"\xc3\xa8" "a\"\n"); /* (\xc3\xa8 shares no character with the set, though a byte) */
+    EXPECT("SELECT id, trim(both 'x' from s) AS r FROM t ORDER BY id", "id,r\n1,\"\"\n2,\"20\"\n3,\n");
+    EXPECT("SELECT trim(both '\"' from pg_catalog.replace('\"q\"', 'q', 'r')) AS p", "p\n\"r\"\n");
+    TAKEN("CREATE TABLE tb (id INT64 PRIMARY KEY, both TEXT, leading TEXT)"); /* format 1 takes these names */
+    TAKEN("INSERT INTO tb VALUES (1, '  q  ', 'zz')");
+    EXPECT("SELECT trim(both) AS a, trim(both || 'z') AS b, trim(leading) AS c, trim(both from both) || '|' AS d FROM tb",
+           "a,b,c,d\n\"q\",\"q  z\",\"zz\",\"q|\"\n");
+    REFUSED("SELECT trim(both 1 from 'a')", IMDB_ERR_INVALID, "TRIM takes its characters as a TEXT value");
+    REFUSED("SELECT trim(1)", IMDB_ERR_INVALID, "TRIM takes a TEXT value");
+    REFUSED("SELECT trim('a', 'b', 'c')", IMDB_ERR_INVALID, "TRIM takes 1 to 2 arguments");
+    REFUSED("SELECT trim(both 'a' from 'b', 'c')", IMDB_ERR_INVALID, "TRIM takes 1 to 2 arguments");
+    REFUSED("SELECT ltrim('a', 'b', 'c')", IMDB_ERR_INVALID, "LTRIM takes 1 to 2 arguments");
+    /* never in a stored text (format 1's TRIM takes one argument, spaces alone): trim(x) is taken as before */
+    REFUSED("CREATE VIEW vt AS SELECT trim(both 'x' from s) AS r FROM t", IMDB_ERR_UNSUPPORTED,
+            "a view's query holds no TRIM(... FROM ...)");
+    REFUSED("CREATE VIEW vt AS SELECT ltrim(s, 'x') AS r FROM t", IMDB_ERR_UNSUPPORTED, "holds no TRIM(... FROM ...)");
+    REFUSED("CREATE VIEW vt AS SELECT trim(from s) AS r FROM t", IMDB_ERR_UNSUPPORTED, "holds no TRIM(... FROM ...)");
+    REFUSED("CREATE TABLE ct (id INT64 PRIMARY KEY, s TEXT CHECK (trim(both 'x' from s) <> ''))", IMDB_ERR_UNSUPPORTED,
+            "a CHECK's or a generated column's text holds no TRIM(... FROM ...)");
+    CHECK(!imdb_table_by_name(db, "ct") && !imdb_view_by_name(db, "vt"));
+    TAKEN("CREATE VIEW vt1 AS SELECT id, trim(s) AS r FROM t");
+    EXPECT("SELECT r FROM vt1 WHERE id = 2", "r\n\"20\"\n");
+    SOFT(verify_db(db) == 0);
+    done(db);
+    CHECK(audit_ok(dir));
+}
+
+/* ---- D42 #6 (the coordinator's 16:5x review): on a format-1 copy, columns named both, leading and trailing stay columns
+ * inside trim(...) wherever format 1 read them so (a direction word is one only where FROM or an operand follows it):
+ * trim(both), trim(leading || 'x'), trim(trailing), in a SELECT list and a WHERE, each its column's trimmed value as main's
+ * binary answers (spaces off both ends); a view over trim(both) and trim(leading || 'x') re-bound at a reopen and at a full
+ * replay, its answers kept, VERIFY and the auditor taking the copy ---- */
+static void t_pgsyn_trim_names(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_db *db = open_fresh(dir);
+    CHECK(db);
+    if (!db) return;
+    TAKEN("CREATE TABLE tw (id INT64 PRIMARY KEY, both TEXT, leading TEXT, trailing TEXT)");
+    TAKEN("INSERT INTO tw VALUES (1, '  q  ', ' l ', '  t'), (2, 'r', 'm', 'u  '), (3, NULL, NULL, NULL)");
+    static const char *const sel = "SELECT id, trim(both) AS b, trim(leading || 'x') AS l, trim(trailing) AS t FROM tw ORDER BY id";
+    static const char *const want = "id,b,l,t\n1,\"q\",\"l x\",\"t\"\n2,\"r\",\"mx\",\"u\"\n3,,,\n";
+    EXPECT(sel, want);
+    EXPECT("SELECT id FROM tw WHERE trim(both) = 'q' OR trim(trailing) = 'u' ORDER BY id", "id\n1\n2\n");
+    EXPECT("SELECT id FROM tw WHERE trim(leading || 'x') = 'mx'", "id\n2\n");
+    TAKEN("CREATE VIEW vw AS SELECT id, trim(both) AS b, trim(leading || 'x') AS l, trim(trailing) AS t FROM tw");
+    EXPECT("SELECT id, b, l, t FROM vw ORDER BY id", want);
+    SOFT(verify_db(db) == 0);
+    done(db);
+    for (int full = 0; full < 2; full++) { /* the view's text re-bound by the open, then by a full replay */
+        db = open_at(dir, full == 1);
+        CHECK(db);
+        if (!db) return;
+        EXPECT("SELECT id, b, l, t FROM vw ORDER BY id", want);
+        EXPECT(sel, want);
+        SOFT(verify_db(db) == 0);
+        done(db);
+    }
+    CHECK(audit_ok(dir));
+}
+
+/* ---- D42 #6 (the coordinator's 16:5x review): every stored text's door refuses each new form by name: a view's query, a
+ * CHECK (CREATE TABLE's and ALTER TABLE ... ADD CHECK's) and a generated column, each holding a & b,
+ * TRIM(LEADING 'x' FROM s), ltrim(s, 'x') and pg_get_indexdef(...); nothing made ---- */
+static void t_pgsyn_stored_forms(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_db *db = open_fresh(dir);
+    CHECK(db);
+    if (!db) return;
+    TAKEN("CREATE TABLE t2 (a INT64 PRIMARY KEY, b INT64, s TEXT)");
+    static const struct {
+        const char *f, *type, *form;
+    } k[] = {{"a & b", "INT64", "& operator"},
+             {"TRIM(LEADING 'x' FROM s)", "TEXT", "TRIM(... FROM ...)"},
+             {"ltrim(s, 'x')", "TEXT", "TRIM(... FROM ...)"},
+             {"pg_get_indexdef(a)", "TEXT", "pg_get_indexdef(...) call"}};
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
+        char q[400], w[200];
+        snprintf(q, sizeof q, "CREATE VIEW vf%zu AS SELECT a, %s AS x FROM t2", i, k[i].f);
+        snprintf(w, sizeof w, "a view's query holds no %s", k[i].form);
+        REFUSED(q, IMDB_ERR_UNSUPPORTED, w);
+        snprintf(q, sizeof q, "CREATE VIEW vf%zu AS SELECT a FROM t2 WHERE %s IS NOT NULL", i, k[i].f);
+        REFUSED(q, IMDB_ERR_UNSUPPORTED, w);
+        snprintf(w, sizeof w, "a CHECK's or a generated column's text holds no %s", k[i].form);
+        snprintf(q, sizeof q, "CREATE TABLE cf%zu (a INT64 PRIMARY KEY, b INT64, s TEXT, CHECK (%s IS NOT NULL))", i, k[i].f);
+        REFUSED(q, IMDB_ERR_UNSUPPORTED, w);
+        snprintf(q, sizeof q, "ALTER TABLE t2 ADD CHECK (%s IS NOT NULL)", k[i].f);
+        REFUSED(q, IMDB_ERR_UNSUPPORTED, w);
+        snprintf(q, sizeof q, "CREATE TABLE gf%zu (a INT64 PRIMARY KEY, b INT64, s TEXT, g %s GENERATED ALWAYS AS (%s) STORED)", i,
+                 k[i].type, k[i].f);
+        REFUSED(q, IMDB_ERR_UNSUPPORTED, w);
+        char n[3][16];
+        snprintf(n[0], sizeof n[0], "vf%zu", i);
+        snprintf(n[1], sizeof n[1], "cf%zu", i);
+        snprintf(n[2], sizeof n[2], "gf%zu", i);
+        CHECK(!imdb_view_by_name(db, n[0]) && !imdb_table_by_name(db, n[1]) && !imdb_table_by_name(db, n[2]));
+    }
+    const imdb_table *t2 = imdb_table_by_name(db, "t2");
+    CHECK(t2 && t2->hist.nchk == 0); /* no CHECK added */
+    SOFT(verify_db(db) == 0);
+    done(db);
+    CHECK(audit_ok(dir));
+}
+
+/* ---- psql4 (psql 14's \d: c.relname OPERATOR(pg_catalog.~) '^(t)$' COLLATE pg_catalog.default): the qualified operator
+ * form, PostgreSQL's (its schema pg_catalog or none; ~'s family alone here, at ~'s level: a || b OPERATOR(pg_catalog.~) c is
+ * (a || b) ~ c), and COLLATE "default", "C", "POSIX" (imagedb's one collation, C's: each the value itself), every other
+ * operator in the form, schema or collation refused by name ---- */
+static void t_pgsyn_psql_forms(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_db *db = open_fresh(dir);
+    CHECK(db);
+    if (!db) return;
+    TAKEN("CREATE TABLE tp (id INT64 PRIMARY KEY, s TEXT)");
+    TAKEN("INSERT INTO tp VALUES (1, 'c1'), (2, 'c12'), (3, 'C1'), (4, NULL)");
+    EXPECT("SELECT id FROM tp WHERE s OPERATOR(pg_catalog.~) '^(c1)$' ORDER BY id", "id\n1\n");
+    EXPECT("SELECT id FROM tp WHERE s OPERATOR(~) '^c1' ORDER BY id", "id\n1\n2\n");
+    EXPECT("SELECT id FROM tp WHERE s OPERATOR(pg_catalog.~*) '^(c1)$' ORDER BY id", "id\n1\n3\n");
+    EXPECT("SELECT id FROM tp WHERE s OPERATOR(pg_catalog.!~) '^c1' ORDER BY id", "id\n3\n");
+    EXPECT("SELECT id FROM tp WHERE s OPERATOR(pg_catalog.!~*) '^c1' ORDER BY id", "id\n");
+    EXPECT("SELECT id FROM tp WHERE s OPERATOR(pg_catalog.~) '^(c1)$' COLLATE pg_catalog.default ORDER BY id", "id\n1\n");
+    EXPECT("SELECT id FROM tp WHERE s || 'x' OPERATOR(pg_catalog.~) '2x$' ORDER BY id", "id\n2\n"); /* (s || 'x') ~ '2x$' */
+    EXPECT("SELECT s COLLATE \"C\" AS a, s COLLATE \"POSIX\" AS b, s COLLATE pg_catalog.\"default\" AS c FROM tp WHERE id = 1",
+           "a,b,c\n\"c1\",\"c1\",\"c1\"\n");
+    EXPECT("SELECT id FROM tp WHERE s COLLATE \"default\" < 'c2' ORDER BY s", "id\n3\n1\n2\n"); /* (bytes: C1 c1 c12) */
+    REFUSED("SELECT id FROM tp WHERE s OPERATOR(pg_catalog.=) 'c1'", IMDB_ERR_NOTFOUND, "the regular expression operators alone");
+    REFUSED("SELECT id FROM tp WHERE s OPERATOR(public.~) 'c1'", IMDB_ERR_NOTFOUND, "the regular expression operators alone");
+    REFUSED("SELECT s COLLATE \"en_US\" FROM tp", IMDB_ERR_NOTFOUND, "collation \"en_US\" for encoding \"UTF8\" does not exist");
+    REFUSED("SELECT s COLLATE pg_catalog.c FROM tp", IMDB_ERR_NOTFOUND, "collation \"c\" for encoding");
+    REFUSED("SELECT id COLLATE \"C\" FROM tp", IMDB_ERR_INVALID, "collations are not supported by type");
+    done(db);
+}
+
+/* ---- psql4: on a format-1 copy, columns and aliases named operator and collate stay names wherever format 1 read them so
+ * (each form above is one only where its whole shape follows: OPERATOR ( ... ), COLLATE "x" or COLLATE pg_catalog.x): a
+ * SELECT list, a bare alias, a WHERE, a view over them re-bound at a reopen and at a full replay, VERIFY and the auditor
+ * taking the copy ---- */
+static void t_pgsyn_psql_names(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_db *db = open_fresh(dir);
+    CHECK(db);
+    if (!db) return;
+    TAKEN("CREATE TABLE fo (id INT64 PRIMARY KEY, operator INT64, collate TEXT)");
+    TAKEN("INSERT INTO fo VALUES (1, 10, 'a'), (2, 20, 'b')");
+    static const char *const sel = "SELECT id, operator, collate FROM fo ORDER BY id";
+    static const char *const want = "id,operator,collate\n1,10,\"a\"\n2,20,\"b\"\n";
+    EXPECT(sel, want);
+    EXPECT("SELECT id operator, collate collate FROM fo WHERE operator = 20", "operator,collate\n2,\"b\"\n");
+    EXPECT("SELECT f.operator + 1 AS o FROM fo AS f WHERE f.collate = 'a' AND operator < 15", "o\n11\n");
+    EXPECT("SELECT operator FROM fo AS collate WHERE collate.id = 1", "operator\n10\n");
+    /* (the coordinator's 18:5x) each word an alias: bare and with AS, of a column of another name and of its own */
+    static const char *const sel2 = "SELECT id collate, id AS operator, operator AS collate2, collate AS operator2 FROM fo ORDER BY id";
+    static const char *const want2 = "collate,operator,collate2,operator2\n1,1,10,\"a\"\n2,2,20,\"b\"\n";
+    EXPECT(sel2, want2);
+    EXPECT("SELECT operator collate FROM fo WHERE id = 2", "collate\n20\n");
+    EXPECT("SELECT collate operator FROM fo WHERE id = 1", "operator\n\"a\"\n");
+    TAKEN("CREATE VIEW vo AS SELECT id, operator, collate FROM fo");
+    /* the aliases with AS in one view, bare in another (a refusal of either by a binder points at its form) */
+    TAKEN("CREATE VIEW vo2 AS SELECT id AS collate, id AS operator, operator AS collate2, collate AS operator2 FROM fo");
+    TAKEN("CREATE VIEW vo3 AS SELECT id collate, id operator, operator collate2, collate operator2 FROM fo");
+    static const char *const sel3 = "SELECT collate, operator, collate2, operator2 FROM vo2 ORDER BY collate";
+    static const char *const sel4 = "SELECT collate, operator, collate2, operator2 FROM vo3 ORDER BY collate";
+    EXPECT("SELECT id, operator, collate FROM vo ORDER BY id", want);
+    EXPECT(sel3, want2);
+    EXPECT(sel4, want2);
+    SOFT(verify_db(db) == 0);
+    done(db);
+    for (int full = 0; full < 2; full++) { /* the views' texts re-bound by the open, then by a full replay */
+        db = open_at(dir, full == 1);
+        CHECK(db);
+        if (!db) return;
+        EXPECT("SELECT id, operator, collate FROM vo ORDER BY id", want);
+        EXPECT(sel3, want2);
+        EXPECT(sel4, want2);
+        EXPECT(sel, want);
+        EXPECT(sel2, want2);
+        SOFT(verify_db(db) == 0);
+        done(db);
+    }
+    CHECK(audit_ok(dir));
+}
+
+/* ---- psql4: every stored text's door refuses each new form by name: a view's query, a CHECK (CREATE TABLE's and ALTER
+ * TABLE ... ADD CHECK's) and a generated column, each holding OPERATOR(pg_catalog.~), COLLATE, a catalog function
+ * (pg_table_is_visible, format_type, pg_get_constraintdef, pg_relation_is_publishable) or x::regclass::text (a :: cast
+ * first); nothing made ---- */
+static void t_pgsyn_psql_stored(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_db *db = open_fresh(dir);
+    CHECK(db);
+    if (!db) return;
+    TAKEN("CREATE TABLE t2 (a INT64 PRIMARY KEY, b INT64, s TEXT)");
+    static const struct {
+        const char *f, *type, *form;
+    } k[] = {{"s OPERATOR(pg_catalog.~) 'x'", "BOOL", "OPERATOR(...) operator"},
+             {"s COLLATE \"C\"", "TEXT", "COLLATE"},
+             {"pg_table_is_visible(a)", "BOOL", "pg_table_is_visible, pg_relation_is_publishable, format_type"},
+             {"format_type(a, -1)", "TEXT", "pg_table_is_visible, pg_relation_is_publishable, format_type"},
+             {"pg_get_constraintdef(a)", "TEXT", "pg_table_is_visible, pg_relation_is_publishable, format_type"},
+             {"pg_relation_is_publishable(a)", "BOOL", "pg_table_is_visible, pg_relation_is_publishable, format_type"},
+             {"a::regclass::text", "TEXT", ":: cast"},
+             {"a::pg_catalog.int8", "INT64", ":: cast"}}; /* (arrays5: a qualified type name, read by :: alone) */
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
+        char q[400], w[200];
+        snprintf(q, sizeof q, "CREATE VIEW vf%zu AS SELECT a, %s AS x FROM t2", i, k[i].f);
+        snprintf(w, sizeof w, "a view's query holds no %s", k[i].form);
+        REFUSED(q, IMDB_ERR_UNSUPPORTED, w);
+        snprintf(q, sizeof q, "CREATE VIEW vf%zu AS SELECT a FROM t2 WHERE %s IS NOT NULL", i, k[i].f);
+        REFUSED(q, IMDB_ERR_UNSUPPORTED, w);
+        snprintf(w, sizeof w, "a CHECK's or a generated column's text holds no %s", k[i].form);
+        snprintf(q, sizeof q, "CREATE TABLE cf%zu (a INT64 PRIMARY KEY, b INT64, s TEXT, CHECK (%s IS NOT NULL))", i, k[i].f);
+        REFUSED(q, IMDB_ERR_UNSUPPORTED, w);
+        snprintf(q, sizeof q, "ALTER TABLE t2 ADD CHECK (%s IS NOT NULL)", k[i].f);
+        REFUSED(q, IMDB_ERR_UNSUPPORTED, w);
+        snprintf(q, sizeof q, "CREATE TABLE gf%zu (a INT64 PRIMARY KEY, b INT64, s TEXT, g %s GENERATED ALWAYS AS (%s) STORED)", i,
+                 k[i].type, k[i].f);
+        REFUSED(q, IMDB_ERR_UNSUPPORTED, w);
+        char n[3][16];
+        snprintf(n[0], sizeof n[0], "vf%zu", i);
+        snprintf(n[1], sizeof n[1], "cf%zu", i);
+        snprintf(n[2], sizeof n[2], "gf%zu", i);
+        CHECK(!imdb_view_by_name(db, n[0]) && !imdb_table_by_name(db, n[1]) && !imdb_table_by_name(db, n[2]));
+    }
+    /* (arrays5) ::pg_catalog.type is read by the :: cast alone (sql_parse.c postfix's qcat); CAST(... AS pg_catalog.int8)
+     * stays refused as before (CAST's and the column definitions' type reader, col_type, takes no schema: a syntax error at
+     * its dot), so no stored text, which holds no ::, ever holds a qualified type name the auditor cannot read */
+    SOFT(run("SELECT CAST(a AS pg_catalog.int8) FROM t2") != 0);
+    SOFT(run("CREATE VIEW vq AS SELECT CAST(a AS pg_catalog.int8) AS x FROM t2") != 0 && !imdb_view_by_name(db, "vq"));
+    SOFT(run("ALTER TABLE t2 ADD CHECK (CAST(a AS pg_catalog.int8) > 0)") != 0);
+    SOFT(run("CREATE TABLE tq (a pg_catalog.int8 PRIMARY KEY)") != 0 && !imdb_table_by_name(db, "tq"));
+    EXPECT("SELECT a::pg_catalog.int8 AS x, s::pg_catalog.text AS y FROM t2", "x,y\n"); /* (taken in a statement) */
+    const imdb_table *t2 = imdb_table_by_name(db, "t2");
+    CHECK(t2 && t2->hist.nchk == 0); /* no CHECK added */
+    SOFT(verify_db(db) == 0);
+    done(db);
+    CHECK(audit_ok(dir));
+}
+
 const test_case pgsyn_tests[] = {
     {"pgsyn_cast_values", t_pgsyn_cast_values},
     {"pgsyn_cast_names", t_pgsyn_cast_names},
@@ -1610,5 +1926,10 @@ const test_case pgsyn_tests[] = {
     {"pgsyn_schemas", t_pgsyn_schemas},
     {"pgsyn_pgjdbc", t_pgsyn_pgjdbc},
     {"pgsyn_pgjdbc_fields", t_pgsyn_pgjdbc_fields},
+    {"pgsyn_bitand", t_pgsyn_bitand}, /* D42 #6 (arrays A4) */
+    {"pgsyn_trim", t_pgsyn_trim},     /* D42 #6 (pgjdbc's getIndexInfo) */
+    {"pgsyn_trim_names", t_pgsyn_trim_names}, {"pgsyn_stored_forms", t_pgsyn_stored_forms}, /* (the coordinator's 16:5x) */
+    {"pgsyn_psql_forms", t_pgsyn_psql_forms}, {"pgsyn_psql_names", t_pgsyn_psql_names}, /* psql4 */
+    {"pgsyn_psql_stored", t_pgsyn_psql_stored},
 };
 const size_t pgsyn_ntests = sizeof pgsyn_tests / sizeof *pgsyn_tests;

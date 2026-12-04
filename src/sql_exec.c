@@ -223,6 +223,43 @@ static int res_labels(imdb_result *r, const imdb_db *db, imdb_err *e)
     return IMDB_OK;
 }
 
+/* D42 #6 (catalog arrays, stage 1; the coordinator's 17:3x (a), (b)): a result a statement hands out (a run's, a describe's,
+ * COPY's query's) holds no catalog array (int2vector, smallint[]), so none reaches the C API's result, the CLI, the wire
+ * (conv.c), the PostgreSQL front end or a driver: under SELECT * each is left out (PostgreSQL's * shows them; P3's
+ * SELECT * FROM pg_index and pg_constraint answer as before), a column naming or computing one is refused by name.
+ * Inside a statement they flow (a derived table's, a CTE's rows). A star with nothing but arrays is the refusal too
+ * (no result of no column) */
+static int res_arrays(const sql_stmt *st, imdb_result *r, imdb_err *e)
+{
+    uint16_t nc = r->ncols, kt = 0;
+    bool keep[IMDB_MAX_COLS + 4];
+    if (nc > IMDB_MAX_COLS + 4) return IMDB_OK; /* (never: a result's columns fit its arrays) */
+    for (uint16_t c = 0; c < nc; c++) kt += (keep[c] = r->ctype[c] != IMDB_T_I2ARRAY);
+    if (kt == nc) return IMDB_OK;
+    for (uint16_t c = 0; c < nc; c++)
+        if (!keep[c] && (!st || !st->star || !kt))
+            return imdb_fail_c(e, IMDB_ERR_UNSUPPORTED, IMDB_COND_DATATYPE_MISMATCH, "result column %s is a %s: its text is a "
+                               "later step (read its elements: a[i])", r->names[c], imdb_type_name(r->ctype[c]));
+    for (uint64_t i = 0; i < r->nrows; i++) { /* each row's kept cells moved down (a destination never past its source) */
+        uint16_t o = 0;
+        for (uint16_t c = 0; c < nc; c++)
+            if (keep[c]) r->cells[i * kt + o++] = r->cells[i * nc + c];
+    }
+    uint16_t o = 0;
+    for (uint16_t c = 0; c < nc; c++) {
+        if (!keep[c]) continue;
+        if (o != c) {
+            memcpy(r->names[o], r->names[c], sizeof r->names[o]);
+            r->ctype[o] = r->ctype[c], r->cscale[o] = r->cscale[c], r->ceid[o] = r->ceid[c], r->corel[o] = r->corel[c];
+            r->catt[o] = r->catt[c], r->cprec[o] = r->cprec[c], r->cwide[o] = r->cwide[c], r->clab[o] = r->clab[c];
+            r->clab[c] = NULL; /* (an array's is none: moved, never twice owned) */
+        }
+        o++;
+    }
+    r->ncols = kt;
+    return IMDB_OK;
+}
+
 static void res_name(imdb_result *r, uint16_t i, const char *n) { snprintf(r->names[i], sizeof r->names[i], "%s", n); }
 
 /* E4: the builders above, for sql_info.c's catalog views */
@@ -859,6 +896,14 @@ static int iv_unsupported(imdb_err *e, const char *what)
     return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "%s over an INTERVAL is not in imagedb yet", what);
 }
 
+/* D42 #6 (catalog arrays, stage 1): what no catalog array (int2vector, smallint[]) takes, by name: it is read by a
+ * subscript (a[i]) and IS NULL alone */
+static int arr_unsupported(imdb_err *e, const char *what)
+{
+    return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "%s over a catalog array (int2vector, smallint[]) is not in imagedb: read its "
+                                              "elements (a[i])", what);
+}
+
 /* F3e: a DECIMAL value in column c's form (codec.h imdb_dec_wide): a value past 18 digits never cut into a narrow
  * column's form, refused there (an API parameter, a row set's cell); a write's precision is imdb_value_check's */
 static int dec_form(const imdb_column *c, imdb_value *v, imdb_err *e)
@@ -935,6 +980,9 @@ static size_t num_text(const imdb_value *v, char out[IMDB_MAX_NUMERIC + 4])
 static int param_as_literal(const imdb_value *pv, unsigned n, const imdb_column *c, bool compare, imdb_value *out,
                             imdb_err *e)
 {
+    if (pv->type == IMDB_T_I2ARRAY) /* D42 #6: by name (a catalog array is no parameter's type) */
+        return imdb_fail_c(e, IMDB_ERR_UNSUPPORTED, IMDB_COND_DATATYPE_MISMATCH, "parameter $%u: a %s is no parameter's type", n,
+                           imdb_type_name(pv->type));
     if (!param_value_ok(pv)) /* a caller's bytes: checked before anything here reads them (a scale indexes a table) */
         return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: not a value of a column type", n);
     if (pv->null) {
@@ -1043,6 +1091,8 @@ static int char_lit(xctx *x, const imdb_column *c, const uint8_t *s, uint32_t le
     return IMDB_OK;
 }
 
+static int oid_digits(const char *s, size_t n, int64_t *v, imdb_err *e); /* psql4 */
+
 static int bind_lit(xctx *x, const sql_lit *l, const imdb_column *c, bool compare, imdb_value *out, imdb_err *e)
 {
     memset(out, 0, sizeof *out);
@@ -1104,6 +1154,10 @@ static int bind_lit(xctx *x, const sql_lit *l, const imdb_column *c, bool compar
         }
         switch (c->type) {
         case IMDB_T_INT64:
+            if (l->kind == LIT_STR && compare && (c->flags & IMDB_COL_PGOID)) { /* psql4: c.oid = '16394' (oid_lit's rule) */
+                if (oid_digits(txt, tl, &out->i, e)) return e->code;
+                break;
+            }
             if (l->kind != LIT_INT) return imdb_fail_c(e, IMDB_ERR_INVALID, l->kind == LIT_STR ? IMDB_COND_INVALID_TEXT : IMDB_COND_DATATYPE_MISMATCH, "column %s expects an integer", c->name);
             if (imdb_parse_int64(txt, tl, &out->i, e)) return e->code;
             break;
@@ -1514,6 +1568,49 @@ static int ts_lit(xctx *x, const sql_stmt *st, uint16_t k, uint8_t t, uint16_t e
     return IMDB_OK;
 }
 
+/* psql4: an OID's text as PostgreSQL's oidin reads the clients' (psql's c.oid = '16394'): canonical digits alone, 1 to 10,
+ * no sign, blank or leading zero, at most 4294967295; anything else refused (22P02's words, never the text: a row value's
+ * rule holds for literals' errors too) */
+static int oid_digits(const char *s, size_t n, int64_t *v, imdb_err *e)
+{
+    bool ok = n >= 1 && n <= 10 && !(n > 1 && s[0] == '0');
+    uint64_t r = 0;
+    for (size_t i = 0; ok && i < n; i++) {
+        ok = s[i] >= '0' && s[i] <= '9';
+        r = r * 10 + (uint64_t)(s[i] - '0');
+    }
+    if (!ok || r > UINT32_MAX)
+        return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_INVALID_TEXT, "invalid input syntax for type oid: imagedb reads an "
+                           "OID's digits alone (0 to 4294967295)");
+    *v = (int64_t)r;
+    return IMDB_OK;
+}
+
+/* psql4: string literal k's node made the OID its digits give, an INT64 constant */
+static int oid_lit_k(xctx *x, const sql_stmt *st, uint16_t k, imdb_err *e)
+{
+    const sql_expr *n = &st->ex[k];
+    int64_t v;
+    if (oid_digits(x->sql + n->lit.off, n->lit.len, &v, e)) return e->code;
+    imdb_xnode *b = &x->xn[k];
+    memset(&b->k, 0, sizeof b->k);
+    b->k.type = b->type = IMDB_T_INT64;
+    b->k.i = v;
+    b->scale = 0;
+    b->eid = 0;
+    return IMDB_OK;
+}
+
+/* psql4: a string literal k beside a catalog view's oid column col (xn pgoid: IMDB_COL_PGOID) is that OID, as PostgreSQL
+ * reads an unknown-typed literal beside an oid; no stored text meets it (a catalog view is read by no view, CHECK or
+ * generated column), so format 1's binders never do */
+static int oid_lit(xctx *x, const sql_stmt *st, uint16_t col, uint16_t k, imdb_err *e)
+{
+    const sql_expr *n = &st->ex[k];
+    if (!x->xn[col].pgoid || n->op != EX_LIT || n->lit.kind != LIT_STR) return IMDB_OK;
+    return oid_lit_k(x, st, k, e);
+}
+
 /* a type a string literal beside it takes (F3b: DATE and TIME too); a value of one compares only with its own type */
 static bool is_ts(uint8_t t)
 {
@@ -1639,6 +1736,9 @@ static int xbind_s1(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
         const imdb_xnode *a = &x->xn[n->l];
         bool num = a->type == IMDB_T_INT64 || a->type == IMDB_T_DECIMAL || a->type == IMDB_T_FLOAT64;
         bool to_num = n->ctype == IMDB_T_INT64 || n->ctype == IMDB_T_DECIMAL || n->ctype == IMDB_T_FLOAT64;
+        if (a->type == IMDB_T_I2ARRAY) /* D42 #6: PostgreSQL's '1 2'::text a later step: its elements are read (a[i]) */
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "CAST of a %s to %s: a later step (read its elements: a[i])",
+                             imdb_type_name(a->type), imdb_type_name(n->ctype));
         uint16_t teid = 0;
         if (n->ctype == IMDB_T_ENUM) { /* F3g: the type a name says at the read point; from a TEXT (its label), itself, NULL */
             if (enum_named(x, st, n->col, &teid, e)) return e->code;
@@ -1715,6 +1815,9 @@ static int xbind_s1(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
     if (n->fn == FN_CONCAT && nv == 2) /* F3d: a string literal beside a BYTEA is one (PostgreSQL's unknown literal) */
         for (unsigned i = 0; i < 2; i++)
             if (x->xn[v[1 - i]].type == IMDB_T_BYTEA && ts_lit(x, st, v[i], IMDB_T_BYTEA, 0, e)) return e->code;
+    if (nv >= 1 && n->fn >= FN_PG_TABLE_IS_VISIBLE && n->fn <= FN_PG_GET_CONSTRAINTDEF && /* psql4: an OID's argument */
+        st->ex[v[0]].op == EX_LIT && st->ex[v[0]].lit.kind == LIT_STR && oid_lit_k(x, st, v[0], e))
+        return e->code; /* (pg_relation_is_publishable('16394'): PostgreSQL's regclass of its digits) */
     for (unsigned i = 0; i < nv; i++) {
         ta[i] = x->xn[v[i]].type;
         sa[i] = x->xn[v[i]].scale;
@@ -1997,6 +2100,7 @@ static int bind_outer(xctx *x, const xscope *sc, uint16_t k, imdb_err *e)
     b->eid = os->s->cols[c].type == IMDB_T_CHAR ? os->s->cols[c].vlen : os->s->cols[c].eid; /* F3g; format 2: a CHAR's n */
     if (os->s->cols[c].type == IMDB_T_TEXT) /* format 2: a VARCHAR's width 1 (ts_lit: beside a CHAR a CHAR, as its own column is); a TEXT's alone */
         b->width = os->s->cols[c].vlen && x->db && x->db->log_format >= 2 ? 1 : 0;
+    b->pgoid = os->s->cols[c].type == IMDB_T_INT64 && (os->s->cols[c].flags & IMDB_COL_PGOID); /* psql4 */
     if (x->upv) imdb_x_from_value(&x->upv[c], &b->k);
     else if (!x->probe) /* P2 S11: a run for no row is an uncorrelated one's, whose bind-only pass read nothing around */
         return imdb_fail(e, IMDB_ERR_STATE, "a nested SELECT read a column around it in a run for no row");
@@ -2127,6 +2231,7 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
         b->width = cd->type == IMDB_T_INT64 ? cd->precision
                    : cd->type == IMDB_T_TEXT && cd->vlen && x->db && x->db->log_format >= 2 ? 1 : 0; /* N2a; format 2 (a format-2 copy's alone): 1 a VARCHAR
                                                                                              * column's (ts_lit: beside a CHAR, one) */
+        b->pgoid = cd->type == IMDB_T_INT64 && (cd->flags & IMDB_COL_PGOID); /* psql4 */
         return IMDB_OK;
     }
     case EX_AGG: {
@@ -2142,6 +2247,8 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
             const imdb_xnode *a = &x->xn[n->l];
             bool num = a->type == IMDB_T_INT64 || a->type == IMDB_T_DECIMAL || a->type == IMDB_T_FLOAT64;
             if (n->dist && a->type == IMDB_T_INTERVAL) return iv_unsupported(e, "an aggregate's DISTINCT"); /* F3f */
+            if (a->type == IMDB_T_I2ARRAY && n->agg != AGG_COUNT) /* D42 #6: COUNT counts one; MIN and MAX would compare */
+                return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "%s of a %s: an aggregate reads its elements (a[i])", n->agg == AGG_MIN ? "MIN" : n->agg == AGG_MAX ? "MAX" : n->agg == AGG_SUM ? "SUM" : "AVG", imdb_type_name(a->type));
             if ((n->agg == AGG_SUM || n->agg == AGG_AVG) && !num && !(n->agg == AGG_SUM && a->type == IMDB_T_INTERVAL)) /* F3f */
                 return imdb_fail(e, IMDB_ERR_INVALID, n->agg == AGG_SUM ? "SUM needs an INT64, DECIMAL, FLOAT64 or INTERVAL value"
                                                                       : "AVG needs an INT64, DECIMAL or FLOAT64 value");
@@ -2197,6 +2304,7 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
                 if (xbind_v(x, sc, a, e)) return e->code;
                 uint16_t nd = x->npdecl;
                 x->npdecl = 0; /* format 2: beside a CHAR, IN's $n a CHAR whatever its PREPARE declares (PostgreSQL 14's) */
+                if (oid_lit(x, sc->st, n->l, a, e)) return e->code; /* psql4: IN ('16394', ...) beside an oid column */
                 int rl = is_ts(x->xn[n->l].type) && ts_lit(x, sc->st, a, x->xn[n->l].type, x->xn[n->l].eid, e);
                 x->npdecl = nd;
                 if (rl) return e->code;
@@ -2236,6 +2344,7 @@ static int xbind_node(xctx *x, xscope *sc, uint16_t k, imdb_err *e)
             if (xbind(x, sc, ops[i], e)) return e->code;
             /* a string literal against a TIMESTAMP is a timestamp, as against a TIMESTAMP column in today's form
              * (ts >= '2026-01-01' OR k): read as one, never compared as text */
+            if (oid_lit(x, sc->st, n->l, ops[i], e) || oid_lit(x, sc->st, ops[i], n->l, e)) return e->code; /* psql4 */
             if (is_ts(x->xn[n->l].type) && ts_lit(x, sc->st, ops[i], x->xn[n->l].type, x->xn[n->l].eid, e)) return e->code;
             if (is_ts(x->xn[ops[i]].type) && ts_lit(x, sc->st, n->l, x->xn[ops[i]].type, x->xn[ops[i]].eid, e)) return e->code;
             dparam_pair(x, n->l, ops[i]); /* N2a: a describe's $n takes the other operand's type */
@@ -2489,6 +2598,8 @@ static int bind_pred(xctx *x, const sql_cmp *c, int col, bool post, qspec *q, im
         }
         return IMDB_OK;
     }
+    if (cd->type == IMDB_T_I2ARRAY) /* D42 #6: a catalog array compares with nothing (IS NULL above alone) */
+        return arr_unsupported(e, "a comparison");
     if (lit_null(x, &c->a) || (c->op == CMP_BETWEEN && lit_null(x, &c->b))) /* N1b: a NULL parameter as a literal NULL */
         return imdb_fail(e, IMDB_ERR_INVALID, "a comparison with NULL is never true; use IS NULL or IS NOT NULL");
     if (char_text_param(x, c, cd))
@@ -3572,6 +3683,7 @@ static int run_nested(xctx *x, const sql_stmt *in, imdb_result *r, uint8_t mode,
     s.env.now_us = x->env.now_us; /* F2a: the statement around it's clock value; a probe reads none */
     s.env.has_now = x->env.has_now && !s.probe;
     s.env.seqfn = s.probe ? NULL : x->env.seqfn; /* F2a-2: a bind-only pass calls no sequence */
+    s.env.catfn = s.probe ? NULL : x->env.catfn; /* D42 #6 (arrays A5): a bind-only pass reads no catalog this way */
     s.noxc = x->noxc;
     s.env.zone_get = s.probe ? NULL : xenv_zone;
     s.env.edb = x->env.edb; /* F3g */
@@ -5652,6 +5764,25 @@ static int iv_items_ok(const xctx *x, const sql_stmt *st, const sink *k, const i
         else if (st->items[i].agg != AGG_COUNT_STAR && st->items[i].agg != AGG_COUNT && k && k->item_col[i] >= 0)
             ty = s->cols[k->item_col[i]].type;
         if (ty == IMDB_T_INTERVAL) return iv_unsupported(e, win ? "a window's PARTITION BY or ORDER BY" : "SELECT DISTINCT");
+        if (ty == IMDB_T_I2ARRAY && win) return arr_unsupported(e, "a window's PARTITION BY or ORDER BY"); /* D42 #6 (DISTINCT
+                                                                    * takes one: equal arrays are equal bytes, one encoding) */
+    }
+    return IMDB_OK;
+}
+
+/* D42 #6 (catalog arrays, stage 1): ORDER BY's keys naming an item by its place (or alias: the parser's place): that item's
+ * type as iv_items_ok reads it; a catalog array's refused by name (a key the order would compare). A tree key's own type
+ * is bind_order's */
+static int arr_order_ok(const xctx *x, const sql_stmt *st, const sink *k, const imdb_schema *s, imdb_err *e)
+{
+    for (uint8_t o = 0; o < st->norder; o++) {
+        if (!st->ord_pos[o]) continue;
+        uint16_t i = (uint16_t)(st->ord_pos[o] - 1);
+        uint8_t ty = 0;
+        if (st->star) ty = i < s->ncols ? s->cols[i].type : 0;
+        else if (i < st->nitems && st->items[i].expr) ty = x->xn[st->items[i].expr].type;
+        else if (i < st->nitems && st->items[i].agg == AGG_NONE && k && k->item_col[i] >= 0) ty = s->cols[k->item_col[i]].type;
+        if (ty == IMDB_T_I2ARRAY) return arr_unsupported(e, "ORDER BY");
     }
     return IMDB_OK;
 }
@@ -5679,6 +5810,7 @@ static int bind_order(xctx *x, const sql_stmt *st, sink *k, xscope *si, uint16_t
         if (st->distinct && !distinct_key(st, st->ord_ex[o]))
             return imdb_fail(e, IMDB_ERR_INVALID, "with DISTINCT, ORDER BY names select items: a position, or a column the list names");
         if (bind_item(x, k, si, st->ord_ex[o], false, any_agg, any_plain, e)) return e->code;
+        if (x->xn[st->ord_ex[o]].type == IMDB_T_I2ARRAY) return arr_unsupported(e, "ORDER BY"); /* D42 #6 */
     }
     return IMDB_OK;
 }
@@ -5707,6 +5839,7 @@ static int bind_keys(xctx *x, const sql_stmt *st, sink *k, const xscope *sc, xsc
         uint16_t g = st->group_ex[j];
         if (xbind(x, &sk, g, e)) return e->code;
         if (x->xn[g].type == IMDB_T_INTERVAL) return iv_unsupported(e, "GROUP BY"); /* F3f */
+        if (x->xn[g].type == IMDB_T_I2ARRAY) return arr_unsupported(e, "GROUP BY"); /* D42 #6 */
         if (!ex_reads(st, g))
             return imdb_fail(e, IMDB_ERR_INVALID,
                              "GROUP BY key %u reads no column (a constant makes one group; a number names no item here)", j + 1u);
@@ -5744,6 +5877,7 @@ static int plan_select(xctx *x, const sql_stmt *st, imdb_table *t, sink *k, imdb
         k->gcol = -1;
         if (st->group_col[0] && (k->gcol = one_col(st, t, st->group_qual, st->group_col, e)) < 0) return k->gcol;
         if (k->gcol >= 0 && t->s.cols[k->gcol].type == IMDB_T_INTERVAL) return iv_unsupported(e, "GROUP BY"); /* F3f */
+        if (k->gcol >= 0 && t->s.cols[k->gcol].type == IMDB_T_I2ARRAY) return arr_unsupported(e, "GROUP BY"); /* D42 #6 */
         if (st->star) return imdb_fail(e, IMDB_ERR_INVALID, "SELECT * cannot be grouped");
     }
     xscope sc = {.st = st, .s = &t->s, .t = t, .cols = true, .group_col = -1};
@@ -5776,13 +5910,15 @@ static int plan_select(xctx *x, const sql_stmt *st, imdb_table *t, sink *k, imdb
         } else {
             any_agg = true;
             uint8_t ct = t->s.cols[c].type;
+            if (ct == IMDB_T_I2ARRAY && it->agg != AGG_COUNT) /* D42 #6: MIN, MAX, SUM, AVG of a catalog array: none */
+                return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "an aggregate of a %s: it reads its elements (a[i])", imdb_type_name(ct));
             if (it->agg == AGG_SUM && ct != IMDB_T_INT64 && ct != IMDB_T_DECIMAL && ct != IMDB_T_FLOAT64 && ct != IMDB_T_INTERVAL)
                 return imdb_fail(e, IMDB_ERR_INVALID, "SUM needs an INT64, DECIMAL, FLOAT64 or INTERVAL column");
         }
     }
     if (bind_having(x, st, k, &si, &any_agg, &any_plain, e) ||
         bind_order(x, st, k, &si, st->star ? t->s.ncols : st->nitems, &any_agg, &any_plain, e) ||
-        iv_items_ok(x, st, k, &t->s, e)) /* F3f */
+        iv_items_ok(x, st, k, &t->s, e) || arr_order_ok(x, st, k, &t->s, e)) /* F3f; D42 #6 */
         return e->code;
     if (alloc_xa(x, k, &si, e)) return e->code;
     if (st->has_group) {
@@ -6066,12 +6202,32 @@ static bool pgonly_name(const sql_stmt *st, const sql_item *it, char *out, size_
 {
     const sql_expr *f = &st->ex[it->expr];
     if (f->op != EX_FN) return false;
+    if (f->fn == FN_SUBSCRIPT) { /* D42 #6: a[i] named by its column, PostgreSQL's (FigureColname of an indirection) */
+        const sql_expr *l = f->l ? &st->ex[f->l] : NULL, *a = l && l->op == EX_LIST && l->l ? &st->ex[l->l] : NULL;
+        if (!a || a->op != EX_COL) return false;
+        snprintf(out, n, "%s", a->col);
+        return true;
+    }
     const char *nm = f->fn == FN_CURRENT_SCHEMA     ? "current_schema"
                      : f->fn == FN_CURRENT_DATABASE ? "current_database"
                      : f->fn == FN_VERSION          ? "version"
                      : f->fn == FN_PG_GET_EXPR      ? "pg_get_expr"
                      : f->fn == FN_CURRENT_SCHEMAS  ? "current_schemas"
+                     : f->fn == FN_PG_GET_INDEXDEF  ? "pg_get_indexdef" /* D42 #6 (arrays A5) */
+                     : f->fn == FN_PG_TABLE_IS_VISIBLE ? "pg_table_is_visible" /* psql4 */
+                     : f->fn == FN_PG_RELATION_IS_PUBLISHABLE ? "pg_relation_is_publishable"
+                     : f->fn == FN_FORMAT_TYPE      ? "format_type"
+                     : f->fn == FN_PG_GET_CONSTRAINTDEF ? "pg_get_constraintdef"
                                                     : NULL;
+    if (f->fn == FN_REGCLASS_TEXT || f->fn == FN_REGTYPE_TEXT || f->fn == FN_COLLATE) {
+        /* psql4: PostgreSQL's FigureColname through a cast or a COLLATE: its operand's column name, else the cast's type
+         * (text) or none (?column?) */
+        imdb_xlist il;
+        imdb_xlist_start(&il, st, f->l);
+        uint16_t a = imdb_xlist_next(&il);
+        if (a && st->ex[a].op == EX_CAST && st->ex[a].oidk) a = st->ex[a].l; /* 'c1'::regclass's literal */
+        nm = a && st->ex[a].op == EX_COL ? st->ex[a].col : f->fn == FN_COLLATE ? "?column?" : "text";
+    }
     if (!nm) return false;
     snprintf(out, n, "%s", nm);
     return true;
@@ -7391,7 +7547,8 @@ static int guc_after_set(imdb_session *s, uint32_t m, bool local, bool txn, cons
 static int guc_reset(imdb_session *s, const sql_stmt *st, bool txn, const gset *g0, imdb_result *r, imdb_err *e)
 {
     static const char *const ro[] = {"server_version", "server_version_num", "server_encoding", "integer_datetimes",
-                                     "in_hot_standby", "max_identifier_length", "is_superuser"};
+                                     "in_hot_standby", "max_identifier_length", "is_superuser",
+                                     "max_index_keys"}; /* D42 #6 (arrays A1) */
     uint32_t m = st->set_reset == 3 ? (1u << G__N) - 1 : gset_groups(st->set_name); /* 3: RESET ALL */
     if (!m && strcmp(st->set_name, "client_encoding")) {
         for (size_t i = 0; i < sizeof ro / sizeof *ro; i++)
@@ -7468,7 +7625,11 @@ static int read_catalog(xctx *x, const sql_stmt *st, const char *name, imdb_tabl
     uint64_t snap, pend;
     if (snapshot_of(x, st, &snap, &pend, e)) return e->code;
     imdb_txn *tx = &x->ss->txn;
-    if ((!x->probe || x->dpar) && !st->has_asof && tx->open && tx->iso == IMDB_ISO_SERIALIZABLE && x->db->last_ddl > ser_snap(x, tx)) {
+    bool shapes = which != IMDB_INFO_PG_AM && which != IMDB_INFO_PG_SETTINGS && which < IMDB_INFO_PG_COLLATION;
+    /* D42 #6 (arrays A1, A2): neither reads the catalog's shapes (constants, the session's); psql4: its views neither
+     * (constants: pg_collation's rows, the others none) */
+    if (shapes && (!x->probe || x->dpar) && !st->has_asof && tx->open && tx->iso == IMDB_ISO_SERIALIZABLE &&
+        x->db->last_ddl > ser_snap(x, tx)) {
         x_doom(x, tx, "the catalog changed after this SERIALIZABLE transaction's snapshot");
         return imdb_fail(e, IMDB_ERR_CONFLICT, "the catalog changed after this SERIALIZABLE transaction's snapshot (%s); "
                          "retry the transaction", name);
@@ -7493,11 +7654,132 @@ static int read_catalog(xctx *x, const sql_stmt *st, const char *name, imdb_tabl
     imdb_result_init(&rs->r);
     o->vown[o->nvown++] = rs; /* o's xfree frees its result from here on */
     memcpy(rs->name, key, sizeof key);
-    if (imdb_info_build(x->db, which, snap, gate_role(x->ss), !x->probe, &rs->r, e) || rset_table(o, rs, e)) return e->code;
+    if (imdb_info_build(x->db, which, snap, gate_role(x->ss), x->ss, !x->probe, &rs->r, e) || rset_table(o, rs, e)) return e->code;
+    for (uint16_t c = 0; c < rs->t->s.ncols; c++) /* psql4: its oid columns (oid_lit: c.oid = '16394') */
+        if (imdb_info_oid_col(which, c)) rs->t->s.cols[c].flags |= IMDB_COL_PGOID;
     snprintf(rs->t->s.name, sizeof rs->t->s.name, "%s", name); /* its messages' name (the key's the row set's) */
     o->vis[o->nvis++] = rs;
     *out = rs->t;
     return catalog_seen(x, rs, e);
+}
+
+/* psql4: the session's search_path holds public (path_canon's list: "$user", public and pg_catalog alone, so its text holds
+ * the word public only as that element), where every relation of imagedb's lives: PostgreSQL's visibility of a relation
+ * by name, which pg_table_is_visible answers and a pretty definition's (pg_get_indexdef's, pg_get_constraintdef's) relation
+ * names follow (generate_relation_name: qualified when the path does not find it) */
+static bool path_public(const xctx *x)
+{
+    const char *path = x->ss->pas[PAS_PATH][0] ? x->ss->pas[PAS_PATH] : pas_def[PAS_PATH].dflt;
+    return strstr(path, "public") != NULL;
+}
+
+/* psql4: an OID relation name's visibility (pg_table_is_visible): public on the path, and not hidden by a pg_catalog
+ * relation of its name (PostgreSQL searches pg_catalog first unless the path names it after public: a table called pg_class
+ * is public.pg_class alone; imagedb's catalog views and PostgreSQL's bootstrap relations it knows are the ones that hide) */
+static bool rel_visible(const xctx *x, const char *name)
+{
+    if (!path_public(x)) return false;
+    char cv[IMDB_MAX_IDENT + 48];
+    snprintf(cv, sizeof cv, "pg_catalog.%s", name);
+    if (!imdb_pg_catalog_rel(name) && !imdb_info_find(cv)) return true;
+    const char *path = x->ss->pas[PAS_PATH][0] ? x->ss->pas[PAS_PATH] : pas_def[PAS_PATH].dflt;
+    const char *pc = strstr(path, "pg_catalog"), *pu = strstr(path, "public");
+    return pc && pu && pu < pc; /* pg_catalog named after public: public's first */
+}
+
+/* D42 #6 (arrays A5): the evaluator's catalog function (imdb_xenv.catfn): pg_get_indexdef(oid [, column, pretty]) at the
+ * read point the statement's catalog views take (snapshot_of: AS OF too), under their SERIALIZABLE rule (the indexes are
+ * the table's last shape's, as pg_index's); the table written public.t unless pretty and the session's search_path holds
+ * public (PostgreSQL's generate_relation_name: pretty qualifies a relation its path does not find). Its text into the
+ * statement's arena; NULL where the OID names no index there (PostgreSQL's). psql4: and pg_table_is_visible,
+ * pg_relation_is_publishable, pg_get_constraintdef, format_type, x::regclass::text and x::regtype::text, each so */
+static int xenv_catfn(void *ctx, uint8_t fn, const imdb_xval *a, uint8_t nargs, imdb_xval *out, imdb_err *e)
+{
+    xctx *x = ctx;
+    if ((fn != FN_PG_GET_INDEXDEF && (fn < FN_PG_TABLE_IS_VISIBLE || fn > FN_REGTYPE_TEXT)) || !x->st)
+        return imdb_fail(e, IMDB_ERR_STATE, "an unknown catalog function");
+    if (a[0].i < INT64_MIN || a[0].i > INT64_MAX) { /* (a SUM's wide INT64): no OID */
+        out->null = true;
+        return IMDB_OK;
+    }
+    uint64_t snap, pend;
+    if (snapshot_of(x, x->st, &snap, &pend, e)) return e->code;
+    imdb_txn *tx = &x->ss->txn;
+    if (!x->st->has_asof && tx->open && tx->iso == IMDB_ISO_SERIALIZABLE && x->db->last_ddl > ser_snap(x, tx)) {
+        x_doom(x, tx, "the catalog changed after this SERIALIZABLE transaction's snapshot");
+        return imdb_fail(e, IMDB_ERR_CONFLICT, "the catalog changed after this SERIALIZABLE transaction's snapshot "
+                                               "(%s); retry the transaction", fn == FN_PG_GET_INDEXDEF ? "pg_get_indexdef"
+                                               : fn == FN_REGCLASS_TEXT ? "::regclass" : fn == FN_REGTYPE_TEXT ? "::regtype"
+                                               : "a catalog function");
+    }
+    if (fn == FN_PG_TABLE_IS_VISIBLE || fn == FN_PG_RELATION_IS_PUBLISHABLE) { /* psql4: NULL for no relation (PostgreSQL's) */
+        char kind = 0, name[IMDB_MAX_IDENT + 32];
+        if (imdb_pg_rel_of(x->db, snap, (int64_t)a[0].i, &kind, name, e)) return e->code;
+        if (!kind) out->null = true;
+        /* PostgreSQL's is_publishable_class: a permanent table of a user's (every table of imagedb's), no other relation */
+        else out->i = fn == FN_PG_TABLE_IS_VISIBLE ? rel_visible(x, name) : kind == 'r';
+        return IMDB_OK;
+    }
+    bool pretty = fn == FN_PG_GET_INDEXDEF ? nargs == 3 && a[2].i : nargs == 2 && a[1].i;
+    bool qualify = !pretty || !path_public(x);
+    imdb_buf b;
+    imdb_buf_init(&b);
+    bool found = false;
+    int rc = IMDB_OK;
+    if (fn == FN_PG_GET_INDEXDEF) {
+        int64_t col = 0;
+        if (nargs == 3) col = a[1].i < INT64_MIN ? INT64_MIN : a[1].i > INT64_MAX ? INT64_MAX : (int64_t)a[1].i;
+        rc = imdb_pg_indexdef(x->db, snap, (int64_t)a[0].i, col, qualify, &b, &found, e);
+    } else if (fn == FN_PG_GET_CONSTRAINTDEF) { /* psql4: an FK's parent qualified as generate_relation_name does: when the
+                                                 * path does not find it, pretty or not (PostgreSQL's FK text) */
+        rc = imdb_pg_constraintdef(x->db, snap, (int64_t)a[0].i, !path_public(x), &b, &found, e);
+    } else if (fn == FN_FORMAT_TYPE) { /* psql4: "???" for an OID of no type (PostgreSQL's) */
+        int64_t tm = a[1].i < INT32_MIN ? INT32_MIN : a[1].i > INT32_MAX ? INT32_MAX : (int64_t)a[1].i;
+        rc = imdb_pg_format_type(x->db, snap, (int64_t)a[0].i, tm, !path_public(x), &b, &found, e);
+        if (!rc && !found) {
+            imdb_buf_put(&b, "???", 3);
+            found = true;
+            rc = imdb_buf_check(&b, e);
+        }
+    } else if (fn == FN_REGCLASS_TEXT) { /* psql4: regclassout: the name (quoted as quote_identifier does; public. when the
+                                          * path does not find it), the OID's digits for no relation (PostgreSQL's) */
+        char kind = 0, name[IMDB_MAX_IDENT + 32];
+        rc = imdb_pg_rel_of(x->db, snap, (int64_t)a[0].i, &kind, name, e);
+        const char *cat = !rc && !kind ? imdb_pg_catalog_rel_name((int64_t)a[0].i) : NULL;
+        if (!rc && kind) {
+            if (!rel_visible(x, name)) imdb_buf_put(&b, "public.", 7);
+            imdb_pg_quote_ident(&b, name);
+        } else if (cat) { /* a bootstrap relation's ('pg_class'::regclass::text: pg_class; pg_catalog is on every path) */
+            imdb_buf_put_str(&b, cat);
+        } else if (!rc) {
+            char d[24];
+            int dl = a[0].i ? snprintf(d, sizeof d, "%lld", (long long)a[0].i) : snprintf(d, sizeof d, "-"); /* OID 0: - */
+            imdb_buf_put(&b, d, (size_t)dl);
+        }
+        found = true;
+        if (!rc) rc = imdb_buf_check(&b, e);
+    } else { /* FN_REGTYPE_TEXT, psql4: regtypeout: format_type's spelling without a typmod; the digits for no type */
+        rc = imdb_pg_format_type(x->db, snap, (int64_t)a[0].i, INT64_MIN, !path_public(x), &b, &found, e); /* (no typmod given) */
+        if (!rc && !found) {
+            char d[24];
+            int dl = a[0].i ? snprintf(d, sizeof d, "%lld", (long long)a[0].i) : snprintf(d, sizeof d, "-"); /* OID 0: - */
+            imdb_buf_put(&b, d, (size_t)dl);
+            found = true;
+            rc = imdb_buf_check(&b, e);
+        }
+    }
+    if (!rc && !found) out->null = true;
+    if (!rc && found) {
+        uint8_t *p = imdb_xarena_alloc(x->env.arena, b.len, e); /* (a definition: well under IMDB_MAX_TEXT) */
+        if (!p) rc = e->code;
+        else {
+            if (b.len) memcpy(p, b.p, b.len);
+            out->s = p;
+            out->len = (uint32_t)b.len;
+        }
+    }
+    imdb_buf_free(&b);
+    return rc;
 }
 
 static int read_table(xctx *x, const sql_stmt *st, const char *name, imdb_table **out, imdb_err *e)
@@ -7564,13 +7846,21 @@ static int cmp_viewdep(const void *a, const void *b)
 }
 
 /* s100: the first front-end form a statement took (st->pgx), named as its refusal names it; NULL for none */
-static const char *pgx_form(uint8_t pgx)
+static const char *pgx_form(uint16_t pgx)
 {
-    return pgx & PGX_QUOTED ? "quoted identifier (\"x\")"
+    return pgx & PGX_OPERATOR ? "OPERATOR(...) operator" /* psql4: before ~'s own, which it holds */
+         : pgx & PGX_QUOTED ? "quoted identifier (\"x\")"
          : pgx & PGX_QCALL  ? "pg_catalog.f(...) call"
          : pgx & PGX_REGEX  ? "regular expression operator (~, ~*, !~, !~*)"
          : pgx & PGX_SCHEMAS ? "current_schemas(...) (= ANY or a subscript)"
          : pgx & PGX_SERIES ? "generate_series(...) in FROM" /* D42 #6 */
+         : pgx & PGX_BITAND ? "& operator" /* D42 #6 (arrays A4) */
+         : pgx & PGX_INDEXDEF ? "pg_get_indexdef(...) call" /* (arrays A5) */
+         : pgx & PGX_TRIM ? "TRIM(... FROM ...) or two-argument trim, ltrim or rtrim" /* (pgjdbc's getIndexInfo) */
+         : pgx & PGX_ARRAY ? "array subscript (a[i])" /* D42 #6 (catalog arrays, stage 1) */
+         : pgx & PGX_COLLATE ? "COLLATE"
+         : pgx & PGX_CATFN ? "pg_table_is_visible, pg_relation_is_publishable, format_type or pg_get_constraintdef "
+                             "call or x::regclass::text"
                             : NULL;
 }
 
@@ -10070,13 +10360,15 @@ static int plan_join_sink(xctx *x, const sql_stmt *st, jctx *j, sink *k, imdb_er
         } else {
             any_agg = true;
             uint8_t ct = j->ct->s.cols[cc].type;
+            if (ct == IMDB_T_I2ARRAY && it->agg != AGG_COUNT) /* D42 #6: MIN, MAX, SUM, AVG of a catalog array: none */
+                return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "an aggregate of a %s: it reads its elements (a[i])", imdb_type_name(ct));
             if (it->agg == AGG_SUM && ct != IMDB_T_INT64 && ct != IMDB_T_DECIMAL && ct != IMDB_T_FLOAT64 && ct != IMDB_T_INTERVAL)
                 return imdb_fail(e, IMDB_ERR_INVALID, "SUM needs an INT64, DECIMAL, FLOAT64 or INTERVAL column");
         }
     }
     if (bind_having(x, st, k, &si, &any_agg, &any_plain, e) ||
         bind_order(x, st, k, &si, st->star ? (uint16_t)(j->m[0] + j->m[1]) : st->nitems, &any_agg, &any_plain, e) ||
-        iv_items_ok(x, st, k, &j->ct->s, e)) /* F3f */
+        iv_items_ok(x, st, k, &j->ct->s, e) || arr_order_ok(x, st, k, &j->ct->s, e)) /* F3f; D42 #6 */
         return e->code;
     if (alloc_xa(x, k, &si, e)) return e->code;
     if (st->has_group) {
@@ -10085,6 +10377,7 @@ static int plan_join_sink(xctx *x, const sql_stmt *st, jctx *j, sink *k, imdb_er
         k->gcol = gcol;
         if (gcol >= 0 && j->ct->s.cols[gcol].type == IMDB_T_INTERVAL) /* F3f (general keys: bind_keys refused one) */
             return iv_unsupported(e, "GROUP BY");
+        if (gcol >= 0 && j->ct->s.cols[gcol].type == IMDB_T_I2ARRAY) return arr_unsupported(e, "GROUP BY"); /* D42 #6 */
         uint8_t kt = k->gen || imdb_type_bytes(j->ct->s.cols[gcol].type) ? IMDB_T_TEXT : IMDB_T_INT64;
         if (imdb_hmap_init(&k->gmap, kt, e)) return e->code;
     } else if (any_agg) {
@@ -10549,6 +10842,7 @@ static int join_pair_add(jctx *j, int c0, int c1, imdb_err *e)
 {
     const imdb_column *k0 = &j->t[0]->s.cols[c0], *k1 = &j->t[1]->s.cols[c1];
     if (k0->type == IMDB_T_INTERVAL) return iv_unsupported(e, "USING"); /* F3f */
+    if (k0->type == IMDB_T_I2ARRAY || k1->type == IMDB_T_I2ARRAY) return arr_unsupported(e, "USING"); /* D42 #6 */
     if (k0->type != k1->type || (k0->type == IMDB_T_DECIMAL && k0->scale != k1->scale) ||
         (k0->type == IMDB_T_ENUM && k0->eid != k1->eid)) /* F3g: one ENUM type */
         return imdb_fail(e, IMDB_ERR_INVALID, "a join's key compares %s with %s: values are not converted",
@@ -10574,6 +10868,7 @@ static int join_eq_pair(jctx *j, const sql_stmt *st, uint16_t k, imdb_err *e)
     if (x->type != y->type || (x->type == IMDB_T_DECIMAL && x->scale != y->scale) || (x->type == IMDB_T_ENUM && x->eid != y->eid))
         return 0; /* compared as a condition (F3g: two ENUM types, refused there) */
     if (x->type == IMDB_T_INTERVAL) return 0; /* F3f: compared as a condition, by its span (a key map compares the triple) */
+    if (x->type == IMDB_T_I2ARRAY) return 0; /* D42 #6: never a key: the condition's binding refuses it by name */
     int rc = sa == 0 ? join_pair_add(j, ca, cb, e) : join_pair_add(j, cb, ca, e);
     return rc ? rc : 1;
 }
@@ -10843,7 +11138,8 @@ static int exec_join(xctx *x, const sql_stmt *st, imdb_result *r, xplain *xp, im
             j->key[s0] = c0;
             j->key[s1] = c1;
             const imdb_column *k0 = &t[0]->s.cols[j->key[0]], *k1 = &t[1]->s.cols[j->key[1]];
-            if (k0->type != k1->type || (k0->type == IMDB_T_DECIMAL && k0->scale != k1->scale) ||
+            if (k0->type == IMDB_T_I2ARRAY || k1->type == IMDB_T_I2ARRAY) rc = arr_unsupported(e, "a join's ON"); /* D42 #6 */
+            else if (k0->type != k1->type || (k0->type == IMDB_T_DECIMAL && k0->scale != k1->scale) ||
                 (k0->type == IMDB_T_ENUM && k0->eid != k1->eid)) /* F3g: one ENUM type */
                 rc = imdb_fail(e, IMDB_ERR_INVALID, "a join's ON compares %s with %s: values are not converted",
                                imdb_type_name(k0->type), imdb_type_name(k1->type));
@@ -13699,6 +13995,7 @@ static int exec_copy_to(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err *e
     imdb_buf_init(&tmp);
     int rc;
     if ((rc = run_nested(x, st->src, &res, NEST_SOURCE, NULL, NULL, NULL, NULL, e))) goto done;
+    if ((rc = res_arrays(st->src, &res, e))) goto done; /* D42 #6: a query's result's rule (no catalog array written) */
     res_zone(&res, &x->env); /* P2: its TIMESTAMPTZ cells in the session's zone, as SELECT's */
     if (!(o.b = imdb_alloc(IMDB_COPY_BUF, e)) || out_header(&o, &cf, res.names, res.ncols, e)) {
         rc = e->code;
@@ -15324,6 +15621,7 @@ static const char *show_var(const imdb_session *ss, const char *n, const char **
     SV("integer_datetimes", "on");
     SV("standard_conforming_strings", "on");
     SN("max_identifier_length", "%u", (unsigned)IMDB_MAX_IDENT);
+    SN("max_index_keys", "%u", (unsigned)IMDB_PG_MAX_INDEX_KEYS); /* D42 #6 (arrays A1): pg_settings' row too */
     SV("is_superuser", !ss->enforce || imdb_role_superuser(&ss->db->rc, ss->role) ? "on" : "off");
     SV("in_hot_standby", ss->db->replica ? "on" : "off"); /* a replica's handle (the server refuses one: its startup's off) */
     else { /* s109: a passive setting: its value, PostgreSQL's default while unset */
@@ -15354,6 +15652,58 @@ static int exec_show_var(const imdb_session *ss, const sql_stmt *st, imdb_result
     if (!row) return e->code;
     res_put_str(r, &row[0], v);
     return res_finish(r, e);
+}
+
+/* D42 #6 (arrays A1): pg_settings' rows (imdb_info_build's columns, c_pgsettings: PostgreSQL 14's but enumvals), the
+ * settings pgjdbc's texts read (getImportedKeys' max_index_keys, getDefaultTransactionIsolation's
+ * default_transaction_isolation), by name. Each setting is SHOW's (show_var: one function, so the two never disagree), its
+ * reset_val the session's start value (RESET's); every other column PostgreSQL 14.24's for that row (recorded,
+ * .work/scratch/arrays/pg14.out) but boot_val, imagedb's built-in value (snapshot isolation's "repeatable read" where
+ * PostgreSQL's is "read committed"); source "default" while the value is the boot value, else "session" (imagedb keeps no
+ * value's source: PostgreSQL says "client" for a startup packet's). PostgreSQL's other settings are not rows here: SHOW
+ * answers imagedb's (a later step lists them, with PostgreSQL's descriptions) */
+int imdb_pg_settings_rows(const imdb_session *ss, imdb_result *r, imdb_err *e)
+{
+    static const struct {
+        const char *name, *category, *desc, *context, *vartype;
+        bool fixed; /* max_index_keys: its value its bounds, boot and reset (an internal setting) */
+    } k[] = {{"default_transaction_isolation", "Client Connection Defaults / Statement Behavior",
+              "Sets the transaction isolation level of each new transaction.", "user", "enum", false},
+             {"max_index_keys", "Preset Options", "Shows the maximum number of index keys.", "internal", "integer", true}};
+    char num[16];
+    snprintf(num, sizeof num, "%u", (unsigned)IMDB_PG_MAX_INDEX_KEYS);
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
+        const char *col = NULL;
+        char buf[64];
+        const char *v = show_var(ss, k[i].name, &col, buf, sizeof buf);
+        if (!v) return imdb_fail(e, IMDB_ERR_STATE, "pg_settings: SHOW knows no %s", k[i].name);
+        bool fixed = k[i].fixed;
+        const char *boot = fixed ? num : iso_name(IMDB_ISO_SNAPSHOT, false);
+        const char *reset = fixed ? num
+                            : iso_name(ss->start_taken ? ss->start.default_iso : ss->default_iso,
+                                       ss->start_taken ? ss->start.default_iso_unc : ss->default_iso_unc);
+        imdb_cell *row = res_row(r, e);
+        if (!row) return e->code;
+        imdb_value nul = {.type = IMDB_T_TEXT, .null = true};
+        res_put_str(r, &row[0], k[i].name);
+        res_put_str(r, &row[1], v);
+        res_put(r, &row[2], &nul); /* unit: neither has one */
+        res_put_str(r, &row[3], k[i].category);
+        res_put_str(r, &row[4], k[i].desc);
+        res_put(r, &row[5], &nul); /* extra_desc */
+        res_put_str(r, &row[6], k[i].context);
+        res_put_str(r, &row[7], k[i].vartype);
+        res_put_str(r, &row[8], strcmp(v, boot) ? "session" : "default");
+        if (fixed) res_put_str(r, &row[9], num), res_put_str(r, &row[10], num); /* min_val, max_val: an integer's alone */
+        else res_put(r, &row[9], &nul), res_put(r, &row[10], &nul);
+        res_put_str(r, &row[11], boot);
+        res_put_str(r, &row[12], reset);
+        res_put(r, &row[13], &nul); /* sourcefile */
+        imdb_value nl = {.type = IMDB_T_INT64, .null = true}, f = {.type = IMDB_T_BOOL};
+        res_put(r, &row[14], &nl); /* sourceline */
+        res_put(r, &row[15], &f); /* pending_restart */
+    }
+    return IMDB_OK;
 }
 
 static int exec_show_prepared(const imdb_session *ss, imdb_result *r, imdb_err *e)
@@ -15529,6 +15879,7 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
     x.env.now_us = ss->txn.open ? ss->txn.begin_us : imdb_now_us(); /* F2a: the transaction's start, or this statement's */
     x.env.has_now = true;
     x.env.seqfn = xenv_seqfn; /* F2a-2 */
+    x.env.catfn = xenv_catfn; /* D42 #6 (arrays A5): pg_get_indexdef */
     x.noxc = st->seq_write || st->rand_call; /* F3d: gen_random_uuid draws at each call: one plan */
     x.env.zone_get = xenv_zone;
     x.env.edb = ss->db; /* F3g */
@@ -16420,7 +16771,9 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
         } else if (!strcmp(st->set_name, "is_superuser") || !strcmp(st->set_name, "server_version") ||
                    !strcmp(st->set_name, "server_version_num") || !strcmp(st->set_name, "server_encoding") ||
                    !strcmp(st->set_name, "integer_datetimes") || !strcmp(st->set_name, "in_hot_standby") ||
-                   !strcmp(st->set_name, "max_identifier_length")) { /* slice 3b: PostgreSQL's read-only ones (its 55P02; 0A000 here) */
+                   !strcmp(st->set_name, "max_identifier_length") ||
+                   !strcmp(st->set_name, "max_index_keys")) { /* slice 3b: PostgreSQL's read-only ones (its 55P02; 0A000 here);
+                                                               * D42 #6 (arrays A1): max_index_keys */
             rc = imdb_fail(e, IMDB_ERR_UNSUPPORTED, "parameter \"%s\" cannot be changed", st->set_name);
         } else if (strcmp(st->set_name, "min_commit") == 0) {
             int64_t v;
@@ -16453,6 +16806,7 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
     if (ceiling) imdb_heap_ceiling_set(0, 0);
     db->ro_stmt = ro_prev; /* N2a slice 3a: before the commit, the FOREIGN KEYs' check and the policies */
     wceil_lift(&x); /* P2 S8: a write that left before lifting its own (an error), before its savepoint is restored */
+    if (!rc) rc = res_arrays(st, r, e); /* D42 #6: no catalog array leaves in a result (SELECT * leaves them out) */
     if (!rc) rc = res_labels(r, db, e); /* F3g: its ENUM columns' labels, before any commit: a failure rolls a write back */
     if (wr) {
         if (!rc && db->in_txn) rc = imdb_fk_check(db, sp.ntx, e); /* F2b-2: its writes' FOREIGN KEYs, at the statement's end */
@@ -16747,6 +17101,8 @@ int imdb_prepare_ex(imdb_session *s, const char *name, const char *sql, size_t l
             if (d->scale || d->width || d->eid) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: no type, yet a type's field", k);
             continue;
         }
+        if (d->type == IMDB_T_I2ARRAY) /* D42 #6: by name */
+            return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "parameter $%u: a %s is no parameter's type", k, imdb_type_name(d->type));
         if (d->type < IMDB_T_INT64 || d->type > IMDB_T_LAST) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: not a column type", k);
         if (d->scale && d->type != IMDB_T_DECIMAL) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: a scale on a %s", k, imdb_type_name(d->type));
         if (d->scale > IMDB_DEC_MAX_DIGITS) return imdb_fail(e, IMDB_ERR_INVALID, "parameter $%u: a scale past %u", k, IMDB_DEC_MAX_DIGITS);
@@ -16869,6 +17225,7 @@ int imdb_describe(imdb_session *s, const char *name, imdb_result *res, imdb_para
     }
     wceil_lift(&px); /* a write's ceiling (wceil_set), lifted whichever way the pass left, as exec_stmt_body lifts it */
     s->rows_tested = px.tested; /* none: the tests hold it to 0 */
+    if (!rc) rc = res_arrays(p->st, res, e); /* D42 #6: the run's rule (res_arrays): a describe's columns are the run's */
     if (!rc) rc = res_labels(res, s->db, e); /* F3g: an ENUM column's labels at the read point, as a statement's finish */
     if (rc) imdb_result_free(res), imdb_result_init(res); /* a refusal hands out no part of a result */
     xfree(&px);
@@ -17155,6 +17512,11 @@ static void cell_text(const imdb_cell *c, const imdb_enumdef *lab, imdb_buf *out
     }
     if (c->wide) {
         imdb_format_i128(c->i128, c->v.type == IMDB_T_DECIMAL ? c->v.scale : 0, out);
+        return;
+    }
+    if (c->v.type == IMDB_T_I2ARRAY) { /* D42 #6: never in a result (res_arrays) nor written by COPY: the render fails by its
+                                        * mark (UNSUPPORTED), never a text of its bytes */
+        if (!out->err) out->err = IMDB_ERR_UNSUPPORTED;
         return;
     }
     if (c->v.type == IMDB_T_TIMESTAMPTZ) { /* P2: its wall clock in the session's zone, the offset after (ASCII alone) */

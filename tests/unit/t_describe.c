@@ -95,6 +95,29 @@ static const char *const k_corpus[] = {
     "SELECT * FROM pg_catalog.pg_constraint", /* chain13: P3's catalogs, described as they run (the 09:5x review) */
     "SELECT * FROM pg_catalog.pg_index",
     "SELECT c.conname, i.indisunique FROM pg_catalog.pg_constraint AS c JOIN pg_catalog.pg_index AS i ON i.indexrelid = c.conindid",
+    /* D42 #6 (arrays slice A): pg_class's appended columns, pg_am, pg_settings, &, TRIM's forms, pg_get_indexdef (named by
+     * PostgreSQL's rule unaliased) */
+    "SELECT * FROM pg_catalog.pg_class",
+    "SELECT * FROM pg_catalog.pg_am",
+    "SELECT * FROM pg_catalog.pg_settings",
+    "SELECT 3 & 1 AS a, g & 1 AS b, id & n AS c FROM t",
+    "SELECT trim(both 'o' from s) AS r, ltrim(s, 'o') AS l, trim(leading from s) AS f FROM t",
+    "SELECT pg_get_indexdef(c.oid) AS d, pg_get_indexdef(c.oid, 1, false) FROM pg_catalog.pg_class AS c WHERE c.relkind = 'i'",
+    /* D42 #6 (catalog arrays, stage 1): subscripts (an int2vector's and a smallint[]'s elements), SELECT * leaving the arrays out */
+    "SELECT x.indkey[0], x.indoption[1] AS o FROM pg_catalog.pg_index AS x",
+    "SELECT conname, conkey[1] AS k1, confkey[1] FROM pg_catalog.pg_constraint",
+    "SELECT * FROM (SELECT conname, conkey FROM pg_catalog.pg_constraint) AS s",
+    /* psql4 (psql 14's \d): its lookup as sent, the catalog functions (named by PostgreSQL's rule unaliased), x::regclass::text,
+     * pg_collation and an empty catalog */
+    "SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = "
+    "c.relnamespace WHERE c.relname OPERATOR(pg_catalog.~) '^(t)$' COLLATE pg_catalog.default AND "
+    "pg_catalog.pg_table_is_visible(c.oid) ORDER BY 2, 3",
+    "SELECT format_type(a.atttypid, a.atttypmod), a.atttypid::regtype::text AS t FROM pg_catalog.pg_attribute AS a WHERE "
+    "a.attrelid = '16384'",
+    "SELECT pg_get_constraintdef(oid, true), conrelid::regclass::text AS r, pg_relation_is_publishable(conrelid) AS p FROM "
+    "pg_catalog.pg_constraint",
+    "SELECT * FROM pg_catalog.pg_collation",
+    "SELECT * FROM pg_catalog.pg_trigger",
 };
 
 static bool describe_matches(const char *sql, char *why, size_t n)

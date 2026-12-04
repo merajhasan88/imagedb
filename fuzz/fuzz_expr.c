@@ -123,7 +123,8 @@ static void s1(const uint8_t *data, size_t size, const imdb_xval *a, const imdb_
     const imdb_xval *pool[4] = {a->type == IMDB_T_TEXT && !text_ok(a) ? &t[0] : a, b->type == IMDB_T_TEXT && !text_ok(b) ? &t[1] : b,
                                 &t[0], &t[1]};
     uint8_t sel = data[41];
-    for (uint8_t fn = FN_ABS; fn <= FN_CONCAT; fn++) {
+    for (uint8_t fn = FN_ABS; fn <= FN_COLLATE; /* D42 #6: & too; psql4: COLLATE (pure); the catalog's need a run */
+         fn = fn == FN_CONCAT ? FN_BITAND : fn == FN_BITAND ? FN_COLLATE : (uint8_t)(fn + 1)) {
         if (fn == FN_COALESCE || fn == FN_NULLIF) continue; /* the evaluator's (lazy) */
         for (uint8_t nargs = 1; nargs <= 3; nargs++) {
             const imdb_xval *av[3];

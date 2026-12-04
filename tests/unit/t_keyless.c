@@ -2504,10 +2504,23 @@ static void t_keyless_api_ex_unnamed(void)
     else imdb_rollback(db);
     fprintf(stderr, "    _ex on format 2: rc %d%s%s\n", rc, rc ? ": " : "", rc ? e.msg : "");
     /* observed 12-01 (first128): refused at the commit's encoder, IMDB_ERR_INVALID, nothing made, the handle usable; its
-     * words are the encoder's ("buffer: invalid"), not a name: deferred.md D42 9c (default the key's name in the common
-     * path, or refuse by name, before format 2's gate lifts) */
+     * words were the encoder's ("buffer: invalid"), not a name. D42 9c: refused at _ex by name, before anything is pushed
+     * (the key's name defaulted there instead is a decision, not taken) */
     CHECK(rc == IMDB_ERR_INVALID && imdb_table_by_name(db, "exk") == NULL);
+    CHECK(strstr(e.msg, "a keyed CREATE in format 2 names its key: imdb_create_table_key_name") != NULL);
     CHECK(!db->failed);
+    CHECK(!db->in_txn); /* (the rollback above: _ex pushed nothing to undo) */
+    /* the way the words name: imdb_create_table_defs (no DEFAULT), then imdb_create_table_key_name, one transaction */
+    imdb_schema s2;
+    txn_schema(&s2);
+    snprintf(s2.name, sizeof s2.name, "%s", "exk2");
+    imdb_err_clear(&e); /* (_defs answers e->code: the refusal above cleared first) */
+    rc = imdb_begin(db, &e);
+    if (!rc) rc = imdb_create_table_defs(db, &s2, IMDB_RETAIN_DEFAULT_US, NULL, 0, &e);
+    if (!rc) rc = imdb_create_table_key_name(db, s2.id, "exk2_named", &e);
+    if (!rc) rc = imdb_commit(db, &e);
+    else imdb_rollback(db);
+    CHECK(rc == 0 && imdb_table_by_name(db, "exk2") != NULL);
     OK(make_table(db, E)); /* a named CREATE after it: the handle usable */
     CHECK(verify_db(db) == 0);
     kclose(db);

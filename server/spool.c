@@ -157,3 +157,20 @@ void imdbsp_close(imdbsp *sp)
     imdbw_free(sp);
     atomic_fetch_sub_explicit(&g_live, 1, memory_order_relaxed);
 }
+
+/* P1 (fuzz_pgsp): a spooled portal's frame at p's front, its head read through imdb_rd (pgsp_part's checks, moved here
+ * whole: a length of 1 to IMDBW_FRAME_MAX, a ROWS frame or tz's) */
+int imdbsp_frame(const uint8_t *p, size_t n, uint8_t tz, size_t *flen, uint8_t *kind, imdb_err *e)
+{
+    *flen = 0;
+    if (n < IMDBW_HEAD) return 0;
+    imdb_rd rd;
+    imdb_rd_init(&rd, p, n);
+    uint32_t len = imdb_rd_u32(&rd);
+    uint8_t ty = imdb_rd_u8(&rd);
+    if (len < 1 || len > IMDBW_FRAME_MAX || (ty != IMDBW_ROWS && ty != tz))
+        return imdb_fail(e, IMDB_ERR_CORRUPT, "a portal's spool file holds a frame of another kind: the portal is closed");
+    *flen = 4u + (size_t)len;
+    *kind = ty;
+    return *flen <= n ? 1 : 0;
+}

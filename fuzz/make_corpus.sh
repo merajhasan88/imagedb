@@ -267,6 +267,13 @@ mkdir -p "$OUT/pgfe"
 if [ -x build-fuzz/fuzz_pgfe ]; then
     IMDB_FUZZ_PGFE_SEEDS="$OUT/pgfe" setarch "$(uname -m)" -R build-fuzz/fuzz_pgfe > /dev/null 2>&1 || true
 fi
+# P1: fuzz_pgsp's seeds, written by the harness itself: a real spool's frames (a database of its own at IMDB_FUZZ_PGSP_DB, a
+# statement's result made into frames by the server's conversion a row at a time, as pgsp_hold writes a spool file), at
+# each first buffer, one torn, and hand-made frames and refusals
+mkdir -p "$OUT/pgsp"
+if [ -x build-fuzz/fuzz_pgsp ]; then
+    IMDB_FUZZ_PGSP_SEEDS="$OUT/pgsp" IMDB_FUZZ_PGSP_DB="$WORK/pgsp" setarch "$(uname -m)" -R build-fuzz/fuzz_pgsp > /dev/null 2>&1 || true
+fi
 # F5c: fuzz_aice's readers (fuzz/fuzz_aice.c: the first byte picks one): a layer's files as the CLI writes them (its
 # table metadata JSON, its manifest lists and manifests, its Puffin files and a vector's blob), and two round-trip seeds
 mkdir -p "$OUT/aice"

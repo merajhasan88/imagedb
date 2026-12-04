@@ -902,6 +902,7 @@ statement):
 | `idle_in_transaction_timeout` | 0 to 86,400,000 ms | 0 (none) | a transaction idle that long can only roll back (from the next BEGIN) |
 | `default_transaction_isolation` | serializable, snapshot (or 'repeatable read'), 'read committed' (or 'read uncommitted') | snapshot | a BEGIN's level when it names none |
 | `default_transaction_read_only` | on, off | off | a BEGIN's access mode when it names none, and every autocommit statement's (READ ONLY: below) |
+| `max_index_keys` | read only: 8 | 8 | SHOW and pg_settings give the most columns a key or an index may hold (PostgreSQL's preset option, 32 there; pgjdbc reads it); SET and RESET refuse it |
 | `statement_memory` | 0, or 1 MiB to 16 GiB | 0: a quarter of the budget, or 1 GiB | a statement's hard memory limit for what it reads (a write's too) |
 | `statement_row_limit` | 0 to 2^62 rows | 0 (none) | the rows a statement may test |
 | `slow_statement_ms` | 0 to 86,400,000 ms | 0 (none) | statements at least that long go to the event log |

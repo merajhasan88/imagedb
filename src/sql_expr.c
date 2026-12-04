@@ -372,6 +372,9 @@ int imdb_x_neg(const imdb_xval *a, imdb_xval *out, imdb_err *e)
 
 bool imdb_x_comparable(imdb_xty a, imdb_xty b)
 {
+    if (a.type == IMDB_T_I2ARRAY || b.type == IMDB_T_I2ARRAY) return false; /* D42 #6: a catalog array compares with nothing
+                                                                              * (its elements do: a[i]); every caller's
+                                                                              * refusal names its type */
     if (a.type == b.type) return a.type != IMDB_T_ENUM || a.eid == b.eid; /* F3g: two ENUMs of one type alone */
     if ((a.type == IMDB_T_CHAR && b.type == IMDB_T_TEXT) || (a.type == IMDB_T_TEXT && b.type == IMDB_T_CHAR)) return true; /* format 2 */
     return is_num(a.type) && is_num(b.type);
@@ -488,6 +491,9 @@ int imdb_x_assign(const imdb_column *c, const imdb_xval *v, imdb_value *out, imd
     out->type = c->type;
     out->scale = c->scale;
     if (c->type == IMDB_T_ENUM) out->eid = c->eid; /* F3g */
+    if (v->type == IMDB_T_I2ARRAY) /* D42 #6: a catalog array (its NULL too) goes into no column: none has its type */
+        return imdb_fail_c(e, IMDB_ERR_UNSUPPORTED, IMDB_COND_DATATYPE_MISMATCH, "column %s takes no %s: a later step (its "
+                           "elements a[i] are integers)", c->name, imdb_type_name(v->type));
     if (v->null) {
         out->null = true;
         return imdb_value_check(c, out, e);
@@ -796,6 +802,8 @@ int imdb_x_unify(imdb_xty *t, imdb_xty t2, const char *what, imdb_err *e)
     }
     if (t->type == t2.type && t2.type == IMDB_T_ENUM && t->eid != t2.eid) /* F3g: one ENUM type, or none */
         return imdb_fail(e, IMDB_ERR_INVALID, "%s two ENUM types: values are not converted", what);
+    if (t->type == IMDB_T_I2ARRAY || t2.type == IMDB_T_I2ARRAY) /* D42 #6: no COALESCE, CASE or LAG over one (a later step) */
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "%s a catalog array (int2vector, smallint[]): read its elements (a[i])", what);
     if (t->type == t2.type) {
         if (t2.type == IMDB_T_DECIMAL && t2.scale > t->scale) t->scale = t2.scale;
         if (t2.type == IMDB_T_CHAR && t2.eid != t->eid) t->eid = 0; /* format 2: CHARs of other n: a CHAR of none */
@@ -840,7 +848,12 @@ static const char *fn_name(uint8_t fn)
                                     "GEN_RANDOM_UUID", "OCTET_LENGTH", /* F3d */
                                     "CURRENT_SCHEMA", "CURRENT_DATABASE", "VERSION", /* s89 (C) */
                                     "PG_GET_EXPR", /* N (s96) */
-                                    "CURRENT_SCHEMAS"}; /* s100 (3) */
+                                    "CURRENT_SCHEMAS", /* s100 (3) */
+                                    "&", "PG_GET_INDEXDEF", /* D42 #6 (arrays A4, A5) */
+                                    "SUBSCRIPT", /* (catalog arrays, stage 1) */
+                                    "PG_TABLE_IS_VISIBLE", "PG_RELATION_IS_PUBLISHABLE", "FORMAT_TYPE", /* psql4 */
+                                    "PG_GET_CONSTRAINTDEF", "::REGCLASS::TEXT", "::REGTYPE::TEXT", "COLLATE"};
+    _Static_assert(sizeof n / sizeof *n == FN_COLLATE + 1, "a name for every function, in its place"); /* psql4 */
     return fn < sizeof n / sizeof *n ? n[fn] : "?";
 }
 
@@ -908,6 +921,77 @@ int imdb_x_fn_type(uint8_t fn, uint8_t nargs, const uint8_t *ta, const uint8_t *
             return imdb_fail(e, IMDB_ERR_INVALID, "PG_GET_EXPR takes a TEXT, an INT64 (an OID) and a BOOL");
         *rt = IMDB_T_TEXT;
         return IMDB_OK;
+    case FN_PG_GET_INDEXDEF: /* D42 #6 (arrays A5): (oid) or (oid, column, pretty), PostgreSQL's two forms; its (oid, column)
+                              * none (42883) */
+        if (fn_args(fn, nargs, 1, 3, e)) return e->code;
+        if (nargs == 2)
+            return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION, "function pg_get_indexdef of 2 arguments "
+                               "does not exist (oid, or oid, column, pretty)");
+        if ((ta[0] && ta[0] != IMDB_T_INT64) || (nargs == 3 && ((ta[1] && ta[1] != IMDB_T_INT64) || (ta[2] && ta[2] != IMDB_T_BOOL))))
+            return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION, "function pg_get_indexdef takes an INT64 (an "
+                               "index's OID), or that, an INT64 (a column's place) and a BOOL (pretty)");
+        *rt = IMDB_T_TEXT;
+        return IMDB_OK;
+    case FN_SUBSCRIPT: /* D42 #6 (catalog arrays, stage 1): a catalog array's element, an INT64 (PostgreSQL's int2); the index
+                        * an integer (PostgreSQL's 42804 for any other: a DECIMAL or a FLOAT64, which PostgreSQL rounds, too,
+                        * as imagedb converts no value) */
+        if (fn_args(fn, nargs, 2, 2, e)) return e->code;
+        if (ta[0] != IMDB_T_I2ARRAY)
+            return imdb_fail_c(e, IMDB_ERR_UNSUPPORTED, IMDB_COND_DATATYPE_MISMATCH, "cannot subscript type %s: imagedb has no "
+                               "arrays (a catalog array's element alone: pg_index.indkey, indoption; pg_constraint.conkey, "
+                               "confkey)", ta[0] ? imdb_type_name(ta[0]) : "unknown");
+        if (ta[1] != IMDB_T_INT64)
+            return imdb_fail_c(e, IMDB_ERR_INVALID, IMDB_COND_DATATYPE_MISMATCH, "array subscript must have type integer, not %s",
+                               ta[1] ? imdb_type_name(ta[1]) : "unknown");
+        *rt = IMDB_T_INT64;
+        return IMDB_OK;
+    case FN_PG_TABLE_IS_VISIBLE: /* psql4: (oid) a BOOL, NULL where the OID names no relation (PostgreSQL's) */
+    case FN_PG_RELATION_IS_PUBLISHABLE:
+        if (fn_args(fn, nargs, 1, 1, e)) return e->code;
+        if (ta[0] && ta[0] != IMDB_T_INT64)
+            return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION, "function %s(%s) does not exist (it takes an "
+                               "OID: an INT64, or a string literal of its digits)",
+                               fn == FN_PG_TABLE_IS_VISIBLE ? "pg_table_is_visible" : "pg_relation_is_publishable",
+                               imdb_type_name(ta[0]));
+        *rt = IMDB_T_BOOL;
+        return IMDB_OK;
+    case FN_FORMAT_TYPE: /* psql4: (type's OID, typmod) a TEXT */
+        if (fn_args(fn, nargs, 2, 2, e)) return e->code;
+        if ((ta[0] && ta[0] != IMDB_T_INT64) || (ta[1] && ta[1] != IMDB_T_INT64))
+            return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION, "function format_type takes an INT64 (a "
+                               "type's OID) and an INT64 (its typmod)");
+        *rt = IMDB_T_TEXT;
+        return IMDB_OK;
+    case FN_PG_GET_CONSTRAINTDEF: /* psql4: (oid [, pretty]) a TEXT */
+        if (fn_args(fn, nargs, 1, 2, e)) return e->code;
+        if ((ta[0] && ta[0] != IMDB_T_INT64) || (nargs == 2 && ta[1] && ta[1] != IMDB_T_BOOL))
+            return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION, "function pg_get_constraintdef takes an INT64 "
+                               "(a constraint's OID) and a BOOL (pretty)");
+        *rt = IMDB_T_TEXT;
+        return IMDB_OK;
+    case FN_REGCLASS_TEXT: /* psql4: x::regclass::text, x::regtype::text of an OID */
+    case FN_REGTYPE_TEXT:
+        if (fn_args(fn, nargs, 1, 1, e)) return e->code;
+        if (ta[0] && ta[0] != IMDB_T_INT64)
+            return imdb_fail(e, IMDB_ERR_INVALID, "cannot cast type %s to %s: an OID (an INT64) is", imdb_type_name(ta[0]),
+                             fn == FN_REGCLASS_TEXT ? "regclass" : "regtype");
+        *rt = IMDB_T_TEXT;
+        return IMDB_OK;
+    case FN_COLLATE: /* psql4: a TEXT's own value (imagedb's one collation, C's); a CHAR's its text (ta: stripped, as every
+                      * function but three takes one: bpchar to text, a difference from PostgreSQL's bpchar kept) */
+        if (fn_args(fn, nargs, 1, 1, e)) return e->code;
+        if (ta[0] && ta[0] != IMDB_T_TEXT)
+            return imdb_fail(e, IMDB_ERR_INVALID, "collations are not supported by type %s", imdb_type_name(ta[0]));
+        *rt = IMDB_T_TEXT;
+        return IMDB_OK;
+    case FN_BITAND: /* D42 #6 (arrays A4): PostgreSQL's integer & integer; every other pair none (its 42883), a value never
+                     * converted to an integer */
+        if (fn_args(fn, nargs, 2, 2, e)) return e->code;
+        if ((ta[0] && ta[0] != IMDB_T_INT64) || (ta[1] && ta[1] != IMDB_T_INT64))
+            return imdb_fail_c(e, IMDB_ERR_NOTFOUND, IMDB_COND_UNDEFINED_FUNCTION, "operator does not exist: %s & %s (& takes "
+                               "integers)", ta[0] ? imdb_type_name(ta[0]) : "unknown", ta[1] ? imdb_type_name(ta[1]) : "unknown");
+        *rt = IMDB_T_INT64;
+        return IMDB_OK;
     case FN_OCTET_LENGTH: /* F3d: bytes, of a TEXT or a BYTEA */
         if (fn_args(fn, nargs, 1, 1, e)) return e->code;
         if (ta[0] != IMDB_T_TEXT && ta[0] != IMDB_T_BYTEA && ta[0] != IMDB_T_CHAR) /* format 2: a CHAR's padding counted */
@@ -943,12 +1027,18 @@ int imdb_x_fn_type(uint8_t fn, uint8_t nargs, const uint8_t *ta, const uint8_t *
     case FN_MOD:
         if (fn_args(fn, nargs, 2, 2, e)) return e->code;
         return imdb_x_type(EX_MOD, ta[0], sa[0], ta[1], sa[1], rt, rs, e);
+    case FN_TRIM: /* D42 #6: and PostgreSQL's (x, chars): btrim, ltrim, rtrim of a set of characters (TRIM(... FROM ...)) */
+    case FN_LTRIM:
+    case FN_RTRIM:
+        if (fn_args(fn, nargs, 1, 2, e)) return e->code;
+        if (ta[0] != IMDB_T_TEXT) return imdb_fail(e, IMDB_ERR_INVALID, "%s takes a TEXT value", fn_name(fn)); /* (as before) */
+        if (nargs == 2 && ta[1] != IMDB_T_TEXT)
+            return imdb_fail(e, IMDB_ERR_INVALID, "%s takes its characters as a TEXT value", fn_name(fn));
+        *rt = IMDB_T_TEXT;
+        return IMDB_OK;
     case FN_LOWER:
     case FN_UPPER:
     case FN_LENGTH:
-    case FN_TRIM:
-    case FN_LTRIM:
-    case FN_RTRIM:
         if (fn_args(fn, nargs, 1, 1, e)) return e->code;
         if (fn == FN_LENGTH && ta[0] == IMDB_T_BYTEA) { /* F3d: a BYTEA's bytes, PostgreSQL's */
             *rt = IMDB_T_INT64;
@@ -1086,6 +1176,43 @@ int imdb_x_clock(imdb_xenv *env, uint8_t kind, uint8_t type, int64_t *out, imdb_
     return IMDB_OK;
 }
 
+/* D42 #6: is the character s[0..k) one of set's (both valid UTF-8, k its encoding's length): an ASCII one by its bit, any
+ * other by its bytes in set's (a whole encoding found in valid UTF-8 begins at a lead byte and is that character) */
+static bool trim_in(const uint64_t bm[2], const imdb_xval *set, const uint8_t *s, uint32_t k)
+{
+    if (k == 1 && s[0] < 0x80) return (bm[s[0] >> 6] >> (s[0] & 63)) & 1;
+    return set->len >= k && memmem(set->s, set->len, s, k) != NULL;
+}
+
+/* D42 #6 (pgjdbc's trim(both '"' from ...)): PostgreSQL's btrim (TRIM), ltrim and rtrim of x by a set of characters: the
+ * longest run of the set's characters off the start (TRIM, LTRIM) and the end (TRIM, RTRIM), by characters, not bytes; an
+ * empty set takes nothing. out points into x */
+static int trim_set(uint8_t fn, const imdb_xval *x, const imdb_xval *set, imdb_xval *out)
+{
+    uint64_t bm[2] = {0, 0};
+    for (uint32_t i = 0; i < set->len; i++)
+        if (set->s[i] < 0x80) bm[set->s[i] >> 6] |= 1ull << (set->s[i] & 63);
+    uint32_t b0 = 0, b1 = x->len;
+    if (fn != FN_RTRIM)
+        while (b0 < b1) {
+            uint8_t c = x->s[b0];
+            uint32_t k = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+            if (k > b1 - b0) k = b1 - b0; /* never for valid UTF-8 */
+            if (!trim_in(bm, set, x->s + b0, k)) break;
+            b0 += k;
+        }
+    if (fn != FN_LTRIM)
+        while (b1 > b0) {
+            uint32_t j = b1 - 1;
+            while (j > b0 && (x->s[j] & 0xC0) == 0x80) j--; /* the last character's lead byte */
+            if (!trim_in(bm, set, x->s + j, b1 - j)) break;
+            b1 = j;
+        }
+    out->s = x->s + b0;
+    out->len = b1 - b0;
+    return IMDB_OK;
+}
+
 static int fn_eval(uint8_t fn, const imdb_xval *a, uint8_t nargs, uint8_t rt, uint8_t rs, imdb_xenv *env, imdb_xval *out,
               imdb_err *e)
 {
@@ -1108,6 +1235,38 @@ static int fn_eval(uint8_t fn, const imdb_xval *a, uint8_t nargs, uint8_t rt, ui
         *out = a[0];
         out->type = rt;
         return IMDB_OK;
+    case FN_PG_GET_INDEXDEF: /* D42 #6 (arrays A5): the executor's (the catalog at the statement's read point) */
+    case FN_PG_TABLE_IS_VISIBLE: /* psql4 */
+    case FN_PG_RELATION_IS_PUBLISHABLE:
+    case FN_FORMAT_TYPE:
+    case FN_PG_GET_CONSTRAINTDEF:
+    case FN_REGCLASS_TEXT:
+    case FN_REGTYPE_TEXT:
+        if (!env || !env->catfn) return imdb_fail(e, IMDB_ERR_STATE, "%s outside a statement's run", fn_name(fn));
+        return env->catfn(env->ctx, fn, a, nargs, out, e);
+    case FN_COLLATE: /* psql4: the value itself */
+        *out = a[0];
+        out->type = rt;
+        return IMDB_OK;
+    case FN_BITAND: /* D42 #6 (arrays A4): two's complement AND of two int64s (an argument may be a SUM's wider INT64: past
+                     * int64, the overflow arithmetic gives) */
+        if (a[0].i < INT64_MIN || a[0].i > INT64_MAX || a[1].i < INT64_MIN || a[1].i > INT64_MAX) return overflow(e, IMDB_T_INT64);
+        out->i = (int64_t)a[0].i & (int64_t)a[1].i;
+        return IMDB_OK;
+    case FN_SUBSCRIPT: { /* D42 #6 (catalog arrays, stage 1): PostgreSQL's: the index an int4 (past one 22003), outside
+                          * [lower bound, upper bound] NULL (pgjdbc's con.conkey[pos.n] past a key's end); the lower bound the
+                          * value's scale (int2vector 0, smallint[] 1), its elements little-endian int16s */
+        if (a[1].i < INT32_MIN || a[1].i > INT32_MAX)
+            return imdb_fail_c(e, IMDB_ERR_LIMIT, IMDB_COND_NUMERIC_RANGE, "integer out of range (an array subscript)");
+        if (a[0].type != IMDB_T_I2ARRAY || (a[0].len & 1)) return imdb_fail(e, IMDB_ERR_STATE, "a subscript of no catalog array");
+        int64_t at = (int64_t)a[1].i - a[0].scale, n = a[0].len / 2;
+        if (at < 0 || at >= n) {
+            out->null = true;
+            return IMDB_OK;
+        }
+        out->i = (int16_t)(uint16_t)(a[0].s[2 * at] | (unsigned)a[0].s[2 * at + 1] << 8);
+        return IMDB_OK;
+    }
     /* s89 (C): public (the one schema: E4's catalog views), imagedb (the one database), the front end's server_version */
     case FN_CURRENT_SCHEMA:
     case FN_CURRENT_DATABASE:
@@ -1188,6 +1347,7 @@ static int fn_eval(uint8_t fn, const imdb_xval *a, uint8_t nargs, uint8_t rt, ui
     case FN_LTRIM:
     case FN_RTRIM: { /* spaces only (U+0020), as every engine's one-argument form */
         uint32_t b0 = 0, b1 = a[0].len;
+        if (nargs == 2) return trim_set(fn, &a[0], &a[1], out); /* D42 #6: PostgreSQL's btrim, ltrim, rtrim (x, chars) */
         if (fn != FN_RTRIM)
             while (b0 < b1 && a[0].s[b0] == ' ') b0++;
         if (fn != FN_LTRIM)

@@ -29,6 +29,13 @@ ssize_t imdbsp_read(imdbsp *sp, uint64_t off, void *p, size_t n);
  * when the file system cannot (the caller then keeps them counted). Never an error: nothing depends on it but a bound */
 bool imdbsp_release(imdbsp *sp, uint64_t off, uint64_t n);
 void imdbsp_close(imdbsp *sp);
+/* P1 (fuzz_pgsp): the frame at the front of a spooled portal's bytes p[0..n) (srv.c's pgsp_part reads its spool file
+ * through it, frame by frame): 1 a whole frame there, ROWS or kind tz (PGO_TZ: a ROWS frame's zone offsets, before it),
+ * *flen its bytes (4 + its head's length) and *kind its type; 0 none whole: fewer bytes than a head (*flen 0), or a frame
+ * running past n (*flen its length: the reader reads again from its start, into a buffer that holds it); negative a frame
+ * of another kind, or a length of none or past IMDBW_FRAME_MAX, e set by name (the reader closes the portal). Pure: it
+ * reads p[0..n) alone, nothing else (fuzz/fuzz_pgsp.c feeds it any bytes) */
+int imdbsp_frame(const uint8_t *p, size_t n, uint8_t tz, size_t *flen, uint8_t *kind, imdb_err *e);
 
 /* tests: the nth spool call from now fails (an open, a write, a read: ENOSPC, or EIO for a read; 0: none); spools open
  * now; the O_TMPFILE path refused, so the named fallback runs; releases refused */

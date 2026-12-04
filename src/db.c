@@ -2325,6 +2325,8 @@ void imdb_rollback(imdb_db *db)
     db->tx_time = 0;
 }
 
+static int create_table_ops(imdb_db *db, imdb_schema *s, uint64_t retention_us, imdb_err *e);
+
 int imdb_create_table(imdb_db *db, imdb_schema *s, imdb_err *e)
 {
     /* f2keys K1 (format 2): the key named as PostgreSQL names it, a choice past the default its op 40 (the SQL layer names its
@@ -2332,11 +2334,26 @@ int imdb_create_table(imdb_db *db, imdb_schema *s, imdb_err *e)
     char kn[IMDB_MAX_IDENT + 1];
     bool name = db->log_format >= 2 && s->npk && db->in_txn;
     if (name) imdb_key_choose_name(db, s->name, NULL, 0, kn);
-    int rc = imdb_create_table_ex(db, s, IMDB_RETAIN_DEFAULT_US, e);
+    int rc = create_table_ops(db, s, IMDB_RETAIN_DEFAULT_US, e);
     return rc || !name ? rc : imdb_create_table_key_name(db, s->id, kn, e);
 }
 
+/* D42 9c: a keyed CREATE of a format-2 copy names its key (op 40: f2keys' Q2, one encoding, the default too), which _ex
+ * pushes none of and cannot (the table is made by its commit): refused here by name, before anything is pushed, where
+ * the commit's encoder refused it as "buffer: invalid". The ways that name it: imdb_create_table (the default), or
+ * imdb_create_table_defs then imdb_create_table_key_name. Defaulting the name here instead is a decision (D42 9c), not
+ * taken; a keyless CREATE, and every CREATE of a format-1 copy, as before */
 int imdb_create_table_ex(imdb_db *db, imdb_schema *s, uint64_t retention_us, imdb_err *e)
+{
+    if (db->log_format >= 2 && s->npk)
+        return imdb_fail(e, IMDB_ERR_INVALID, "a keyed CREATE in format 2 names its key: imdb_create_table_key_name (after "
+                                              "imdb_create_table_defs), or imdb_create_table");
+    return create_table_ops(db, s, retention_us, e);
+}
+
+/* the CREATE's ops and its retention's (its key's name, op 40, the caller's: imdb_create_table, SQL's CREATE through
+ * imdb_create_table_defs) */
+static int create_table_ops(imdb_db *db, imdb_schema *s, uint64_t retention_us, imdb_err *e)
 {
     if (!db->in_txn) return imdb_fail(e, IMDB_ERR_STATE, "no transaction");
     if (!imdb_retention_ok(retention_us))
@@ -2393,7 +2410,7 @@ int imdb_create_table_defs(imdb_db *db, imdb_schema *s, uint64_t retention_us, c
      * the commit); SQL looks a label up, the API hands an ordinal (one past the labels was signed, then refused by the
      * next open) */
     if (ndefs && (imdb_enum_cols_live(db, s, e) || imdb_coldefs_enum_ok(db, s, defs, ndefs, e))) return e->code;
-    if (imdb_create_table_ex(db, s, retention_us, e) || !ndefs) return e->code;
+    if (create_table_ops(db, s, retention_us, e) || !ndefs) return e->code;
     size_t text = 0;
     for (uint16_t k = 0; k < ndefs; k++) {
         if (defs[k].kind == IMDB_DEFK_VALUE && imdb_type_bytes(defs[k].v.type)) text += defs[k].v.len;

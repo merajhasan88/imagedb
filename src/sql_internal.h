@@ -12,16 +12,28 @@ enum {
     TK_QIDENT, /* "name" (s100: PostgreSQL's quoted identifier, an output column's alias alone; off and len span its quotes) */
     TK_RX, TK_RXI, TK_NRX, TK_NRXI, /* s100 (2): ~, ~*, !~, !~* (never in a stored text) */
     TK_LB, TK_RB, /* s100 (3): [ and ], current_schemas' subscript alone (any other refused by name) */
+    TK_AMP, /* D42 #6 (arrays slice A4): &, PostgreSQL's bitwise AND of integers (never in a stored text) */
 };
 
 /* s100: the front ends' forms a statement takes (st->pgx), none in a stored text: format 1's binders, the frozen
  * binary's and the auditor's, read none, so s97's doors refuse each by name (CREATE VIEW, the view re-bind, every CHECK
- * and generated text). Set by the parser where each is taken, never by a token scan */
+ * and generated text). Set by the parser where each is taken, never by a token scan. (D42 #6: 16 bits, every one a
+ * form's; the parser's, sql_stmt's and pgx_form's alike) */
 enum { PGX_QUOTED = 1, /* "name": an output column's alias, an ORDER BY key naming one */
        PGX_QCALL = 2,  /* pg_catalog.f(...) */
        PGX_REGEX = 4,  /* ~, ~*, !~, !~* */
        PGX_SCHEMAS = 8,   /* = ANY (current_schemas(b)), (current_schemas(b))[k] */
-       PGX_SERIES = 16 }; /* D42 #6: generate_series(...) in FROM (a set-returning function: no binder of format 1 has one) */
+       PGX_SERIES = 16,   /* D42 #6: generate_series(...) in FROM (a set-returning function: no binder of format 1 has one) */
+       PGX_BITAND = 32,   /* D42 #6 (arrays A4): a & b */
+       PGX_INDEXDEF = 64, /* D42 #6 (arrays A5): pg_get_indexdef(...) (it reads the catalog at the read point) */
+       PGX_TRIM = 128,    /* D42 #6: TRIM([LEADING | TRAILING | BOTH] [chars] FROM x) and trim, ltrim, rtrim of two
+                           * arguments (format 1's TRIM takes one, spaces alone) */
+       PGX_ARRAY = 256,  /* D42 #6 (catalog arrays, stage 1): x[i], a catalog array's element */
+       /* psql 14's \d from 512 (psql4) */
+       PGX_OPERATOR = 512, /* a OPERATOR(pg_catalog.~) b: the qualified operator form (the regular expression operators) */
+       PGX_COLLATE = 1024, /* x COLLATE pg_catalog.default, "default", "C", "POSIX": imagedb's one collation, C's */
+       PGX_CATFN = 2048 }; /* psql 14's catalog functions: pg_table_is_visible, pg_relation_is_publishable, format_type,
+                            * pg_get_constraintdef (each reads the catalog at the read point) */
 
 typedef struct sql_tok {
     uint8_t kind;
@@ -93,7 +105,15 @@ enum { FN_ABS = 1, FN_SIGN, FN_ROUND, FN_CEIL, FN_FLOOR, FN_MOD, FN_LENGTH, FN_S
        FN_OCTET_LENGTH, /* F3d: a TEXT's or a BYTEA's bytes */
        FN_CURRENT_SCHEMA, FN_CURRENT_DATABASE, FN_VERSION, /* s89 (C): PostgreSQL's, a constant each (never in stored text) */
        FN_PG_GET_EXPR, /* N (s96): pg_get_expr(adbin, adrelid [, pretty]): pg_attrdef's text as is (never in stored text) */
-       FN_CURRENT_SCHEMAS }; /* s100 (3): (current_schemas(b))[k], element k of PostgreSQL's list (sub: k, 0x80 for TRUE): the parser's */
+       FN_CURRENT_SCHEMAS, /* s100 (3): (current_schemas(b))[k], element k of PostgreSQL's list (sub: k, 0x80 for TRUE): the parser's */
+       FN_BITAND,          /* D42 #6 (arrays A4): a & b, the parser's (no name calls it): two INT64s (never in stored text) */
+       FN_PG_GET_INDEXDEF, /* D42 #6 (arrays A5): pg_get_indexdef(oid [, column, pretty]) at the read point (never in stored text) */
+       FN_SUBSCRIPT,       /* D42 #6 (catalog arrays, stage 1): a[i], the parser's (no name calls it): a catalog array's
+                            * element (PostgreSQL's int2), NULL outside its bounds (never in stored text) */
+       /* psql4 (psql 14's \d; PGX_CATFN, never in stored text): each reads the catalog at the read point (imdb_xenv.catfn) */
+       FN_PG_TABLE_IS_VISIBLE, FN_PG_RELATION_IS_PUBLISHABLE, FN_FORMAT_TYPE, FN_PG_GET_CONSTRAINTDEF,
+       FN_REGCLASS_TEXT, FN_REGTYPE_TEXT, /* x::regclass::text, x::regtype::text of an OID x: its name's text (the parser's) */
+       FN_COLLATE };        /* x COLLATE "default" (PGX_COLLATE; the parser's): x itself, a TEXT (a CHAR's its text) */
 
 /* col op a (BETWEEN: a AND b), today's form, whose literals bind to the column (an index may serve it); or with lx a
  * residual: a boolean tree (1c), tested on every row that passed the bound conjuncts, kept when TRUE */
@@ -334,7 +354,7 @@ typedef struct sql_stmt {
     bool s89_call;                              /* s89 (C): it calls current_schema, current_database or version: never in a view */
     bool bcomment;                              /* s89 (M5): a block comment anywhere in its text (a stored text holds none) */
     bool dcast;                                 /* s97 (D40 #20): a :: cast anywhere in its text (a stored text holds none) */
-    uint8_t pgx;                                /* s100: the front ends' forms it takes (PGX_*: a stored text holds none) */
+    uint16_t pgx;                               /* s100: the front ends' forms it takes (PGX_*: a stored text holds none) */
     uint8_t srf;                                /* D42 #6: a FROM's generate_series(start, stop [, step]): this nested
                                                  * statement is SELECT of its arguments alone (no FROM, no column), whose
                                                  * one row rset_prepare makes the series of (srf_rows); 0 for any other */
@@ -456,6 +476,8 @@ typedef struct imdb_xnode {
     uint16_t dparam;         /* N2a: EX_LIT, a describe's $n with no value (an untyped NULL here): the type its use gives it
                               * (x_type_null) is the parameter's, recorded */
     uint8_t width;           /* N2a: EX_COL, an INT64 column's width (16, 32; 0 a BIGINT's): a $n compared with it described so */
+    uint8_t pgoid;           /* psql4: EX_COL, a catalog view's oid column (IMDB_COL_PGOID): a string literal of an OID's
+                              * digits beside it is that OID (oid_lit) */
 } imdb_xnode;
 
 #define IMDB_X_MAX_SCALE 38
@@ -557,6 +579,9 @@ typedef struct imdb_xenv {
      * error if needed) */
     const imdb_db *edb;
     uint64_t enum_snap;
+    /* D42 #6 (arrays A5): a function that reads the catalog at the statement's read point (pg_get_indexdef) on its arguments:
+     * the executor's; NULL in a bind-only pass and wherever no catalog can be read (an internal error if needed) */
+    int (*catfn)(void *ctx, uint8_t fn, const imdb_xval *a, uint8_t nargs, imdb_xval *out, imdb_err *e);
 } imdb_xenv;
 /* the tree at k on a row (columns by the bound col) and the aggregates' final values (slots); env may be NULL (no
  * cancellation: constants) */
@@ -646,16 +671,54 @@ enum {
     IMDB_INFO_PG_ATTRDEF, IMDB_INFO_PG_DESCRIPTION,
     IMDB_INFO_PG_DATABASE, /* s100: pgjdbc's getCatalogs */
     IMDB_INFO_PG_CONSTRAINT, IMDB_INFO_PG_INDEX, /* P3 (D42 #6) */
+    IMDB_INFO_PG_AM, IMDB_INFO_PG_SETTINGS, /* D42 #6, arrays slice A2 and A1 (pgjdbc's getIndexInfo, getImportedKeys) */
+    /* psql4 (psql 14's \d): pg_collation's rows; the rest built empty with PostgreSQL 14's columns (imagedb has no
+     * publication, trigger or inheritance; pg_trigger's array and node-tree columns not built: QUESTIONS.md C2) */
+    IMDB_INFO_PG_COLLATION, IMDB_INFO_PG_PUBLICATION, IMDB_INFO_PG_PUBLICATION_REL, IMDB_INFO_PG_TRIGGER,
+    IMDB_INFO_PG_INHERITS,
 };
+/* psql4: a catalog view's column of PostgreSQL's type oid (an INT64 here) marks its row set's column so (in memory alone: a
+ * catalog view's row set is built for a statement, never a stored schema), where a string literal of an OID's digits
+ * compares as that OID (PostgreSQL's unknown-typed literal read as an oid: psql's c.oid = '16394') */
+#define IMDB_COL_PGOID 0x80
+bool imdb_info_oid_col(int which, uint16_t c);
+/* psql4: the relation an OID names at snap (pg_class's: a table, its key's index, an index, a view, a sequence): *kind its
+ * relkind ('r', 'i', 'v', 'S'), 0 for none there; name its name */
+int imdb_pg_rel_of(imdb_db *db, uint64_t snap, int64_t oid, char *kind, char name[IMDB_MAX_IDENT + 32], imdb_err *e);
+/* psql4: pg_get_constraintdef(oid [, pretty]) at snap, PostgreSQL 14's text for imagedb's constraints (PRIMARY KEY (..),
+ * UNIQUE (..), CHECK (its text as imagedb keeps it), FOREIGN KEY (..) REFERENCES t(..) [ON UPDATE ..] [ON DELETE ..]);
+ * *found false (NULL) for an OID pg_constraint lists as none there; qualify: a FOREIGN KEY's parent written public.t */
+int imdb_pg_constraintdef(imdb_db *db, uint64_t snap, int64_t oid, bool qualify, imdb_buf *out, bool *found, imdb_err *e);
+/* psql4: format_type(type, typmod) at snap, PostgreSQL 14's SQL spelling of a type pg_type lists (an ENUM's its name,
+ * quoted as quote_identifier would); *found false for an OID of no type there ("???", PostgreSQL's); typmod INT64_MIN: none
+ * given (regtypeout's, format_type(t, NULL)) */
+int imdb_pg_format_type(imdb_db *db, uint64_t snap, int64_t typid, int64_t typmod, bool qualify, imdb_buf *out, bool *found,
+                        imdb_err *e); /* qualify: an ENUM written public.name (a search_path without public) */
 struct imdb_role;
 int imdb_info_find(const char *qualified);
-int imdb_info_build(imdb_db *db, int which, uint64_t snap, const struct imdb_role *role, bool rows, imdb_result *r,
-                    imdb_err *e);
+/* ss: the session reading it (pg_settings' rows are its settings; NULL where no session reads, which pg_settings refuses) */
+int imdb_info_build(imdb_db *db, int which, uint64_t snap, const struct imdb_role *role, const imdb_session *ss, bool rows,
+                    imdb_result *r, imdb_err *e);
 unsigned long imdb_test_info_builds(void); /* the tests': builds with rows so far */
+/* D42 #6 (arrays A1): pg_settings' rows (sql_exec.c, beside SHOW: one function gives both their values) into r, whose
+ * columns imdb_info_build set: the settings pgjdbc reads, each as ss's SHOW gives it */
+int imdb_pg_settings_rows(const imdb_session *ss, imdb_result *r, imdb_err *e);/* D42 #6 (arrays A1): PostgreSQL's max_index_keys as imagedb's: the most columns an index of its holds (a key's, a CREATE
+ * INDEX's), what pgjdbc's getImportedKeys bounds a FOREIGN KEY's positions by (PostgreSQL's 32 is its build's INDEX_MAX_KEYS) */
+#define IMDB_PG_MAX_INDEX_KEYS (IMDB_MAX_KEY_COLS > IMDB_MAX_INDEX_COLS ? IMDB_MAX_KEY_COLS : IMDB_MAX_INDEX_COLS)
+/* D42 #6 (arrays A5): pg_get_indexdef(oid [, column, pretty]) at read point snap: *found false (the answer NULL) for an OID
+ * pg_class lists as no index there; else out PostgreSQL 14's text: column 0 the whole definition (pg_indexes' indexdef: one
+ * speller), column k the k-th key column's name, past the columns or below 0 the empty text; qualify: the table's name
+ * written public.t (pretty false, or a search_path without public) */
+int imdb_pg_indexdef(imdb_db *db, uint64_t snap, int64_t oid, int64_t column, bool qualify, imdb_buf *out, bool *found,
+                     imdb_err *e);
+/* D42 #6 (arrays A5): name as PostgreSQL 14's quote_identifier writes it (quoted, a " doubled, where it is no plain lower-case
+ * name or is a keyword PostgreSQL reserves in any category) */
+void imdb_pg_quote_ident(imdb_buf *b, const char *name);
 /* s100 (1): ::regclass and ::regtype's catalog (sql_info.c): a PostgreSQL type name's column (imdb_pg_type_oid gives its
  * OID), a pg_catalog relation's bootstrap OID (0: none), a public relation's OID from pg_class's rows at snap (0: none) */
 bool imdb_pg_type_named(const char *name, bool sql_names, struct imdb_column *c);
 uint32_t imdb_pg_catalog_rel(const char *name);
+const char *imdb_pg_catalog_rel_name(int64_t oid); /* psql4: the other way, NULL for none */
 int imdb_pg_relation_oid(imdb_db *db, uint64_t snap, const char *name, uint32_t *oid, imdb_err *e);
 /* sql_exec.c's result builders, for sql_info.c: a row (zeroed), a value into its cell (TEXT copied into the result),
  * the TEXT pointers made at the end */

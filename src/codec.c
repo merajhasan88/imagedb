@@ -89,11 +89,16 @@ const char *imdb_type_name(uint8_t t)
     case IMDB_T_INTERVAL: return "INTERVAL";
     case IMDB_T_ENUM: return "ENUM";
     case IMDB_T_CHAR: return "CHAR"; /* format 2 */
+    case IMDB_T_I2ARRAY: return "catalog array (int2vector, smallint[])"; /* D42 #6: a catalog view's alone */
     }
     return "?";
 }
 
-bool imdb_type_bytes(uint8_t t) { return t == IMDB_T_TEXT || t == IMDB_T_UUID || t == IMDB_T_BYTEA || t == IMDB_T_CHAR; }
+bool imdb_type_bytes(uint8_t t)
+{
+    return t == IMDB_T_TEXT || t == IMDB_T_UUID || t == IMDB_T_BYTEA || t == IMDB_T_CHAR ||
+           t == IMDB_T_I2ARRAY; /* D42 #6: its int16s copied with a row set's cell, as a TEXT's bytes */
+}
 
 bool imdb_type_is_int(uint8_t t) { return !imdb_type_bytes(t); }
 

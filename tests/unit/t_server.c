@@ -637,10 +637,15 @@ typedef struct canceller {
     atomic_bool stop;
 } canceller;
 
+/* D40 #37 (m58: t_server_cancel sat 23 minutes after its own failed writes): each imdbc_cancel wakes the reader's wait for
+ * bytes (client.c's c_wait), which then waits its whole timeout again, so a canceller without end kept a reader whose
+ * server never answered waiting without end. Bounded: 60 s of cancels (one that ends a statement does so in milliseconds),
+ * after which the reader's own 20 s timeout fails the test and it goes on */
 static void *cancel_later(void *arg)
 {
     canceller *k = arg;
-    while (!atomic_load(&k->stop)) {
+    uint64_t t0 = imdb_mono_ns();
+    while (!atomic_load(&k->stop) && imdb_mono_ns() - t0 < 60ull * 1000000000ull) {
         imdbc_cancel(k->c);
         usleep(20000);
     }
@@ -8900,15 +8905,22 @@ static void t_server_pg_spool_race(void)
     }
 }
 
-/* P1, the 23:5x review's 7 (a measure, recorded, never asserted; skipped unless IMDB_PG_SPOOL_MEASURE is set): the engine
- * thread writes a portal's whole spool in its first Execute's turn, so another session's statement waits that out with the
- * statement's own run. A result near the 1 GiB statement cap (big2 x 26 of big: 4,160,000 rows of 5 cells in a capacity of
- * 4,194,304 rows, 1,006,632,960 bytes: the cap counts the cells' doubled capacity, and a join's rows are capped at 4,194,304)
- * fetched 10 rows by a v3 portal (its spool written) and, apart, whole (its replies spilled past the connection's
- * room, read by a reader as they come); meanwhile an IMDBWIR1 session sends SELECT 1 again and again: each wait's longest
- * and the first part's time printed. As measured 12-01 (portals): every try was refused by a cap before any spool
- * was written (the result cap; "a join of more than 4194304 rows"; the 1 GiB statement_memory, 909 ms into the run, the
- * SELECT 1s waiting up to 907 ms): the spool's own write cost is NOT measured yet, the shape to be made smaller */
+/* P1, the 23:5x review's 7, reshaped (12-01, BRIEF-ARRAYS-3: the first shape was refused by a cap before any spool was
+ * written: the result cap; "a join of more than 4194304 rows"; the 1 GiB statement_memory): a measure, recorded, never
+ * asserted on its times, skipped unless IMDB_PG_SPOOL_MEASURE is set. The engine thread writes a portal's whole spool in
+ * its first Execute's turn, so another session's statement waits that out with the statement's own run. The shape now: a
+ * plain table of 400,000 rows, no join (4 x 100,000 by INSERT ... SELECT FROM generate_series, pgbench's way), each row an
+ * INT64 key, two INT64s and a TEXT of about 101 bytes; its SELECT's result 400,000 x 4 cells of 48 bytes (76,800,000) and
+ * about 40,400,000 bytes of text, about 117 MB: past PGX_BYTES (16 MiB, its connection's) and this server's reply budget
+ * (64 MiB, set here), so a portal fetched in parts holds it in a spool file; well under the statement's memory (no budget:
+ * the 1 GiB result cap, whose check counts the cells' doubled capacity, 524,288 rows: 100,663,296 bytes, and the text's
+ * buffer, at most 64 MiB: about 168 MB); no join (no 4,194,304-row cap). The portal fetches 10 rows (its run and its
+ * spool's write, one engine turn), then the rest 50,000 at a time from its spool; apart, the same SELECT is fetched whole
+ * (its replies past the budget spilled, read as they come); meanwhile an IMDBWIR1 session sends SELECT 1 again and again.
+ * Printed: each phase's time and SELECT 1's longest wait in it, the spool's bytes held; the spool's write time is the first
+ * part's less the whole fetch's run to its first row (the same statement's run), an estimate. CHECKED: a spool WAS written
+ * (an imagedb spool file open and server.spool.held_bytes past 0 after the first part; the portal's parts' rows every row):
+ * a run that wrote none says so and fails */
 typedef struct {
     imdbc *b;
     _Atomic bool stop;
@@ -8932,8 +8944,11 @@ static void t_server_pg_spool_measure(void)
 {
     if (!getenv("IMDB_PG_SPOOL_MEASURE")) return;
     g_nomem = true; /* (no memory budget: the statement cap its 1 GiB, not a budget's quarter) */
+    imdbs_opts o;
+    memset(&o, 0, sizeof o);
+    o.reply_budget = 64u << 20; /* (the result past it too, as past its connection's 16 MiB) */
     imdbs *s = NULL;
-    imdb_db *db = serve_pg(&s, NULL);
+    imdb_db *db = serve_pg(&s, &o);
     CHECK(db);
     if (!db) return;
     imdbc *a = login("admin", "pw-admin");
@@ -8942,36 +8957,106 @@ static void t_server_pg_spool_measure(void)
         unserve(db, s);
         return;
     }
-    load_rows(a, 400);
-    static const char big[] = "SELECT a.id, b.id AS bid, a.v, b.v AS bv, a.id + b.id AS s FROM big2 AS a, big AS b WHERE b.id < 26"; /* (5 cells a row) */
-    for (int mode = 0; mode < 2; mode++) { /* 0: a portal of 10 rows (its spool); 1: the same whole */
-        pgc c;
-        char err[300], code[8];
-        CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
-        PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    enum { NROWS = 400000, PART = 50000 };
+    reply r = {0};
+    SOFT(q1(a, "CREATE TABLE wide (id INT64 PRIMARY KEY, a INT64, b INT64, t TEXT)", &r) == 0 && !r.nerr);
+    uint64_t tl = imdb_mono_ns();
+    for (int k = 0; k < NROWS / 100000; k++) { /* (pgbench's load: 100,000 rows a statement) */
+        char ins[512];
+        snprintf(ins, sizeof ins, "INSERT INTO wide SELECT g.n, g.n * 7, g.n %% 1000, 'row ' || CAST(g.n AS TEXT) || ' %s' FROM "
+                 "generate_series(%d, %d) AS g(n)", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                 k * 100000 + 1, (k + 1) * 100000);
+        memset(&r, 0, sizeof r);
+        if (q1(a, ins, &r) || r.nerr) fprintf(stderr, "    load %d: rc %d, code %u: %s\n", k, r.rc, r.err_code, r.err);
+        CHECK(!r.rc && !r.nerr);
+    }
+    fprintf(stderr, "    loaded %d rows in %llu ms\n", (int)NROWS, (unsigned long long)((imdb_mono_ns() - tl) / 1000000u));
+    static const char sel[] = "SELECT id, a, b, t FROM wide ORDER BY id";
+    int64_t base = imdbsp_live();
+    pgc c;
+    char err[300], code[8], lg[512];
+    CHECK(pg_open(&c, "admin", "pw-admin", false, err, sizeof err, code) == 0);
+    /* (1) whole: the statement's run (to its first DataRow), its replies sent past the budget as they come */
+    uint64_t run_ms = 0;
+    {
         sel1_arg sa = {.b = a};
         pthread_t th;
         CHECK(pthread_create(&th, NULL, sel1_thr, &sa) == 0);
         usleep(200000);
-        uint64_t t0 = imdb_mono_ns(), h = FNV0, rows = 0, n0 = counts_of(s).requests;
-        char lg[512];
-        px_parse(c.fd, "", big, 0, NULL);
-        px_bind(c.fd, "p", "", 0, NULL, 0, 0);
-        px_exec(c.fd, "p", mode ? 0 : 10);
+        uint64_t t0 = imdb_mono_ns(), rows = 0;
+        px_parse(c.fd, "", sel, 0, NULL);
+        px_bind(c.fd, "", "", 0, NULL, 0, 0);
+        px_exec(c.fd, "", 0);
         pg_send(c.fd, 'S', NULL, 0);
-        if (!mode) SOFT(requests_past(s, n0 + 3)); /* (a reader that waits: the spool's write is all in the Execute's turn) */
-        pg_hashed(&c, lg, sizeof lg, &rows, &h);
-        uint64_t first_ms = (imdb_mono_ns() - t0) / 1000000u;
+        for (;;) {
+            char t;
+            uint8_t *mb = NULL;
+            uint32_t n;
+            if (pg_msg(c.fd, &t, &mb, &n, false)) break;
+            if (t == 'D' && !rows++) run_ms = (imdb_mono_ns() - t0) / 1000000u;
+            free(mb);
+            if (t == 'Z') break;
+        }
+        uint64_t all_ms = (imdb_mono_ns() - t0) / 1000000u;
         atomic_store(&sa.stop, true);
         pthread_join(th, NULL);
-        imdbs_counts cn = counts_of(s);
-        fprintf(stderr, "    %s: %s (%s), %llu rows in %llu ms; another session's SELECT 1: %llu runs, its longest wait %llu ms; "
-                        "spool held %llu bytes\n", mode ? "whole" : "a portal of 10 rows", lg, g_pg_emsg, (unsigned long long)rows,
-                (unsigned long long)first_ms, (unsigned long long)sa.n, (unsigned long long)sa.max_ms,
-                (unsigned long long)cn.spool_held);
-        PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
-        close(c.fd);
+        fprintf(stderr, "    whole: %llu rows, its first at %llu ms (the run), all at %llu ms; another session's SELECT 1: %llu "
+                        "runs, its longest wait %llu ms\n", (unsigned long long)rows, (unsigned long long)run_ms,
+                (unsigned long long)all_ms, (unsigned long long)sa.n, (unsigned long long)sa.max_ms);
+        SOFT(rows == NROWS);
+        SOFT(spool_files(base)); /* (its replies' spill, if any, gone with them) */
     }
+    /* (2) a portal in a block: 10 rows (the run and the spool's write, one engine turn) */
+    PGQ(&c, "BEGIN", "C[BEGIN] Z[T]");
+    sel1_arg s1 = {.b = a};
+    pthread_t th1;
+    CHECK(pthread_create(&th1, NULL, sel1_thr, &s1) == 0);
+    usleep(200000);
+    uint64_t t0 = imdb_mono_ns(), h = FNV0, rows = 0, n0 = counts_of(s).requests;
+    px_parse(c.fd, "", sel, 0, NULL);
+    px_bind(c.fd, "p", "", 0, NULL, 0, 0);
+    px_exec(c.fd, "p", 10);
+    pg_send(c.fd, 'S', NULL, 0);
+    SOFT(requests_past(s, n0 + 3)); /* (a reader that waits: the spool's write is all in the Execute's turn) */
+    pg_hashed(&c, lg, sizeof lg, &rows, &h);
+    uint64_t first_ms = (imdb_mono_ns() - t0) / 1000000u;
+    atomic_store(&s1.stop, true);
+    pthread_join(th1, NULL);
+    int64_t live = imdbsp_live();
+    imdbs_counts cn = counts_of(s);
+    bool wrote = live > base && cn.spool_held > 0 && !strcmp(lg, "1 2 s Z[T]") && rows == 10;
+    if (!wrote)
+        fprintf(stderr, "    NO SPOOL WRITTEN: the first part %s (%s), %llu rows; spool files %lld (before %lld), held %llu bytes\n",
+                lg, g_pg_emsg, (unsigned long long)rows, (long long)live, (long long)base, (unsigned long long)cn.spool_held);
+    CHECK(wrote);
+    /* (3) the rest from its spool, PART rows an Execute */
+    sel1_arg s2 = {.b = a};
+    pthread_t th2;
+    CHECK(pthread_create(&th2, NULL, sel1_thr, &s2) == 0);
+    uint64_t t1 = imdb_mono_ns(), parts = 0;
+    for (int k = 0; wrote && k < NROWS / PART + 1; k++) {
+        uint64_t got = 0;
+        px_exec(c.fd, "p", PART);
+        pg_send(c.fd, 'S', NULL, 0);
+        pg_hashed(&c, lg, sizeof lg, &got, &h);
+        rows += got, parts++;
+        if (strcmp(lg, "s Z[T]")) break; /* its last part: C[SELECT n] Z[T] */
+    }
+    uint64_t rest_ms = (imdb_mono_ns() - t1) / 1000000u;
+    atomic_store(&s2.stop, true);
+    pthread_join(th2, NULL);
+    fprintf(stderr, "    a portal: its first 10 rows at %llu ms (the run and the spool's write; SELECT 1's longest wait %llu ms, "
+                    "%llu runs), the spool %llu bytes held, its write about %lld ms (the first part less the whole fetch's run, "
+                    "%llu ms); the rest, %llu parts of up to %d rows, in %llu ms (%s; SELECT 1's longest wait %llu ms, %llu runs); "
+                    "%llu rows in all\n",
+            (unsigned long long)first_ms, (unsigned long long)s1.max_ms, (unsigned long long)s1.n,
+            (unsigned long long)cn.spool_held, (long long)first_ms - (long long)run_ms, (unsigned long long)run_ms,
+            (unsigned long long)parts, (int)PART, (unsigned long long)rest_ms, lg, (unsigned long long)s2.max_ms,
+            (unsigned long long)s2.n, (unsigned long long)rows);
+    CHECK(!wrote || rows == NROWS); /* (every row through the spool's parts) */
+    PGQ(&c, "ROLLBACK", "C[ROLLBACK] Z[I]");
+    SOFT(spool_files(base)); /* (its file gone with the portal) */
+    close(c.fd);
     imdbc_close(a);
     unserve(db, s);
 }

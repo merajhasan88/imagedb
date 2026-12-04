@@ -38,8 +38,15 @@ typedef enum imdb_type {
     IMDB_T_CHAR = 14,       /* format 2, slice 5: CHAR(n), n in the column's vlen; a value its bytes padded with blanks to
                              * exactly n characters (one encoding); compared, hashed and keyed stripped of trailing blanks
                              * (PostgreSQL's bpchar: imdb_char_strip); a format-2 container's alone */
+    /* D42 #6 (catalog arrays, stage 1): an engine-internal band past IMDB_T_LAST that no stored structure admits (every
+     * schema decoder and imdb_value_check refuse a tag past it; no column, parameter or stored text has one): values the
+     * catalog views alone make, living in one statement's row sets */
+    IMDB_T_I2ARRAY = 0xE0,  /* PostgreSQL's int2vector (scale 0: its lower bound) and smallint[] (scale 1): s the elements,
+                             * little-endian int16s, len their bytes (twice their count, at most IMDB_MAX_COLS of them), no
+                             * NULL element; read by a subscript and IS NULL alone (sql_exec.c res_arrays: never a result's) */
 } imdb_type;
 #define IMDB_T_LAST IMDB_T_CHAR /* the highest tag a schema may hold (a format-1 container's IMDB_T_ENUM) */
+_Static_assert(IMDB_T_I2ARRAY > IMDB_T_LAST, "the catalog array's tag past every stored one");
 #define IMDB_UUID_LEN 16
 
 #define IMDB_COL_PK       0x01

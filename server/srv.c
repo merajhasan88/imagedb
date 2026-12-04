@@ -2106,24 +2106,21 @@ static int pgsp_part(imdbs *s, conn *c, pgport *p, uint64_t end, imdbw_buf *b, i
                            k < 0 ? strerror(errno) : "it ends before its rows");
             break;
         }
-        imdb_rd rd;
-        imdb_rd_init(&rd, rb, (size_t)k);
         size_t used = 0, need = 0;
-        while (sent < end && imdb_rd_left(&rd) >= IMDBW_HEAD) {
-            uint32_t len = imdb_rd_u32(&rd);
-            uint8_t ty = imdb_rd_u8(&rd);
-            if (len < 1 || len > IMDBW_FRAME_MAX || (ty != IMDBW_ROWS && ty != PGO_TZ)) {
-                rc = imdb_fail(e, IMDB_ERR_CORRUPT, "a portal's spool file holds a frame of another kind: the portal is closed");
+        while (sent < end && (size_t)k - used >= IMDBW_HEAD) {
+            size_t fl = 0;
+            uint8_t ty = 0;
+            int fr = imdbsp_frame(rb + used, (size_t)k - used, PGO_TZ, &fl, &ty, e); /* (spool.c: the pure parse, fuzz_pgsp's) */
+            if (fr < 0) { /* a frame of another kind: e named it */
+                rc = fr;
                 break;
             }
-            size_t fl = 4u + (size_t)len;
-            if (fl > (size_t)k - used) { /* the frame runs past this read */
+            if (!fr) { /* the frame runs past this read */
                 need = fl;
                 break;
             }
             imdbw_put(b, rb + used, fl);
             used += fl;
-            rd.off = used;
             if (b->err) {
                 rc = imdb_fail(e, IMDB_ERR_NOMEM, "out of memory");
                 break;

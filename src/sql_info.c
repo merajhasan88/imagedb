@@ -24,6 +24,14 @@ typedef struct icol {
     uint8_t type;
 } icol;
 
+/* D42 #6 (catalog arrays): an IMDB_T_I2ARRAY column's lower bound, PostgreSQL's: smallint[] (pg_constraint's conkey,
+ * confkey) from 1, int2vector (pg_index's indkey, indoption) from 0; 0 for every other column (not a field of icol, whose
+ * ~200 two-member initializers -Wmissing-field-initializers would refuse) */
+static uint8_t icol_lb(const icol *c)
+{
+    return c->type == IMDB_T_I2ARRAY && (!strcmp(c->name, "conkey") || !strcmp(c->name, "confkey"));
+}
+
 #define T IMDB_T_TEXT
 #define I IMDB_T_INT64
 static const icol c_tables[] = {{"table_catalog", T}, {"table_schema", T}, {"table_name", T}, {"table_type", T},
@@ -57,37 +65,79 @@ static const icol c_pgidx[] = {{"schemaname", T}, {"tablename", T}, {"indexname"
 /* N (s96): pg_catalog's core, PostgreSQL 14's columns that introspection reads first (oid columns INT64: int8 on the wire; a
  * "char" TEXT; enumsortorder an INT64 ordinal, PostgreSQL's real) */
 #define B IMDB_T_BOOL
-static const icol c_pgns[] = {{"oid", I}, {"nspname", T}, {"nspowner", I}};
-static const icol c_pgclass[] = {{"oid", I},         {"relname", T},     {"relnamespace", I},   {"relkind", T},
-                                 {"relowner", I},    {"relnatts", I},    {"relhasindex", B},    {"relpersistence", T},
-                                 {"relispartition", B}};
-static const icol c_pgattr[] = {{"attrelid", I},   {"attname", T},    {"atttypid", I},   {"attlen", I},
+/* psql4: PostgreSQL's oid, an INT64 here (imdb_info_build); its row set's column IMDB_COL_PGOID (read_catalog), where a
+ * string literal of an OID's digits compares as that OID (no type of imagedb's: the tag no column's) */
+#define ICOL_OID 0xF0
+#define O ICOL_OID
+static const icol c_pgns[] = {{"oid", O}, {"nspname", T}, {"nspowner", O}};
+/* D42 #6 (arrays A2, A3: pgjdbc's getIndexInfo joins pg_am by relam and reads an index's reltuples and relpages): appended,
+ * the first three's places kept (imdb_pg_relation_oid reads them by place); reltuples PostgreSQL's real, a FLOAT64 here */
+static const icol c_pgclass[] = {{"oid", O},         {"relname", T},     {"relnamespace", O},   {"relkind", T},
+                                 {"relowner", O},    {"relnatts", I},    {"relhasindex", B},    {"relpersistence", T},
+                                 {"relispartition", B}, {"relam", O},    {"relpages", I},       {"reltuples", IMDB_T_FLOAT64},
+                                 /* psql4 (psql 14's \d): appended, every earlier place kept */
+                                 {"relchecks", I}, {"relhasrules", B}, {"relhastriggers", B}, {"relrowsecurity", B},
+                                 {"relforcerowsecurity", B}, {"reltablespace", O}, {"reloftype", O}, {"relreplident", T},
+                                 {"reltoastrelid", O}, {"relpartbound", T}};
+/* D42 #6 (arrays A2): pg_am, PostgreSQL 14's columns (amhandler a regproc: its name as TEXT; amtype a "char") */
+static const icol c_pgam[] = {{"oid", O}, {"amname", T}, {"amhandler", T}, {"amtype", T}};
+/* D42 #6 (arrays A1): pg_settings, PostgreSQL 14's columns but enumvals (a text[]: catalog arrays are QUESTIONS.md's B);
+ * sourceline an integer, pending_restart a boolean */
+static const icol c_pgsettings[] = {{"name", T},       {"setting", T},  {"unit", T},       {"category", T},
+                                    {"short_desc", T}, {"extra_desc", T}, {"context", T},   {"vartype", T},
+                                    {"source", T},     {"min_val", T},  {"max_val", T},    {"boot_val", T},
+                                    {"reset_val", T},  {"sourcefile", T}, {"sourceline", I}, {"pending_restart", B}};
+static const icol c_pgattr[] = {{"attrelid", O},   {"attname", T},    {"atttypid", O},   {"attlen", I},
                                 {"attnum", I},     {"atttypmod", I},  {"attnotnull", B}, {"atthasdef", B},
-                                {"attidentity", T}, {"attgenerated", T}, {"attisdropped", B}};
-static const icol c_pgtype[] = {{"oid", I},          {"typname", T},    {"typnamespace", I}, {"typlen", I},
-                                {"typtype", T},      {"typcategory", T}, {"typbasetype", I}, {"typtypmod", I},
-                                {"typnotnull", B},   {"typelem", I},     {"typarray", I}};
-static const icol c_pgenum[] = {{"oid", I}, {"enumtypid", I}, {"enumsortorder", I}, {"enumlabel", T}};
-static const icol c_pgattrdef[] = {{"oid", I}, {"adrelid", I}, {"adnum", I}, {"adbin", T}}; /* adbin the text (pg_get_expr) */
-static const icol c_pgdesc[] = {{"objoid", I}, {"classoid", I}, {"objsubid", I}, {"description", T}};
+                                {"attidentity", T}, {"attgenerated", T}, {"attisdropped", B},
+                                {"attcollation", O}}; /* psql4: appended */
+static const icol c_pgtype[] = {{"oid", O},          {"typname", T},    {"typnamespace", O}, {"typlen", I},
+                                {"typtype", T},      {"typcategory", T}, {"typbasetype", O}, {"typtypmod", I},
+                                {"typnotnull", B},   {"typelem", O},     {"typarray", O},
+                                {"typcollation", O}}; /* psql4: appended */
+static const icol c_pgenum[] = {{"oid", O}, {"enumtypid", O}, {"enumsortorder", I}, {"enumlabel", T}};
+static const icol c_pgattrdef[] = {{"oid", O}, {"adrelid", O}, {"adnum", I}, {"adbin", T}}; /* adbin the text (pg_get_expr) */
+static const icol c_pgdesc[] = {{"objoid", O}, {"classoid", O}, {"objsubid", I}, {"description", T}};
 /* s100: the one database (pgjdbc's getCatalogs reads datname WHERE datallowconn) */
-static const icol c_pgdb[] = {{"oid", I},          {"datname", T},       {"datdba", I},       {"encoding", I},
+static const icol c_pgdb[] = {{"oid", O},          {"datname", T},       {"datdba", O},       {"encoding", I},
                               {"datcollate", T},   {"datctype", T},      {"datistemplate", B}, {"datallowconn", B},
-                              {"datconnlimit", I}, {"dattablespace", I}};
+                              {"datconnlimit", I}, {"dattablespace", O}};
 /* P3 (D42 #6): pg_constraint and pg_index, PostgreSQL 14's columns that need no array (conkey, confkey, the operator
  * arrays and conbin; indkey, indcollation, indclass and indoption: QUESTIONS.md Q2); "char" columns TEXT, smallint INT64 */
-static const icol c_pgcon[] = {{"oid", I},           {"conname", T},       {"connamespace", I}, {"contype", T},
-                               {"condeferrable", B}, {"condeferred", B},   {"convalidated", B}, {"conrelid", I},
-                               {"contypid", I},      {"conindid", I},      {"conparentid", I},  {"confrelid", I},
+static const icol c_pgcon[] = {{"oid", O},           {"conname", T},       {"connamespace", O}, {"contype", T},
+                               {"condeferrable", B}, {"condeferred", B},   {"convalidated", B}, {"conrelid", O},
+                               {"contypid", O},      {"conindid", O},      {"conparentid", O},  {"confrelid", O},
                                {"confupdtype", T},   {"confdeltype", T},   {"confmatchtype", T}, {"conislocal", B},
-                               {"coninhcount", I},   {"connoinherit", B}};
-static const icol c_pgindex[] = {{"indexrelid", I},   {"indrelid", I},      {"indnatts", I},       {"indnkeyatts", I},
+                               {"coninhcount", I},   {"connoinherit", B},
+                               /* D42 #6 (catalog arrays, stage 1): appended (P3's places kept; SELECT * leaves them out:
+                                * res_arrays), smallint[] (lower bound 1) of pg_attribute's attnums */
+                               {"conkey", IMDB_T_I2ARRAY}, {"confkey", IMDB_T_I2ARRAY}};
+static const icol c_pgindex[] = {{"indexrelid", O},   {"indrelid", O},      {"indnatts", I},       {"indnkeyatts", I},
                                  {"indisunique", B},  {"indisprimary", B},  {"indisexclusion", B}, {"indimmediate", B},
                                  {"indisclustered", B}, {"indisvalid", B},  {"indcheckxmin", B},   {"indisready", B},
-                                 {"indislive", B},    {"indisreplident", B}, {"indexprs", T},      {"indpred", T}};
+                                 {"indislive", B},    {"indisreplident", B}, {"indexprs", T},      {"indpred", T},
+                                 /* D42 #6 (catalog arrays, stage 1): int2vector (lower bound 0), appended alike */
+                                 {"indkey", IMDB_T_I2ARRAY}, {"indoption", IMDB_T_I2ARRAY}};
+/* psql4 (psql 14's \d): pg_collation, PostgreSQL 14's columns; pg_publication, pg_publication_rel, pg_trigger and
+ * pg_inherits built empty with PostgreSQL 14's columns (imagedb has no publication, trigger or inheritance; pg_trigger's
+ * tgattr, an int2vector, not built: QUESTIONS.md C2), so a query over them answers as PostgreSQL's for a database
+ * without any: no row */
+static const icol c_pgcoll[] = {{"oid", O},          {"collname", T},     {"collnamespace", O}, {"collowner", O},
+                                {"collprovider", T}, {"collisdeterministic", B}, {"collencoding", I}, {"collcollate", T},
+                                {"collctype", T},    {"collversion", T}};
+static const icol c_pgpub[] = {{"oid", O},       {"pubname", T},   {"pubowner", O},    {"puballtables", B}, {"pubinsert", B},
+                               {"pubupdate", B}, {"pubdelete", B}, {"pubtruncate", B}, {"pubviaroot", B}};
+static const icol c_pgpubrel[] = {{"oid", O}, {"prpubid", O}, {"prrelid", O}};
+static const icol c_pgtrig[] = {{"oid", O},         {"tgrelid", O},        {"tgparentid", O},     {"tgname", T},
+                                {"tgfoid", O},      {"tgtype", I},         {"tgenabled", T},      {"tgisinternal", B},
+                                {"tgconstrrelid", O}, {"tgconstrindid", O}, {"tgconstraint", O},  {"tgdeferrable", B},
+                                {"tginitdeferred", B}, {"tgnargs", I},     {"tgargs", IMDB_T_BYTEA}, {"tgqual", T},
+                                {"tgoldtable", T},  {"tgnewtable", T}};
+static const icol c_pginh[] = {{"inhrelid", O}, {"inhparent", O}, {"inhseqno", I}, {"inhdetachpending", B}};
 #undef B
 #undef T
 #undef I
+#undef O
 
 static const struct {
     const char *name;
@@ -114,11 +164,25 @@ static const struct {
     [IMDB_INFO_PG_DATABASE] = {"pg_catalog.pg_database", c_pgdb, sizeof c_pgdb / sizeof *c_pgdb}, /* s100 */
     [IMDB_INFO_PG_CONSTRAINT] = {"pg_catalog.pg_constraint", c_pgcon, sizeof c_pgcon / sizeof *c_pgcon}, /* P3 */
     [IMDB_INFO_PG_INDEX] = {"pg_catalog.pg_index", c_pgindex, sizeof c_pgindex / sizeof *c_pgindex},
+    [IMDB_INFO_PG_AM] = {"pg_catalog.pg_am", c_pgam, sizeof c_pgam / sizeof *c_pgam}, /* D42 #6 (arrays A2) */
+    [IMDB_INFO_PG_SETTINGS] = {"pg_catalog.pg_settings", c_pgsettings, sizeof c_pgsettings / sizeof *c_pgsettings}, /* (A1) */
+    [IMDB_INFO_PG_COLLATION] = {"pg_catalog.pg_collation", c_pgcoll, sizeof c_pgcoll / sizeof *c_pgcoll}, /* psql4 */
+    [IMDB_INFO_PG_PUBLICATION] = {"pg_catalog.pg_publication", c_pgpub, sizeof c_pgpub / sizeof *c_pgpub},
+    [IMDB_INFO_PG_PUBLICATION_REL] = {"pg_catalog.pg_publication_rel", c_pgpubrel, sizeof c_pgpubrel / sizeof *c_pgpubrel},
+    [IMDB_INFO_PG_TRIGGER] = {"pg_catalog.pg_trigger", c_pgtrig, sizeof c_pgtrig / sizeof *c_pgtrig},
+    [IMDB_INFO_PG_INHERITS] = {"pg_catalog.pg_inherits", c_pginh, sizeof c_pginh / sizeof *c_pginh},
 };
 
 /* the tests': catalog views built with their rows (a statement builds each once at a read point: t_e4) */
 static _Atomic unsigned long g_builds;
 unsigned long imdb_test_info_builds(void) { return g_builds; }
+
+/* psql4: column c of view which is one of PostgreSQL's oid columns (its tag O) */
+bool imdb_info_oid_col(int which, uint16_t c)
+{
+    return which > 0 && which < (int)(sizeof views / sizeof *views) && views[which].name && c < views[which].ncols &&
+           views[which].cols[c].type == ICOL_OID;
+}
 
 int imdb_info_find(const char *qualified)
 {
@@ -173,6 +237,15 @@ static void ib_null(ib *b)
     memset(&v, 0, sizeof v);
     v.type = b->r->ctype[b->c];
     v.null = true;
+    imdb_sres_put(b->r, &b->row[b->c++], &v);
+}
+
+static void ib_f64(ib *b, double f) /* D42 #6 (arrays A3): a FLOAT64, held as its key */
+{
+    imdb_value v;
+    memset(&v, 0, sizeof v);
+    v.type = IMDB_T_FLOAT64;
+    v.i = imdb_f64_key(f);
     imdb_sres_put(b->r, &b->row[b->c++], &v);
 }
 
@@ -644,8 +717,76 @@ static int v_sequences(imdb_db *db, uint64_t snap, const imdb_role *role, ib *b)
     return IMDB_OK;
 }
 
+/* D42 #6 (arrays A5): PostgreSQL 14's quote_identifier: a name stays bare when it is lower-case letters, digits and _ (not
+ * a digit first) and no keyword PostgreSQL reserves in any category (pg_get_keywords()'s catcode R, C or T: its 14.24's
+ * list, recorded, .work/scratch/arrays/pg14-keywords.out), else it is quoted, a " doubled. imagedb's names are such plain
+ * ones (a quoted name names an output column alone), so only a keyword is quoted (a column named position or user) */
+static int kw_cmp(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
+
+void imdb_pg_quote_ident(imdb_buf *b, const char *name)
+{
+    static const char *const kw[] = { /* strcmp's order (bsearch) */
+        "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric",
+        "authorization", "between", "bigint", "binary", "bit", "boolean", "both", "case", "cast",
+        "char", "character", "check", "coalesce", "collate", "collation", "column", "concurrently", "constraint",
+        "create", "cross", "current_catalog", "current_date", "current_role", "current_schema", "current_time", "current_timestamp", "current_user",
+        "dec", "decimal", "default", "deferrable", "desc", "distinct", "do", "else", "end",
+        "except", "exists", "extract", "false", "fetch", "float", "for", "foreign", "freeze",
+        "from", "full", "grant", "greatest", "group", "grouping", "having", "ilike", "in",
+        "initially", "inner", "inout", "int", "integer", "intersect", "interval", "into", "is",
+        "isnull", "join", "lateral", "leading", "least", "left", "like", "limit", "localtime",
+        "localtimestamp", "national", "natural", "nchar", "none", "normalize", "not", "notnull", "null",
+        "nullif", "numeric", "offset", "on", "only", "or", "order", "out", "outer",
+        "overlaps", "overlay", "placing", "position", "precision", "primary", "real", "references", "returning",
+        "right", "row", "select", "session_user", "setof", "similar", "smallint", "some", "substring",
+        "symmetric", "table", "tablesample", "then", "time", "timestamp", "to", "trailing", "treat",
+        "trim", "true", "union", "unique", "user", "using", "values", "varchar", "variadic",
+        "verbose", "when", "where", "window", "with", "xmlattributes", "xmlconcat", "xmlelement", "xmlexists",
+        "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi", "xmlroot", "xmlserialize", "xmltable"};
+    bool plain = name[0] && !(name[0] >= '0' && name[0] <= '9');
+    for (const char *c = name; plain && *c; c++) plain = (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '_';
+    if (plain && !bsearch(&name, kw, sizeof kw / sizeof *kw, sizeof *kw, kw_cmp)) {
+        imdb_buf_put_str(b, name);
+        return;
+    }
+    imdb_buf_put_str(b, "\"");
+    for (const char *c = name; *c; c++) {
+        imdb_buf_put(b, c, 1);
+        if (*c == '"') imdb_buf_put(b, c, 1); /* "" */
+    }
+    imdb_buf_put_str(b, "\"");
+}
+
 /* PostgreSQL's spelling of an index (what tools parse): CREATE [UNIQUE] INDEX name ON public.t USING btree (a, b);
- * imagedb's ordered index is no btree, its spelling PostgreSQL's (README) */
+ * imagedb's ordered index is no btree, its spelling PostgreSQL's (README). D42 #6 (arrays A5): one speller for pg_indexes'
+ * indexdef and pg_get_indexdef (PostgreSQL's pg_indexes is pg_get_indexdef's text): index k of t (-1 the key's) at b's read
+ * point; column 0 the definition (qualify: ON public.t, else ON t), column c its c-th column's name, past its columns or
+ * below 1 nothing; every name as quote_identifier writes it */
+static void index_text(const ib *b, const imdb_table *t, int32_t k, int64_t column, bool qualify, imdb_buf *d)
+{
+    const imdb_index_def *x = k >= 0 ? &t->idx[k].d : NULL;
+    const imdb_schema *ks = key_s(b, t); /* f2keys K5: the read point's key */
+    uint8_t n = x ? x->ncols : (uint8_t)ks->npk;
+    if (column) {
+        if (column > 0 && column <= n)
+            imdb_pg_quote_ident(d, x ? t->s.cols[x->cols[column - 1]].name : ks->cols[ks->key[column - 1]].name);
+        return;
+    }
+    char name[IMDB_MAX_IDENT + 32];
+    if (x) snprintf(name, sizeof name, "%s", x->name);
+    else key_name(b, t, name, sizeof name);
+    imdb_buf_put_str(d, !x || (x->flags & IMDB_INDEX_UNIQUE) ? "CREATE UNIQUE INDEX " : "CREATE INDEX ");
+    imdb_pg_quote_ident(d, name);
+    imdb_buf_put_str(d, qualify ? " ON public." : " ON ");
+    imdb_pg_quote_ident(d, t->s.name);
+    imdb_buf_put_str(d, " USING btree (");
+    for (uint8_t c = 0; c < n; c++) {
+        if (c) imdb_buf_put_str(d, ", ");
+        imdb_pg_quote_ident(d, x ? t->s.cols[x->cols[c]].name : ks->cols[ks->key[c]].name);
+    }
+    imdb_buf_put_str(d, ")");
+}
+
 static int v_pg_indexes(imdb_db *db, uint64_t snap, ib *b)
 {
     imdb_buf d;
@@ -661,12 +802,7 @@ static int v_pg_indexes(imdb_db *db, uint64_t snap, ib *b)
             if (x) snprintf(name, sizeof name, "%s", x->name);
             else key_name(b, t, name, sizeof name);
             d.len = 0;
-            imdb_buf_printf(&d, "CREATE %sINDEX %s ON public.%s USING btree (", !x || (x->flags & IMDB_INDEX_UNIQUE) ? "UNIQUE " : "",
-                            name, t->s.name);
-            uint8_t n = x ? x->ncols : (uint8_t)ks->npk;
-            for (uint8_t c = 0; c < n; c++)
-                imdb_buf_printf(&d, "%s%s", c ? ", " : "", x ? t->s.cols[x->cols[c]].name : ks->cols[ks->key[c]].name);
-            imdb_buf_put_str(&d, ")");
+            index_text(b, t, k, 0, true, &d);
             if ((rc = imdb_buf_check(&d, b->e)) || (rc = ib_row(b))) break;
             ib_str(b, "public"), ib_str(b, t->s.name), ib_str(b, name), ib_null(b), ib_text(b, (const char *)d.p, d.len);
         }
@@ -766,18 +902,28 @@ bool imdb_pg_type_named(const char *name, bool sql_names, imdb_column *c)
 
 /* s100 (1): PostgreSQL 14's bootstrap OIDs of the catalog relations a client compares against ('pg_class'::regclass:
  * pgjdbc's getTables), each its own whether or not imagedb builds that relation (pg_index: not yet); 0 for any other */
+static const struct {
+    const char *name;
+    uint32_t oid;
+} pg_cat_rel[] = {{"pg_type", 1247},        {"pg_attribute", 1249}, {"pg_class", 1259}, {"pg_database", 1262},
+                  {"pg_attrdef", 2604},     {"pg_description", 2609}, {"pg_index", 2610}, {"pg_namespace", 2615},
+                  {"pg_constraint", 2606}, /* P3: PostgreSQL 14's, its search path's pg_catalog first, as pg_index's */
+                  {"pg_enum", 3501},
+                  {"pg_am", 2601}, {"pg_depend", 2608}}; /* D42 #6 (arrays): PostgreSQL 14's (pg14c.out) */
+
 uint32_t imdb_pg_catalog_rel(const char *name)
 {
-    static const struct {
-        const char *name;
-        uint32_t oid;
-    } k[] = {{"pg_type", 1247},        {"pg_attribute", 1249}, {"pg_class", 1259}, {"pg_database", 1262},
-             {"pg_attrdef", 2604},     {"pg_description", 2609}, {"pg_index", 2610}, {"pg_namespace", 2615},
-             {"pg_constraint", 2606}, /* P3: PostgreSQL 14's, its search path's pg_catalog first, as pg_index's */
-             {"pg_enum", 3501}};
-    for (size_t i = 0; i < sizeof k / sizeof *k; i++)
-        if (!strcmp(name, k[i].name)) return k[i].oid;
+    for (size_t i = 0; i < sizeof pg_cat_rel / sizeof *pg_cat_rel; i++)
+        if (!strcmp(name, pg_cat_rel[i].name)) return pg_cat_rel[i].oid;
     return 0;
+}
+
+/* psql4: the other way: the bootstrap relation an OID names (its name), NULL for none (x::regclass::text of 1259: pg_class) */
+const char *imdb_pg_catalog_rel_name(int64_t oid)
+{
+    for (size_t i = 0; i < sizeof pg_cat_rel / sizeof *pg_cat_rel; i++)
+        if (pg_cat_rel[i].oid == oid) return pg_cat_rel[i].name;
+    return NULL;
 }
 
 /* s100 (1): a relation of schema public by its name, its OID as pg_class's own rows at snap give it (built here as a read
@@ -788,7 +934,7 @@ int imdb_pg_relation_oid(imdb_db *db, uint64_t snap, const char *name, uint32_t 
     imdb_result_init(&r);
     *oid = 0;
     size_t nl = strlen(name);
-    int rc = imdb_info_build(db, IMDB_INFO_PG_CLASS, snap, NULL, true, &r, e);
+    int rc = imdb_info_build(db, IMDB_INFO_PG_CLASS, snap, NULL, NULL, true, &r, e);
     for (uint64_t i = 0; !rc && i < r.nrows; i++) { /* oid, relname, relnamespace: c_pgclass's first three */
         const imdb_cell *c = &r.cells[i * r.ncols];
         if (c[2].v.i == PG_NS_PUBLIC && c[1].v.len == nl && !memcmp(c[1].v.s, name, nl)) {
@@ -856,12 +1002,60 @@ static int v_pg_namespace(ib *b)
     return IMDB_OK;
 }
 
-static int pg_class_row(ib *b, uint32_t oid, const char *name, const char *kind, int64_t natts, bool hasindex)
+/* D42 #6 (arrays A2, A3): relam, relpages and reltuples as PostgreSQL 14 shows a relation just made and never vacuumed or
+ * analyzed (recorded, .work/scratch/arrays/pg14.out): a table heap's (2), no pages, its tuples unknown (-1); an index btree's
+ * (403), built empty (one page, its metapage; no tuples); a view no access method, no pages, -1; a sequence one page and one
+ * tuple. imagedb keeps no planner statistics and has no pages, so these are constants: PostgreSQL's after a load or an
+ * ANALYZE count what it holds (a difference, README) */
+enum { PG_AM_HEAP = 2, PG_AM_BTREE = 403 };
+/* psql4: PostgreSQL 14's bootstrap collations (pg_collation.dat: default, C, POSIX; on checkd.sh's list to record) */
+enum { PG_COLL_DEFAULT = 100, PG_COLL_C = 950, PG_COLL_POSIX = 951 };
+
+/* psql4 (psql 14's \d reads them, the values PostgreSQL 14 gave P3's tables, pgref-p3.out): relchecks a table's CHECKs;
+ * relhastriggers true for a table on either side of a FOREIGN KEY (PostgreSQL's referential integrity triggers: psql
+ * lists FOREIGN KEYs and "Referenced by" only then); no rule, row security, tablespace of its own, row type or TOAST
+ * table (imagedb keeps none: PostgreSQL's 0 for a table without one), replica identity d (default) for a table, n for
+ * the rest (PostgreSQL's RelationBuildLocalRelation), no partition bound */
+static int pg_class_row(ib *b, uint32_t oid, const char *name, const char *kind, int64_t natts, bool hasindex, int64_t checks,
+                        bool triggers)
 {
     if (ib_row(b)) return b->e->code;
     ib_int(b, oid), ib_str(b, name), ib_int(b, PG_NS_PUBLIC), ib_str(b, kind), ib_int(b, PG_SUPERUSER), ib_int(b, natts);
     ib_bool(b, hasindex), ib_str(b, "p"), ib_bool(b, false);
+    bool tab = kind[0] == 'r', idx = kind[0] == 'i', seq = kind[0] == 'S';
+    ib_int(b, tab ? PG_AM_HEAP : idx ? PG_AM_BTREE : 0), ib_int(b, idx || seq ? 1 : 0), ib_f64(b, idx ? 0.0 : seq ? 1.0 : -1.0);
+    ib_int(b, checks), ib_bool(b, false), ib_bool(b, triggers), ib_bool(b, false), ib_bool(b, false), ib_int(b, 0), ib_int(b, 0);
+    ib_str(b, tab ? "d" : "n"), ib_int(b, 0), ib_null(b);
     return IMDB_OK;
+}
+
+/* D42 #6 (arrays A2): the access methods imagedb's relations name in relam, PostgreSQL 14's rows for them: heap (a table's)
+ * and btree (an index's, imagedb's ordered index spelled PostgreSQL's, as pg_indexes spells it); PostgreSQL's hash, gist,
+ * gin, spgist and brin are not listed: no relation of imagedb's is one, and CREATE INDEX takes no USING */
+static int v_pg_am(ib *b)
+{
+    static const struct {
+        int64_t oid;
+        const char *name, *handler, *type;
+    } am[] = {{PG_AM_HEAP, "heap", "heap_tableam_handler", "t"}, {PG_AM_BTREE, "btree", "bthandler", "i"}};
+    for (size_t i = 0; i < sizeof am / sizeof *am; i++) {
+        if (ib_row(b)) return b->e->code;
+        ib_int(b, am[i].oid), ib_str(b, am[i].name), ib_str(b, am[i].handler), ib_str(b, am[i].type);
+    }
+    return IMDB_OK;
+}
+
+/* psql4: t has a FOREIGN KEY, or a table at snap has one naming t its parent (its relhastriggers) */
+static bool fk_either(const imdb_db *db, uint64_t snap, const imdb_table *t)
+{
+    if (t->hist.nfk) return true;
+    for (uint32_t i = 0; i < db->nt; i++) {
+        const imdb_table *u = db->t[i];
+        if (!u || !table_at(u, snap)) continue;
+        for (uint16_t f = 0; f < u->hist.nfk; f++)
+            if (u->hist.fk[f].parent < db->nt && db->t[u->hist.fk[f].parent] == t) return true;
+    }
+    return false;
 }
 
 /* tables (each followed by its key's index, as pg_indexes names it, and its indexes), views, sequences (an IDENTITY's
@@ -875,22 +1069,25 @@ static int v_pg_class(imdb_db *db, uint64_t snap, ib *b)
         if (!table_at(t, snap)) continue;
         /* relnatts: PostgreSQL's counts a dropped column's entry too (attnum's greatest): the positions' count */
         rc = pg_class_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 0), t->s.name, "r", t->hist.nvers ? t->hist.ntcol : t->s.ncols,
-                          key_s(b, t)->npk || t->nidx); /* f2keys K5: the read point's key */
+                          key_s(b, t)->npk || t->nidx, /* f2keys K5: the read point's key */
+                          t->hist.nchk, fk_either(db, snap, t)); /* psql4 */
         if (!rc && key_s(b, t)->npk) {
             key_name(b, t, name, sizeof name);
-            rc = pg_class_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 1), name, "i", key_s(b, t)->npk, false);
+            rc = pg_class_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 1), name, "i", key_s(b, t)->npk, false, 0, false);
         }
         for (uint32_t k = 0; !rc && k < t->nidx; k++)
-            rc = pg_class_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 2 + k), t->idx[k].d.name, "i", t->idx[k].d.ncols, false);
+            rc = pg_class_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 2 + k), t->idx[k].d.name, "i", t->idx[k].d.ncols, false, 0,
+                              false);
     }
     for (uint32_t i = 0; !rc && i < db->nviews; i++) {
         const imdb_view *v = &db->views[i];
-        if (view_at(v, snap)) rc = pg_class_row(b, imdb_pg_oid(IMDB_PGOID_VIEW, v->id, 0), v->name, "v", v->def ? v->def->ncols : 0, false);
+        if (view_at(v, snap)) rc = pg_class_row(b, imdb_pg_oid(IMDB_PGOID_VIEW, v->id, 0), v->name, "v", v->def ? v->def->ncols : 0, false,
+                                         0, false);
     }
     for (uint32_t i = 0; !rc && i < db->nseqs; i++) {
         const imdb_sequence *s = &db->seqs[i];
         if (s->created_at > snap || (s->dropped_at && snap >= s->dropped_at)) continue;
-        rc = pg_class_row(b, imdb_pg_oid(IMDB_PGOID_SEQUENCE, i, 0), s->d.name, "S", 3, false); /* (last_value, log_cnt, is_called) */
+        rc = pg_class_row(b, imdb_pg_oid(IMDB_PGOID_SEQUENCE, i, 0), s->d.name, "S", 3, false, 0, false); /* (last_value, log_cnt, is_called) */
     }
     return rc;
 }
@@ -901,6 +1098,7 @@ static int pg_attr_row(ib *b, uint32_t rel, const char *name, const imdb_column 
     if (ib_row(b)) return b->e->code;
     ib_int(b, rel), ib_str(b, name), ib_int(b, imdb_pg_type_oid(c)), ib_int(b, pg_len(c)), ib_int(b, num), ib_int(b, pg_typmod(c));
     ib_bool(b, notnull), ib_bool(b, hasdef), ib_str(b, ident), ib_str(b, gen), ib_bool(b, false);
+    ib_int(b, c->type == IMDB_T_TEXT || c->type == IMDB_T_CHAR ? PG_COLL_DEFAULT : 0); /* psql4: attcollation, its type's */
     return IMDB_OK;
 }
 
@@ -967,6 +1165,7 @@ static int v_pg_type(imdb_db *db, uint64_t snap, ib *b)
         if (ib_row(b)) return b->e->code;
         ib_int(b, bt[i].oid), ib_str(b, bt[i].name), ib_int(b, PG_NS_CATALOG), ib_int(b, bt[i].len), ib_str(b, "b");
         ib_str(b, bt[i].cat), ib_int(b, 0), ib_int(b, -1), ib_bool(b, false), ib_int(b, 0), ib_int(b, 0);
+        ib_int(b, !strcmp(bt[i].cat, "S") ? PG_COLL_DEFAULT : 0); /* psql4: typcollation (text, varchar, bpchar: default) */
     }
     for (uint32_t i = 0; i < db->nenums; i++) {
         const imdb_enum *t = &db->enums[i];
@@ -974,6 +1173,7 @@ static int v_pg_type(imdb_db *db, uint64_t snap, ib *b)
         if (ib_row(b)) return b->e->code;
         ib_int(b, imdb_pg_oid(IMDB_PGOID_ENUM, i + 1, 0)), ib_str(b, t->def->name), ib_int(b, PG_NS_PUBLIC), ib_int(b, 4);
         ib_str(b, "e"), ib_str(b, "E"), ib_int(b, 0), ib_int(b, -1), ib_bool(b, false), ib_int(b, 0), ib_int(b, 0);
+        ib_int(b, 0); /* psql4: typcollation (an ENUM none) */
     }
     return IMDB_OK;
 }
@@ -1014,13 +1214,73 @@ static const char *pg_fk_action(uint8_t a)
     }
 }
 
+/* ---- D42 #6 (catalog arrays, stage 1): the arrays' cells and the attnums they hold ---- */
+
+/* a catalog array's cell: n int16s, little-endian, at lower bound lb (0 int2vector, 1 smallint[]); n < 0 its NULL */
+static void ib_i2arr(ib *b, const int16_t *v, int n, uint8_t lb)
+{
+    uint8_t by[2 * IMDB_MAX_COLS];
+    imdb_value x;
+    memset(&x, 0, sizeof x);
+    x.type = IMDB_T_I2ARRAY;
+    x.scale = lb;
+    if (n < 0) {
+        x.null = true;
+    } else {
+        if (n > (int)IMDB_MAX_COLS) n = (int)IMDB_MAX_COLS; /* (never: a key, an index, a CHECK reads at most 64 columns) */
+        for (int i = 0; i < n; i++) by[2 * i] = (uint8_t)((uint16_t)v[i] & 0xFFu), by[2 * i + 1] = (uint8_t)((uint16_t)v[i] >> 8);
+        x.s = by;
+        x.len = (uint32_t)(2 * n);
+    }
+    imdb_sres_put(b->r, &b->row[b->c++], &x);
+}
+
+/* column c of t's live schema as pg_attribute numbers it: its position + 1 (tcol_of's), the column's index + 1 without a
+ * history (pg_attribute's rule, v_pg_attribute) */
+static int16_t attnum_of(const imdb_table *t, uint16_t c)
+{
+    uint16_t pos = 0;
+    return (int16_t)(tcol_of(t, c, &pos) ? pos + 1 : c + 1);
+}
+
+/* the key's k-th column at b's read point: key_s's schema, an older version's own positions where a format-2 ADD or DROP
+ * PRIMARY KEY moved the key (imdb_sver_at: key_s's version) */
+static int16_t key_attnum(const ib *b, const imdb_table *t, const imdb_schema *ks, uint8_t k)
+{
+    uint16_t c = ks->key[k];
+    if (!t->hist.nvers) return (int16_t)(c + 1);
+    if (ks == &t->s) return attnum_of(t, c);
+    const imdb_sver *v = imdb_sver_at(t, b->snap);
+    return (int16_t)(v ? v->pos[c] + 1 : c + 1);
+}
+
+/* a CHECK's columns, PostgreSQL's conkey order (pull_varattnos: ascending), as its compiled form binds them against the
+ * table's live schema (imdb_check_bind); -1 (NULL) where it reads none or no longer compiles (never a catalog's error) */
+static int check_attnums(const imdb_table *t, const imdb_chkref *ck, int16_t out[IMDB_MAX_COLS])
+{
+    uint64_t m = 0;
+    imdb_err ce = {0};
+    if (imdb_check_bind(&t->s, ck->text, ck->len, &m, &ce) || !m) return -1;
+    int n = 0;
+    for (uint16_t c = 0; c < t->s.ncols && c < 64; c++)
+        if (m >> c & 1u) {
+            int16_t a = attnum_of(t, c);
+            int j = n++;
+            for (; j > 0 && out[j - 1] > a; j--) out[j] = out[j - 1]; /* (insertion: positions follow column order anyway) */
+            out[j] = a;
+        }
+    return n ? n : -1;
+}
+
 static int pg_con_row(ib *b, uint32_t oid, const char *name, const char *type, uint32_t rel, uint32_t index, uint32_t frel,
-                      const char *upd, const char *del, bool noinherit)
+                      const char *upd, const char *del, bool noinherit, const int16_t *key, int nkey, const int16_t *fkey,
+                      int nfkey)
 {
     if (ib_row(b)) return b->e->code;
     ib_int(b, oid), ib_str(b, name), ib_int(b, PG_NS_PUBLIC), ib_str(b, type), ib_bool(b, false), ib_bool(b, false);
     ib_bool(b, true), ib_int(b, rel), ib_int(b, 0), ib_int(b, index), ib_int(b, 0), ib_int(b, frel);
     ib_str(b, upd), ib_str(b, del), ib_str(b, frel ? "s" : " "), ib_bool(b, true), ib_int(b, 0), ib_bool(b, noinherit);
+    ib_i2arr(b, key, nkey, 1), ib_i2arr(b, fkey, nfkey, 1); /* D42 #6: conkey, confkey (smallint[]) */
     return IMDB_OK;
 }
 
@@ -1032,20 +1292,24 @@ static int v_pg_constraint(imdb_db *db, uint64_t snap, ib *b)
         const imdb_table *t = db->t[i];
         if (!table_at(t, snap)) continue;
         uint32_t rel = imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 0);
-        if (key_s(b, t)->npk) { /* the read point's key (f2keys K5), table_constraints' */
+        int16_t ak[IMDB_MAX_COLS], af[IMDB_MAX_COLS]; /* D42 #6: conkey's and confkey's attnums */
+        const imdb_schema *ks = key_s(b, t);
+        if (ks->npk) { /* the read point's key (f2keys K5), table_constraints' */
             key_name(b, t, name, sizeof name);
+            for (uint8_t k = 0; k < ks->npk; k++) ak[k] = key_attnum(b, t, ks, k);
             rc = pg_con_row(b, imdb_pg_oid(IMDB_PGOID_CONSTRAINT, t->s.id, 0), name, "p", rel,
-                            imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 1), 0, " ", " ", true);
+                            imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 1), 0, " ", " ", true, ak, ks->npk, NULL, -1);
         }
         for (uint32_t k = 0; !rc && k < t->nidx; k++) { /* format 2's UNIQUE constraints (table_constraints' order) */
             const imdb_index_def *x = &t->idx[k].d;
             if (!(x->flags & IMDB_INDEX_CONSTRAINT)) continue; /* a CREATE UNIQUE INDEX: no constraint (PostgreSQL's) */
+            for (uint8_t c = 0; c < x->ncols; c++) ak[c] = attnum_of(t, x->cols[c]);
             rc = pg_con_row(b, imdb_pg_oid(IMDB_PGOID_CONSTRAINT, t->s.id, 1u + IMDB_MAX_CHECKS + IMDB_MAX_FKS + k), x->name, "u",
-                            rel, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 2 + k), 0, " ", " ", true);
+                            rel, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 2 + k), 0, " ", " ", true, ak, x->ncols, NULL, -1);
         }
         for (uint16_t k = 0; !rc && k < t->hist.nchk; k++)
             rc = pg_con_row(b, imdb_pg_oid(IMDB_PGOID_CONSTRAINT, t->s.id, 1u + k), t->hist.chk[k].name, "c", rel, 0, 0, " ",
-                            " ", false);
+                            " ", false, ak, check_attnums(t, &t->hist.chk[k], ak), NULL, -1);
         for (uint16_t f = 0; !rc && f < t->hist.nfk; f++) {
             const imdb_fk *fk = &t->hist.fk[f];
             const imdb_table *p = fk->parent < db->nt ? db->t[fk->parent] : NULL;
@@ -1057,35 +1321,45 @@ static int v_pg_constraint(imdb_db *db, uint64_t snap, ib *b)
                 int pc = col_at_pos(p, fk->pcols[k]);
                 key = pc >= 0 && key_place(p, pc) > 0;
             }
+            for (uint8_t k = 0; k < fk->ncols && k < IMDB_MAX_KEY_COLS; k++) /* D42 #6: positions, pg_attribute's attnum - 1 */
+                ak[k] = (int16_t)(fk->cols[k] + 1), af[k] = (int16_t)(fk->pcols[k] + 1);
             rc = pg_con_row(b, imdb_pg_oid(IMDB_PGOID_CONSTRAINT, t->s.id, 1u + IMDB_MAX_CHECKS + f), fk->name, "f", rel,
                             key ? imdb_pg_oid(IMDB_PGOID_TABLE, p->s.id, 1) : 0, p ? imdb_pg_oid(IMDB_PGOID_TABLE, p->s.id, 0) : 0,
-                            pg_fk_action(fk->on_update), pg_fk_action(fk->on_delete), true);
+                            pg_fk_action(fk->on_update), pg_fk_action(fk->on_delete), true, ak, fk->ncols, af, fk->ncols);
         }
     }
     return rc;
 }
 
-static int pg_index_row(ib *b, uint32_t oid, uint32_t rel, int64_t natts, bool unique, bool primary)
+/* D42 #6 (catalog arrays, stage 1): indkey the index's columns' attnums in its order, indoption as many zeros (an index of
+ * imagedb's ascends, NULLs last: PostgreSQL's 0 for each) */
+static int pg_index_row(ib *b, uint32_t oid, uint32_t rel, int64_t natts, bool unique, bool primary, const int16_t *key)
 {
+    static const int16_t zero[IMDB_MAX_COLS];
     if (ib_row(b)) return b->e->code;
     ib_int(b, oid), ib_int(b, rel), ib_int(b, natts), ib_int(b, natts), ib_bool(b, unique), ib_bool(b, primary);
     ib_bool(b, false), ib_bool(b, true), ib_bool(b, false), ib_bool(b, true), ib_bool(b, false), ib_bool(b, true);
     ib_bool(b, true), ib_bool(b, false), ib_null(b), ib_null(b);
+    ib_i2arr(b, key, (int)natts, 0), ib_i2arr(b, zero, (int)natts, 0); /* indkey, indoption (int2vector) */
     return IMDB_OK;
 }
 
 static int v_pg_index(imdb_db *db, uint64_t snap, ib *b)
 {
     int rc = IMDB_OK;
+    int16_t ak[IMDB_MAX_COLS];
     for (uint32_t i = 0; !rc && i < db->nt; i++) {
         const imdb_table *t = db->t[i];
         if (!table_at(t, snap)) continue;
         uint32_t rel = imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 0);
         const imdb_schema *ks = key_s(b, t); /* the read point's key (f2keys K5), pg_indexes' */
-        if (ks->npk) rc = pg_index_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 1), rel, ks->npk, true, true);
-        for (uint32_t k = 0; !rc && k < t->nidx; k++)
+        for (uint8_t k = 0; k < ks->npk; k++) ak[k] = key_attnum(b, t, ks, k);
+        if (ks->npk) rc = pg_index_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 1), rel, ks->npk, true, true, ak);
+        for (uint32_t k = 0; !rc && k < t->nidx; k++) {
+            for (uint8_t c = 0; c < t->idx[k].d.ncols; c++) ak[c] = attnum_of(t, t->idx[k].d.cols[c]);
             rc = pg_index_row(b, imdb_pg_oid(IMDB_PGOID_TABLE, t->s.id, 2 + k), rel, t->idx[k].d.ncols,
-                              (t->idx[k].d.flags & IMDB_INDEX_UNIQUE) != 0, false);
+                              (t->idx[k].d.flags & IMDB_INDEX_UNIQUE) != 0, false, ak);
+        }
     }
     return rc;
 }
@@ -1120,8 +1394,216 @@ static int v_pg_attrdef(imdb_db *db, uint64_t snap, ib *b)
     return rc;
 }
 
-int imdb_info_build(imdb_db *db, int which, uint64_t snap, const struct imdb_role *role, bool rows, imdb_result *r,
-                    imdb_err *e)
+/* D42 #6 (arrays A5): pg_get_indexdef's catalog half (sql_internal.h): the OID read as imdb_pg_oid makes an index's (a
+ * table's block: 1 its key's, 2 + k its index k's), the index pg_index lists at snap (its table there, its key the read
+ * point's: key_s), spelled by index_text */
+int imdb_pg_indexdef(imdb_db *db, uint64_t snap, int64_t oid, int64_t column, bool qualify, imdb_buf *out, bool *found,
+                     imdb_err *e)
+{
+    *found = false;
+    if (oid < PGOID_TABLE0 || oid >= PGOID_VIEW0) return IMDB_OK;
+    uint64_t rel = (uint64_t)(oid - PGOID_TABLE0) / PGOID_TABLE_BLOCK, sub = (uint64_t)(oid - PGOID_TABLE0) % PGOID_TABLE_BLOCK;
+    const imdb_table *t = NULL;
+    for (uint32_t i = 0; !t && i < db->nt; i++) /* (by id, as pg_class makes its OIDs) */
+        if (db->t[i] && db->t[i]->s.id == rel && table_at(db->t[i], snap)) t = db->t[i];
+    if (!t || sub == 0) return IMDB_OK;
+    ib b = {.e = e, .snap = snap};
+    if (sub == 1 && !key_s(&b, t)->npk) return IMDB_OK; /* keyless at the read point: no key's index there */
+    if (sub >= 2 && sub - 2 >= t->nidx) return IMDB_OK;
+    if (names_make(db, snap, &b)) return e->code;
+    index_text(&b, t, sub == 1 ? -1 : (int32_t)(sub - 2), column, qualify, out);
+    imdb_free(b.names);
+    *found = true;
+    return imdb_buf_check(out, e);
+}
+
+/* ---- psql4 (psql 14's \d): pg_collation's rows, and the catalog halves of pg_table_is_visible, pg_relation_is_publishable,
+ * x::regclass::text, format_type and pg_get_constraintdef, each reading the OIDs imdb_pg_oid makes as pg_class and
+ * pg_constraint list them at the read point ---- */
+
+/* PostgreSQL 14's three bootstrap collations (its initdb adds the locales' too: imagedb orders TEXT by its bytes alone, C's
+ * order, which all three name here: pg_database's datcollate C) */
+static int v_pg_collation(ib *b)
+{
+    static const struct {
+        int64_t oid;
+        const char *name, *prov, *coll;
+    } k[] = {{PG_COLL_DEFAULT, "default", "d", ""}, {PG_COLL_C, "C", "c", "C"}, {PG_COLL_POSIX, "POSIX", "c", "POSIX"}};
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
+        if (ib_row(b)) return b->e->code;
+        ib_int(b, k[i].oid), ib_str(b, k[i].name), ib_int(b, PG_NS_CATALOG), ib_int(b, PG_SUPERUSER), ib_str(b, k[i].prov);
+        ib_bool(b, true), ib_int(b, -1), ib_str(b, k[i].coll), ib_str(b, k[i].coll), ib_null(b);
+    }
+    return IMDB_OK;
+}
+
+/* the live table at snap whose id is id (pg_class's OIDs are made by id) */
+static const imdb_table *table_of_id(const imdb_db *db, uint64_t id, uint64_t snap)
+{
+    for (uint32_t i = 0; i < db->nt; i++)
+        if (db->t[i] && db->t[i]->s.id == id && table_at(db->t[i], snap)) return db->t[i];
+    return NULL;
+}
+
+int imdb_pg_rel_of(imdb_db *db, uint64_t snap, int64_t oid, char *kind, char name[IMDB_MAX_IDENT + 32], imdb_err *e)
+{
+    *kind = 0;
+    name[0] = 0;
+    if (oid >= PGOID_TABLE0 && oid < PGOID_VIEW0) {
+        uint64_t rel = (uint64_t)(oid - PGOID_TABLE0) / PGOID_TABLE_BLOCK, sub = (uint64_t)(oid - PGOID_TABLE0) % PGOID_TABLE_BLOCK;
+        const imdb_table *t = table_of_id(db, rel, snap);
+        if (!t) return IMDB_OK;
+        if (sub == 0) {
+            snprintf(name, IMDB_MAX_IDENT + 32, "%s", t->s.name);
+            *kind = 'r';
+            return IMDB_OK;
+        }
+        ib b = {.e = e, .snap = snap};
+        if (sub == 1) { /* the read point's key's index (pg_class's row), none below a format-2 ADD PRIMARY KEY */
+            if (!key_s(&b, t)->npk) return IMDB_OK;
+            if (names_make(db, snap, &b)) return e->code;
+            key_name(&b, t, name, IMDB_MAX_IDENT + 32);
+            imdb_free(b.names);
+            *kind = 'i';
+            return IMDB_OK;
+        }
+        if (sub - 2 >= t->nidx) return IMDB_OK;
+        snprintf(name, IMDB_MAX_IDENT + 32, "%s", t->idx[sub - 2].d.name);
+        *kind = 'i';
+        return IMDB_OK;
+    }
+    if (oid >= PGOID_VIEW0 && oid < PGOID_SEQ0) {
+        for (uint32_t i = 0; i < db->nviews; i++) {
+            const imdb_view *v = &db->views[i];
+            if (v->id == (uint64_t)(oid - PGOID_VIEW0) && view_at(v, snap)) {
+                snprintf(name, IMDB_MAX_IDENT + 32, "%s", v->name);
+                *kind = 'v';
+                return IMDB_OK;
+            }
+        }
+        return IMDB_OK;
+    }
+    if (oid >= PGOID_SEQ0 && oid < PGOID_ENUM0 && (uint64_t)(oid - PGOID_SEQ0) < db->nseqs) { /* by place, as v_pg_class */
+        const imdb_sequence *s = &db->seqs[oid - PGOID_SEQ0];
+        if (s->created_at > snap || (s->dropped_at && snap >= s->dropped_at)) return IMDB_OK;
+        snprintf(name, IMDB_MAX_IDENT + 32, "%s", s->d.name);
+        *kind = 'S';
+    }
+    return IMDB_OK;
+}
+
+/* PostgreSQL 14's format_type_extended for the types pg_type lists here: the SQL spelling, a typmod's (n), (p,s) where one
+ * is given (>= 0); bpchar with -1 given its own name (PostgreSQL's: CHARACTER alone means CHARACTER(1)) */
+int imdb_pg_format_type(imdb_db *db, uint64_t snap, int64_t typid, int64_t typmod, bool qualify, imdb_buf *out, bool *found,
+                        imdb_err *e)
+{
+    static const struct {
+        int64_t oid;
+        const char *name;
+    } k[] = {{16, "boolean"},  {17, "bytea"},  {20, "bigint"}, {21, "smallint"}, {23, "integer"}, {25, "text"},
+             {701, "double precision"}, {1082, "date"}, {1083, "time without time zone"},
+             {1114, "timestamp without time zone"}, {1184, "timestamp with time zone"}, {1186, "interval"}, {2950, "uuid"}};
+    char m[48];
+    bool given = typmod != INT64_MIN, mod = given && typmod >= 4;
+    *found = true;
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++)
+        if (k[i].oid == typid) {
+            imdb_buf_put_str(out, k[i].name);
+            return imdb_buf_check(out, e);
+        }
+    switch (typid) {
+    case 1043: /* varchar */
+        imdb_buf_put_str(out, "character varying");
+        if (mod) snprintf(m, sizeof m, "(%lld)", (long long)(typmod - 4)), imdb_buf_put_str(out, m);
+        return imdb_buf_check(out, e);
+    case 1042: /* bpchar */
+        imdb_buf_put_str(out, mod ? "character" : given ? "bpchar" : "character");
+        if (mod) snprintf(m, sizeof m, "(%lld)", (long long)(typmod - 4)), imdb_buf_put_str(out, m);
+        return imdb_buf_check(out, e);
+    case 1700: /* numeric */
+        imdb_buf_put_str(out, "numeric");
+        if (mod)
+            snprintf(m, sizeof m, "(%lld,%lld)", (long long)(((typmod - 4) >> 16) & 0xFFFF), (long long)((typmod - 4) & 0xFFFF)),
+                imdb_buf_put_str(out, m);
+        return imdb_buf_check(out, e);
+    default: break;
+    }
+    for (uint32_t i = 0; i < db->nenums; i++) { /* an ENUM's name (v_pg_type's OIDs), quoted as quote_identifier does */
+        const imdb_enum *t = &db->enums[i];
+        if (!enum_at(t, snap) || (int64_t)imdb_pg_oid(IMDB_PGOID_ENUM, i + 1, 0) != typid) continue;
+        if (qualify) imdb_buf_put_str(out, "public.");
+        imdb_pg_quote_ident(out, t->def->name);
+        return imdb_buf_check(out, e);
+    }
+    *found = false;
+    return IMDB_OK;
+}
+
+/* the columns at positions pos[0..n) of t, by name as quote_identifier writes them, comma-separated */
+static void pos_list(const imdb_table *t, const uint16_t *pos, uint8_t n, imdb_buf *d)
+{
+    for (uint8_t k = 0; k < n; k++) {
+        int c = col_at_pos(t, pos[k]);
+        if (k) imdb_buf_put_str(d, ", ");
+        imdb_pg_quote_ident(d, c >= 0 ? t->s.cols[c].name : "?"); /* (a live constraint names live columns) */
+    }
+}
+
+int imdb_pg_constraintdef(imdb_db *db, uint64_t snap, int64_t oid, bool qualify, imdb_buf *out, bool *found, imdb_err *e)
+{
+    *found = false;
+    if (oid < PGOID_CON0 || oid >= PGOID_CON0 + (int64_t)IMDB_MAX_TABLES * PGOID_CON_BLOCK) return IMDB_OK;
+    uint64_t id = (uint64_t)(oid - PGOID_CON0) / PGOID_CON_BLOCK, sub = (uint64_t)(oid - PGOID_CON0) % PGOID_CON_BLOCK;
+    const imdb_table *t = table_of_id(db, id, snap);
+    if (!t) return IMDB_OK;
+    ib b = {.e = e, .snap = snap};
+    const imdb_schema *ks = key_s(&b, t); /* the read point's key (f2keys K5), pg_constraint's */
+    if (sub == 0) {
+        if (!ks->npk) return IMDB_OK;
+        imdb_buf_put_str(out, "PRIMARY KEY (");
+        for (uint16_t c = 0; c < ks->npk; c++) {
+            if (c) imdb_buf_put_str(out, ", ");
+            imdb_pg_quote_ident(out, ks->cols[ks->key[c]].name);
+        }
+    } else if (sub <= IMDB_MAX_CHECKS) { /* its text as imagedb keeps it (PostgreSQL's deparse differs: README) */
+        if (sub - 1 >= t->hist.nchk) return IMDB_OK;
+        imdb_buf_put_str(out, "CHECK (");
+        imdb_buf_put(out, t->hist.chk[sub - 1].text, t->hist.chk[sub - 1].len);
+    } else if (sub <= IMDB_MAX_CHECKS + IMDB_MAX_FKS) {
+        uint64_t f = sub - 1 - IMDB_MAX_CHECKS;
+        if (f >= t->hist.nfk) return IMDB_OK;
+        const imdb_fk *fk = &t->hist.fk[f];
+        const imdb_table *p = fk->parent < db->nt ? db->t[fk->parent] : NULL;
+        if (!p) return IMDB_OK;
+        imdb_buf_put_str(out, "FOREIGN KEY (");
+        pos_list(t, fk->cols, fk->ncols, out);
+        imdb_buf_put_str(out, qualify ? ") REFERENCES public." : ") REFERENCES ");
+        imdb_pg_quote_ident(out, p->s.name);
+        imdb_buf_put_str(out, "(");
+        pos_list(p, fk->pcols, fk->ncols, out);
+        imdb_buf_put_str(out, ")");
+        static const char *const act[] = {"", "RESTRICT", "CASCADE", "SET NULL", "SET DEFAULT"}; /* IMDB_FK_*'s order */
+        if (fk->on_update && fk->on_update < 5) imdb_buf_put_str(out, " ON UPDATE "), imdb_buf_put_str(out, act[fk->on_update]);
+        if (fk->on_delete && fk->on_delete < 5) imdb_buf_put_str(out, " ON DELETE "), imdb_buf_put_str(out, act[fk->on_delete]);
+        *found = true;
+        return imdb_buf_check(out, e);
+    } else { /* format 2's UNIQUE constraint, by its index */
+        uint64_t k = sub - 1 - IMDB_MAX_CHECKS - IMDB_MAX_FKS;
+        if (k >= t->nidx || !(t->idx[k].d.flags & IMDB_INDEX_CONSTRAINT)) return IMDB_OK;
+        const imdb_index_def *x = &t->idx[k].d;
+        imdb_buf_put_str(out, "UNIQUE (");
+        for (uint8_t c = 0; c < x->ncols; c++) {
+            if (c) imdb_buf_put_str(out, ", ");
+            imdb_pg_quote_ident(out, t->s.cols[x->cols[c]].name);
+        }
+    }
+    imdb_buf_put_str(out, ")");
+    *found = true;
+    return imdb_buf_check(out, e);
+}
+
+int imdb_info_build(imdb_db *db, int which, uint64_t snap, const struct imdb_role *role, const imdb_session *ss, bool rows,
+                    imdb_result *r, imdb_err *e)
 {
     if (which <= 0 || which >= (int)(sizeof views / sizeof *views) || !views[which].name)
         return imdb_fail(e, IMDB_ERR_STATE, "no such catalog view");
@@ -1129,7 +1611,8 @@ int imdb_info_build(imdb_db *db, int which, uint64_t snap, const struct imdb_rol
     r->has_rows = true;
     for (uint16_t c = 0; c < views[which].ncols; c++) {
         snprintf(r->names[c], sizeof r->names[c], "%s", views[which].cols[c].name);
-        r->ctype[c] = views[which].cols[c].type;
+        r->ctype[c] = views[which].cols[c].type == ICOL_OID ? IMDB_T_INT64 : views[which].cols[c].type; /* psql4: an oid (O) */
+        r->cscale[c] = icol_lb(&views[which].cols[c]); /* D42 #6: a catalog array's lower bound */
     }
     if (!rows) return IMDB_OK;
     g_builds++;
@@ -1158,6 +1641,16 @@ int imdb_info_build(imdb_db *db, int which, uint64_t snap, const struct imdb_rol
     case IMDB_INFO_PG_DATABASE: rc = v_pg_database(&b); break; /* s100 */
     case IMDB_INFO_PG_CONSTRAINT: rc = v_pg_constraint(db, snap, &b); break; /* P3 */
     case IMDB_INFO_PG_INDEX: rc = v_pg_index(db, snap, &b); break;
+    case IMDB_INFO_PG_AM: rc = v_pg_am(&b); break; /* D42 #6 (arrays A2) */
+    case IMDB_INFO_PG_COLLATION: rc = v_pg_collation(&b); break; /* psql4 */
+    case IMDB_INFO_PG_PUBLICATION: /* psql4: none of these in imagedb: no row (PostgreSQL's for a database without any) */
+    case IMDB_INFO_PG_PUBLICATION_REL:
+    case IMDB_INFO_PG_TRIGGER:
+    case IMDB_INFO_PG_INHERITS: rc = IMDB_OK; break;
+    case IMDB_INFO_PG_SETTINGS: /* (A1): the session's settings (sql_exec.c, beside SHOW), at no read point: PostgreSQL's
+                                 * pg_settings is the session's now, AS OF too */
+        rc = ss ? imdb_pg_settings_rows(ss, r, e) : imdb_fail(e, IMDB_ERR_STATE, "pg_settings read with no session");
+        break;
     default: rc = v_pg_indexes(db, snap, &b); break;
     }
     imdb_free(b.names);

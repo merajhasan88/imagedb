@@ -1270,6 +1270,7 @@ void pgfe_oid_type(uint32_t oid, uint8_t *type, uint8_t *width)
     case 2950: *type = IMDB_T_UUID; break;
     case 17: *type = IMDB_T_BYTEA; break;
     case 1186: *type = IMDB_T_INTERVAL; break;
+    case 22: case 1005: *type = IMDB_T_I2ARRAY; break; /* D42 #6: int2vector, int2[]: the declaration refused by name (no parameter takes one) */
     default: *type = 0; break; /* 0, numeric (its use's scale), unknown, another: its uses decide */
     }
 }
@@ -1496,6 +1497,8 @@ int pgfe_bin_param(uint32_t oid, const uint8_t *b, uint32_t n, imdb_value *v, im
         if (memchr(b, 0, n) || !imdb_utf8_valid(b, n, NULL)) return imdb_fail(e, IMDB_ERR_INVALID, "a binary text that is not UTF-8 without NUL");
         v->type = IMDB_T_TEXT, v->s = b, v->len = n;
         return IMDB_OK;
+    case 22: case 1005: /* D42 #6: by name */
+        return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a binary value of a catalog array (int2vector, smallint[]: OID %u): no parameter takes one", oid);
     default: return imdb_fail(e, IMDB_ERR_UNSUPPORTED, "a binary value of type OID %u", oid);
     }
 }
