@@ -225,8 +225,9 @@ static void t_txn_conflict_statement_time(void)
 }
 
 /* A primary key held only by a row committed after the snapshot: conflict. Held
- * by a row the snapshot sees (even one deleted since): an ordinary duplicate,
- * and the transaction goes on. */
+ * by a row the snapshot sees and still live: an ordinary duplicate, and the
+ * transaction goes on. Held by a row the snapshot sees but deleted since (the
+ * key free now, D42 9b): conflict. */
 static void t_txn_duplicate_vs_conflict(void)
 {
     imdb_session a, b;
@@ -236,13 +237,18 @@ static void t_txn_duplicate_vs_conflict(void)
     CHECK(sval(&a, "SELECT COUNT(*) FROM t") == 2);
     SRUN(&b, "DELETE FROM t WHERE id = 2");
     CHECK(srun(&a, "INSERT INTO t VALUES (1, 1, 1)") == IMDB_ERR_CONSTRAINT);
-    CHECK(srun(&a, "INSERT INTO t VALUES (2, 2, 2)") == IMDB_ERR_CONSTRAINT); /* A still sees row 2 */
     CHECK(!a.txn.doomed);
     SRUN(&a, "INSERT INTO t VALUES (7, 7, 70)");
     SRUN(&b, "INSERT INTO t VALUES (9, 9, 90)");
     CHECK(srun(&a, "INSERT INTO t VALUES (9, 9, 99)") == IMDB_ERR_CONFLICT && a.txn.doomed);
     SRUN(&a, "ROLLBACK");
     CHECK(sval(&a, "SELECT COUNT(*) FROM t") == 2 && sval(&a, "SELECT v FROM t WHERE id = 9") == 90);
+    SRUN(&a, "BEGIN"); /* A still sees row 9, which B deletes: the key free now, so a conflict, never a duplicate */
+    CHECK(sval(&a, "SELECT COUNT(*) FROM t") == 2);
+    SRUN(&b, "DELETE FROM t WHERE id = 9");
+    CHECK(srun(&a, "INSERT INTO t VALUES (9, 9, 99)") == IMDB_ERR_CONFLICT && a.txn.doomed);
+    SRUN(&a, "ROLLBACK");
+    CHECK(sval(&a, "SELECT COUNT(*) FROM t") == 1);
     imdb_session_close(&a);
     imdb_session_close(&b);
     imdb_close(db);
@@ -768,7 +774,8 @@ static void random_model_round(int nid, mstats *st)
                 mrow vw = m_view(&m, t, id);
                 const mrow *c = m_cur(&m);
                 if (kind == 0) {
-                    if (vw.exists) want = IMDB_ERR_CONSTRAINT;
+                    if (vw.exists) /* D42 9b: its snapshot's row deleted since, none live now: the key freed, a conflict */
+                        want = t->c.own[id] != 1 && !c[id].exists ? IMDB_ERR_CONFLICT : IMDB_ERR_CONSTRAINT;
                     else if (t->c.own[id] != 2 && c[id].exists) want = IMDB_ERR_CONFLICT;
                     else {
                         if (t->c.own[id] != 2 || !t->c.has_base[id]) t->c.blind[id] = true;

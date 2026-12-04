@@ -5,6 +5,7 @@
  * committed one; a rolled-back transaction's values are gaps. Each against values it states, through a CHECKPOINT
  * (manifest 10), a snapshot open, a full replay, a parked transaction, a replica, a seed past a RETIRE, a backup's
  * restore and a dump's, VERIFY and the auditor. */
+#include <errno.h>
 #include <stdlib.h>
 
 
@@ -13,6 +14,7 @@
 #include "../../src/lake.h"
 #include "../../src/log.h"
 #include "../../src/sql.h"
+#include "../../src/writer.h"
 #include "thelp.h"
 
 static imdb_session g_s;
@@ -219,7 +221,7 @@ static void t_seq_txn(void)
     OK(run("BEGIN"));
     OK(run("SELECT nextval('s')")); /* 3: rolled back, a gap */
     OK(run("ROLLBACK"));
-    CHECK(!strcmp(one("SELECT nextval('s')"), "4")); /* an autocommit SELECT: a mark-only commit */
+    CHECK(!strcmp(one("SELECT nextval('s')"), "4")); /* an autocommit SELECT (within the ROLLBACK's reserve 35: no commit) */
     EXPECT("BEGIN", "BEGIN");
     EXPECT("SELECT setval('s', 100)", "ERR setval commits on its own");
     OK(run("ROLLBACK"));
@@ -680,9 +682,569 @@ static void t_seq_unlogged(void)
     CHECK(audit_dir(r) == 0);
 }
 
+/* ---- s117 part B: a sequence never hands a value out twice, a restart and a promotion included, by reserving ahead -----
+ * (log.h op 26: a commit of the drawing transaction logs the exact last value; draws that lose their commit, or wait in
+ * a block still open, get a reserve, IMDB_SEQ_RESERVE increments past the last value, capped at the bound; a clean
+ * close's SEQ_SETs put the exact state back). Each value below is derived from those rules by hand, never read back
+ * from the engine. */
+
+/* a statement of another session, its rc */
+static int srun(imdb_session *s, const char *sql)
+{
+    imdb_result r;
+    imdb_err_clear(&g_e);
+    int rc = imdb_exec_one(s, sql, strlen(sql), NULL, 0, &r, &g_e);
+    if (!rc) imdb_result_free(&r);
+    return rc;
+}
+
+static int64_t lg_of(imdb_db *db, const char *name)
+{
+    const imdb_sequence *s = imdb_seq_by_name(db, name);
+    return s ? s->lg_last : INT64_MIN;
+}
+
+/* PostgreSQL's answers (fe/engines/SUMMARY.md, the engines' (b) rows) where imagedb's were 4 then 4 and 5 then 5: a value
+ * rolled back in a block or drawn by a refused INSERT, then a clean restart: the next one past it, with no gap. A commit
+ * of the drawing transaction logs the exact value (no reserve outstanding: its close commits nothing); draws that lost
+ * their commit get a reserve, by a commit of it alone, and the close logs the exact state back */
+static void t_seq_reserve_restart(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_db *db = open_fresh(dir);
+    CHECK(db);
+    if (!db) return;
+    OK(run("CREATE SEQUENCE s"));
+    OK(run("CREATE TABLE t (id SERIAL PRIMARY KEY, v INT64)"));
+    OK(run("CREATE TABLE c (id SERIAL PRIMARY KEY, k INT64 CHECK (k > 0))"));
+    CHECK(!strcmp(one("SELECT nextval('s')"), "1")); /* its own commit logs 1 */
+    CHECK(!strcmp(one("INSERT INTO t (v) VALUES (1) RETURNING id"), "1"));
+    CHECK(lg_of(db, "s") == 1 && lg_of(db, "t_id_seq") == 1);
+    OK(run("BEGIN"));
+    CHECK(!strcmp(one("SELECT nextval('s')"), "2"));
+    CHECK(!strcmp(one("INSERT INTO t (v) VALUES (2) RETURNING id"), "2"));
+    OK(run("ROLLBACK")); /* then a commit of the reserves alone: 2 + 32 each */
+    CHECK(lg_of(db, "s") == 34 && lg_of(db, "t_id_seq") == 34);
+    uint64_t s0 = db->seq;
+    CHECK(!strcmp(one("SELECT nextval('s')"), "3")); /* within 34: no mark, so no commit at all */
+    CHECK(db->seq == s0);
+    CHECK(!strcmp(one("INSERT INTO t (v) VALUES (3) RETURNING id"), "3"));
+    OK(run("INSERT INTO c (k) VALUES (1)")); /* id 1: its own commit logs 1 */
+    CHECK(lg_of(db, "c_id_seq") == 1);
+    s0 = db->seq;
+    CHECK(run("INSERT INTO c (k) VALUES (0)") != 0 && strstr(g_e.msg, "check constraint")); /* draws 2: its reserve 34 alone */
+    CHECK(db->seq == s0 + 1 && lg_of(db, "c_id_seq") == 34);
+    for (int i = 0; i < 32; i++) OK(run("INSERT INTO c (k) VALUES (5)")); /* ids 3 to 34, within: one commit each, no mark */
+    CHECK(db->seq == s0 + 33 && lg_of(db, "c_id_seq") == 34);
+    OK(run("INSERT INTO c (k) VALUES (5)")); /* 35: past the reserve, its own commit logs exactly 35 */
+    CHECK(db->seq == s0 + 34 && lg_of(db, "c_id_seq") == 35);
+    CHECK(run("INSERT INTO c (k) VALUES (0)") != 0); /* 36 drawn and refused: its reserve 68 */
+    CHECK(db->seq == s0 + 35 && lg_of(db, "c_id_seq") == 68);
+    done(db); /* the close: s and t at 3 (reserve 34), c at 36 (68): one commit of SEQ_SETs */
+    /* a new process: 4 rolled back (the engines' row: then 4 again) */
+    db = open_at(dir, false);
+    CHECK(db);
+    if (!db) return;
+    OK(run("BEGIN"));
+    CHECK(!strcmp(one("SELECT nextval('s')"), "4"));
+    CHECK(!strcmp(one("INSERT INTO t (v) VALUES (4) RETURNING id"), "4"));
+    OK(run("ROLLBACK")); /* reserves 36 */
+    CHECK(!strcmp(one("INSERT INTO c (k) VALUES (1) RETURNING id"), "37")); /* past the refused 36, no gap: logs 37 */
+    done(db); /* s and t at 4 put back; c at its logged 37: nothing for it */
+    db = open_at(dir, false);
+    CHECK(db);
+    if (!db) return;
+    CHECK(!strcmp(one("SELECT nextval('s')"), "5"));
+    CHECK(!strcmp(one("INSERT INTO t (v) VALUES (5) RETURNING id"), "5"));
+    uint64_t before = db->seq;
+    done(db); /* nothing outstanding: no commit */
+    /* the server's way (group commit; the engines' row: 5 then 5): 6 rolled back, its clean stop, then 7 */
+    imdb_open_opts so = {.sync = 1};
+    db = NULL;
+    OK(imdb_open(dir, &so, &db, E));
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    CHECK(db->seq == before);
+    OK(imdb_set_group_commit(db, true, E));
+    CHECK(db->group_ok);
+    OK(run("BEGIN"));
+    CHECK(!strcmp(one("SELECT nextval('s')"), "6"));
+    CHECK(!strcmp(one("INSERT INTO t (v) VALUES (6) RETURNING id"), "6"));
+    OK(run("ROLLBACK")); /* reserves 38: a commit of them alone, deferred with the group */
+    before = db->seq;
+    done(db); /* one commit of SEQ_SETs: s and t_id_seq at 6, their reserves unspent */
+    db = open_at(dir, false);
+    CHECK(db);
+    if (!db) return;
+    CHECK(db->seq == before + 1);
+    CHECK(!strcmp(one("SELECT nextval('s')"), "7"));
+    CHECK(!strcmp(one("INSERT INTO t (v) VALUES (7) RETURNING id"), "7"));
+    CHECK(verify_db(db) == 0);
+    before = db->seq;
+    done(db);
+    db = open_at(dir, true); /* a full replay: the close above logged nothing (7 and 7 are the log's) */
+    CHECK(db);
+    if (!db) return;
+    CHECK(db->seq == before);
+    CHECK(!strcmp(one("SELECT nextval('s')"), "8"));
+    CHECK(!strcmp(one("INSERT INTO t (v) VALUES (8) RETURNING id"), "8"));
+    CHECK(!strcmp(one("INSERT INTO c (k) VALUES (1) RETURNING id"), "38"));
+    CHECK(verify_db(db) == 0);
+    done(db);
+    CHECK(audit_dir(dir) == 0);
+}
+
+/* a crash (the directory copied while its writer is open, t_fault's way): every value handed out is below the next one,
+ * a gap of IMDB_SEQ_RESERVE at most; from the log alone and from a snapshot (the manifest holds the reserve); ascending,
+ * descending and at a bound (the reserve capped there: the sequence is spent after the crash, a gap, as PostgreSQL's) */
+static void t_seq_reserve_crash(void)
+{
+    const char *dir = test_tmpdir();
+    char p[700], c1[700], c2[700], c3[700];
+    snprintf(p, sizeof p, "%s/p", dir);
+    snprintf(c1, sizeof c1, "%s/crash-log", dir);
+    snprintf(c2, sizeof c2, "%s/crash-snap", dir);
+    snprintf(c3, sizeof c3, "%s/crash-replay", dir);
+    imdb_db *db = open_fresh(p);
+    CHECK(db);
+    if (!db) return;
+    OK(run("CREATE SEQUENCE s"));
+    OK(run("CREATE SEQUENCE d INCREMENT BY -5 MINVALUE -1000 MAXVALUE 0 START WITH 0"));
+    OK(run("CREATE SEQUENCE m MAXVALUE 10"));
+    OK(run("CREATE TABLE c (id SERIAL PRIMARY KEY, k INT64 CHECK (k > 0))"));
+    char want[32];
+    for (int i = 1; i <= 40; i++) { /* each an autocommit SELECT's own commit: the exact value */
+        snprintf(want, sizeof want, "%d", i);
+        CHECK(!strcmp(one("SELECT nextval('s')"), want));
+    }
+    OK(run("BEGIN"));
+    CHECK(!strcmp(one("SELECT nextval('s')"), "41"));
+    OK(run("ROLLBACK")); /* the reserve 73 */
+    for (int i = 0; i < 35; i++) CHECK(run("INSERT INTO c (k) VALUES (0)") != 0); /* 1 and 34: a reserve each, 33 and 66 */
+    CHECK(!strcmp(one("INSERT INTO c (k) VALUES (1) RETURNING id"), "36")); /* within 66 */
+    CHECK(!strcmp(one("INSERT INTO c (k) VALUES (2) RETURNING id"), "37"));
+    OK(run("BEGIN"));
+    CHECK(!strcmp(one("SELECT nextval('d'), nextval('d'), nextval('d')"), "0,-5,-10"));
+    CHECK(!strcmp(one("SELECT nextval('m'), nextval('m'), nextval('m')"), "1,2,3"));
+    OK(run("ROLLBACK")); /* the reserves: -10 less 32 * 5, -170; 3 + 32 capped at 10 */
+    CHECK(lg_of(db, "s") == 73 && lg_of(db, "c_id_seq") == 66 && lg_of(db, "d") == -170 && lg_of(db, "m") == 10);
+    CHECK(copy_tree(p, c1) == 0 && copy_tree(p, c3) == 0); /* the crash: no close, so no exact state logged */
+    OK(run("CHECKPOINT"));                                 /* a snapshot of the reserves */
+    CHECK(copy_tree(p, c2) == 0);
+    done(db);
+    const char *dirs[3] = {c1, c2, c3};
+    for (int k = 0; k < 3; k++) {
+        db = open_at(dirs[k], k == 2);
+        CHECK(db);
+        if (!db) continue;
+        CHECK(k == 1 ? db->snapshot_seq != 0 : true);
+        CHECK(!strcmp(one("SELECT nextval('s')"), "74")); /* past 41: 32 values skipped */
+        CHECK(!strcmp(one("INSERT INTO c (k) VALUES (3) RETURNING id"), "67")); /* past 37 */
+        CHECK(!strcmp(one("SELECT nextval('d')"), "-175")); /* past -10 */
+        EXPECT("SELECT nextval('m')", "ERR reached its maximum value (10)"); /* 4 to 10 a gap, none handed out twice */
+        CHECK(verify_db(db) == 0);
+        done(db);
+        CHECK(audit_dir(dirs[k]) == 0);
+    }
+    db = open_at(p, false); /* the original, cleanly closed: exact */
+    CHECK(db);
+    if (!db) return;
+    CHECK(!strcmp(one("SELECT nextval('s')"), "42"));
+    CHECK(!strcmp(one("INSERT INTO c (k) VALUES (3) RETURNING id"), "38"));
+    CHECK(!strcmp(one("SELECT nextval('d')"), "-15"));
+    CHECK(!strcmp(one("SELECT nextval('m')"), "4"));
+    done(db);
+}
+
+/* a block past its reserve (no park: its draws are logged at its end): its COMMIT carries the mark, its ROLLBACK is
+ * followed by a commit of the mark alone, its session's close likewise; another session's commit meanwhile carries the
+ * block's draws (PostgreSQL's busy case: a crash after it hands out none of them again); a crash with the block open and
+ * no commit after its draws is THE WINDOW (db.h): the next value after recovery is one the open block drew */
+static void t_seq_reserve_block(void)
+{
+    const char *dir = test_tmpdir();
+    char p[700], busy[700], quiet[700];
+    snprintf(p, sizeof p, "%s/p", dir);
+    snprintf(busy, sizeof busy, "%s/crash-busy", dir);
+    snprintf(quiet, sizeof quiet, "%s/crash-quiet", dir);
+    imdb_db *db = open_fresh(p);
+    CHECK(db);
+    if (!db) return;
+    OK(run("CREATE TABLE t (id SERIAL PRIMARY KEY, v INT64)"));
+    OK(run("CREATE TABLE u (k INT64 PRIMARY KEY)"));
+    char q[64];
+    /* its COMMIT: 1 to 40 drawn inside, none logged there; the commit logs its own last value, 40 */
+    uint64_t s0 = db->seq;
+    OK(run("BEGIN"));
+    for (int i = 1; i <= 40; i++) {
+        snprintf(q, sizeof q, "INSERT INTO t (v) VALUES (%d)", i);
+        OK(run(q));
+    }
+    CHECK(db->seq == s0 && lg_of(db, "t_id_seq") == 1 && db->active == &g_s.txn);
+    OK(run("COMMIT"));
+    CHECK(db->seq == s0 + 1 && lg_of(db, "t_id_seq") == 40);
+    /* its ROLLBACK: 41 to 80 (past 40), then a commit of the reserve alone: 80 + 32 */
+    OK(run("BEGIN"));
+    for (int i = 41; i <= 80; i++) OK(run("INSERT INTO t (v) VALUES (0)"));
+    CHECK(db->seq == s0 + 1 && lg_of(db, "t_id_seq") == 40);
+    OK(run("ROLLBACK"));
+    CHECK(db->seq == s0 + 2 && lg_of(db, "t_id_seq") == 112);
+    /* its session's close with it open: 81 to 120, then the mark alone: 152 */
+    imdb_session x;
+    imdb_session_init(&x, db);
+    CHECK(srun(&x, "BEGIN") == 0);
+    for (int i = 81; i <= 120; i++) CHECK(srun(&x, "INSERT INTO t (v) VALUES (0)") == 0);
+    CHECK(db->seq == s0 + 2);
+    imdb_session_close(&x);
+    CHECK(db->seq == s0 + 3 && lg_of(db, "t_id_seq") == 152);
+    /* busy: 121 to 160 (153 past 152) in an open block; another session's INSERT into u, drawing nothing, carries 192 */
+    imdb_session b;
+    imdb_session_init(&b, db);
+    OK(run("BEGIN"));
+    for (int i = 121; i <= 160; i++) OK(run("INSERT INTO t (v) VALUES (0)"));
+    CHECK(srun(&b, "INSERT INTO u VALUES (1)") == 0);
+    CHECK(db->seq == s0 + 4 && lg_of(db, "t_id_seq") == 192 && !db->seq_past);
+    CHECK(copy_tree(p, busy) == 0); /* a crash now: the block open, 160 drawn, a commit after it */
+    /* quiet: 161 to 200 (193 past 192) in the same block, no commit after: a crash now is the window */
+    for (int i = 161; i <= 200; i++) OK(run("INSERT INTO t (v) VALUES (0)"));
+    CHECK(db->seq == s0 + 4 && lg_of(db, "t_id_seq") == 192 && db->seq_past);
+    CHECK(copy_tree(p, quiet) == 0);
+    OK(run("COMMIT")); /* the block's 80 rows, and its own last value, 200 */
+    CHECK(db->seq == s0 + 5 && lg_of(db, "t_id_seq") == 200);
+    EXPECT("SELECT COUNT(*), MAX(id) FROM t", "count,max_id\n120,200\n");
+    imdb_session_close(&b);
+    CHECK(verify_db(db) == 0);
+    done(db);
+    CHECK(audit_dir(p) == 0);
+    db = open_at(busy, false);
+    CHECK(db);
+    if (!db) return;
+    CHECK(!strcmp(one("INSERT INTO t (v) VALUES (0) RETURNING id"), "193")); /* past 160, every value the block drew */
+    CHECK(verify_db(db) == 0);
+    done(db);
+    CHECK(audit_dir(busy) == 0);
+    db = open_at(quiet, false);
+    CHECK(db);
+    if (!db) return;
+    /* THE WINDOW, asserted as the window: 193 to 200 were drawn by the block still open at the crash, no commit after
+     * them; 193 is handed out again (PostgreSQL 14 quiet: 5 of 5, fe/engines/pg-openblock.out) */
+    CHECK(!strcmp(one("INSERT INTO t (v) VALUES (0) RETURNING id"), "193"));
+    CHECK(verify_db(db) == 0);
+    done(db);
+    CHECK(audit_dir(quiet) == 0);
+}
+
+/* which commits carry another's mark (point 5, log.h): row ops, marks and setvals alone; every other kind stands alone in
+ * its commit (log.c's decoder refuses a SEQ_ADVANCE beside it), so a DDL commit and a CHECKPOINT's carry none: a parked
+ * block's draw past its reserve is logged by the commit of its marks alone at that statement's end (no engine
+ * transaction open there); replay, VERIFY and the auditor take each. An API caller's own engine transaction: a
+ * statement's end never commits inside it, its ROLLBACK's draws are logged at the next statement's end, its COMMIT
+ * carries its own mark beside its DDL (as before) */
+static void t_seq_reserve_kinds(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_db *db = open_fresh(dir);
+    CHECK(db);
+    if (!db) return;
+    OK(run("CREATE SEQUENCE s"));
+    OK(run("CREATE TABLE t (id INT64 PRIMARY KEY, v INT64)"));
+    imdb_session b;
+    imdb_session_init(&b, db);
+    CHECK(srun(&b, "BEGIN") == 0);
+    CHECK(srun(&b, "SELECT nextval('s')") == 0); /* 1, past the start: an open block's, not logged at its end */
+    uint64_t s0 = db->seq;
+    CHECK(db->seq_past && lg_of(db, "s") == 1);
+    OK(run("CREATE INDEX tv ON t (v)")); /* parks b's block; the index's commit alone, then the mark's alone: 33 */
+    CHECK(db->seq == s0 + 2 && lg_of(db, "s") == 33 && !db->seq_past);
+    for (int i = 2; i <= 34; i++) CHECK(srun(&b, "SELECT nextval('s')") == 0); /* 34 past 33, inside the block */
+    CHECK(db->seq == s0 + 2 && db->seq_past);
+    OK(run("CHECKPOINT")); /* its commit alone (its manifest the logged 33), then the mark's alone: 66 */
+    CHECK(db->seq == s0 + 4 && lg_of(db, "s") == 66 && !db->seq_past);
+    OK(run("INSERT INTO t VALUES (1, 1)"));
+    CHECK(srun(&b, "ROLLBACK") == 0);
+    CHECK(db->seq == s0 + 5); /* nothing past: no commit after the ROLLBACK */
+    imdb_session_close(&b);
+    imdb_sequence *s = imdb_seq_by_name(db, "s");
+    int64_t v = 0;
+    s0 = db->seq;
+    OK(imdb_begin(db, E)); /* an API caller's transaction: DDL, then draws to 67, past 66 */
+    imdb_seqdef qd = {.width = 0, .inc = 1, .min = 1, .max = 100, .start = 1};
+    snprintf(qd.name, sizeof qd.name, "q");
+    OK(imdb_create_sequence(db, &qd, E));
+    for (int i = 35; i <= 67; i++) OK(imdb_seq_next(db, s, &v, E));
+    OK(run("SELECT 1")); /* its end leaves the caller's transaction as it is */
+    CHECK(v == 67 && db->seq == s0 && db->in_txn && lg_of(db, "s") == 66);
+    imdb_rollback(db);
+    OK(run("SELECT 1")); /* the next statement's end: the mark alone, 99 */
+    CHECK(db->seq == s0 + 1 && lg_of(db, "s") == 99 && !imdb_seq_by_name(db, "q"));
+    OK(imdb_begin(db, E)); /* DDL and draws past 99, committed: its own exact mark, 100, beside its CREATE */
+    OK(imdb_create_sequence(db, &qd, E));
+    for (int i = 68; i <= 100; i++) OK(imdb_seq_next(db, s, &v, E));
+    OK(imdb_commit(db, E));
+    CHECK(db->seq == s0 + 2 && lg_of(db, "s") == 100 && imdb_seq_by_name(db, "q"));
+    CHECK(verify_db(db) == 0);
+    done(db); /* nothing outstanding: no commit */
+    CHECK(audit_dir(dir) == 0);
+    db = open_at(dir, true); /* a full replay of every kind */
+    CHECK(db);
+    if (!db) return;
+    CHECK(!strcmp(one("SELECT nextval('s')"), "101"));
+    CHECK(verify_db(db) == 0);
+    done(db);
+    CHECK(audit_dir(dir) == 0);
+}
+
+/* a commit of marks alone is no table write and no DDL, nor is another's mark in a commit of rows: SERIALIZABLE blocks
+ * beside them commit */
+static void t_seq_reserve_serializable(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_db *db = open_fresh(dir);
+    CHECK(db);
+    if (!db) return;
+    OK(run("CREATE TABLE t (id SERIAL PRIMARY KEY, v INT64)"));
+    OK(run("CREATE TABLE c (id SERIAL PRIMARY KEY, k INT64 CHECK (k > 0))"));
+    OK(run("CREATE TABLE u (id INT64 PRIMARY KEY)"));
+    OK(run("CREATE TABLE w (id INT64 PRIMARY KEY)"));
+    OK(run("INSERT INTO t (v) VALUES (1)"));
+    imdb_session b;
+    imdb_session_init(&b, db);
+    OK(run("BEGIN ISOLATION LEVEL SERIALIZABLE"));
+    CHECK(!strcmp(one("SELECT COUNT(*) FROM t"), "1"));
+    OK(run("INSERT INTO u VALUES (1)"));
+    uint64_t s0 = db->seq;
+    CHECK(srun(&b, "INSERT INTO c (k) VALUES (0)") != 0); /* B's refused draw: a commit of its mark alone */
+    CHECK(db->seq == s0 + 1);
+    OK(run("COMMIT")); /* taken */
+    OK(run("BEGIN ISOLATION LEVEL SERIALIZABLE")); /* its own draws past the reserve, carried by B's commit of w */
+    CHECK(!strcmp(one("SELECT COUNT(*) FROM u"), "1"));
+    s0 = db->seq;
+    for (int i = 0; i < 33; i++) OK(run("INSERT INTO t (v) VALUES (2)")); /* 2 to 34: 34 past 33 */
+    CHECK(db->seq == s0 && db->seq_past);
+    CHECK(srun(&b, "INSERT INTO w VALUES (1)") == 0);
+    CHECK(db->seq == s0 + 1 && lg_of(db, "t_id_seq") == 66);
+    OK(run("COMMIT"));
+    CHECK(!strcmp(one("SELECT COUNT(*) FROM t"), "34"));
+    imdb_session_close(&b);
+    CHECK(verify_db(db) == 0);
+    done(db);
+}
+
+/* every copy at one state: VERIFY on the live writer (the logged state, the reserve), a replica (its state the reserve), the
+ * auditor, a full replay; a replica promoted after its primary stopped without its close goes on past the reserve, never a
+ * value the primary handed out; one shipped after the close is at the exact state */
+static void t_seq_reserve_copies(void)
+{
+    const char *dir = test_tmpdir();
+    char p[700], r1[700], r2[700], st[700];
+    snprintf(p, sizeof p, "%s/p", dir);
+    snprintf(r1, sizeof r1, "%s/r1", dir);
+    snprintf(r2, sizeof r2, "%s/r2", dir);
+    snprintf(st, sizeof st, "%s/stream", dir);
+    uint8_t seed[IMDB_SEED_LEN];
+    test_rand_bytes(seed, sizeof seed);
+    imdb_signer root;
+    imdb_signer_init(&root, seed);
+    OK(imdb_init_primary(p, root.pk, E));
+    OK(imdb_init(r1, true, p, E));
+    OK(imdb_init(r2, true, p, E));
+    imdb_db *db = open_at(p, false);
+    CHECK(db);
+    if (!db) return;
+    OK(run("CREATE TABLE c (id SERIAL PRIMARY KEY, k INT64 CHECK (k > 0))"));
+    OK(run("CREATE SEQUENCE s INCREMENT BY 10"));
+    for (int i = 0; i < 3; i++) CHECK(run("INSERT INTO c (k) VALUES (0)") != 0); /* 1, 2, 3 refused: 1 logs 33 */
+    CHECK(!strcmp(one("INSERT INTO c (k) VALUES (1) RETURNING id"), "4"));
+    OK(run("BEGIN"));
+    CHECK(!strcmp(one("SELECT nextval('s')"), "1")); /* logs 1 + 320 */
+    OK(run("ROLLBACK"));
+    CHECK(verify_db(db) == 0); /* the logged state: the reserves */
+    OK(ship_to_file(p, 0, st, E)); /* what a replica holds when its primary stops here (no close) */
+    imdb_open_opts o = {.sync = 0};
+    imdb_db *rd = NULL;
+    OK(imdb_open(r1, &o, &rd, E));
+    if (rd) {
+        uint64_t applied = 0;
+        OK(apply_file(rd, st, &applied, E));
+        CHECK(lg_of(rd, "c_id_seq") == 33 && imdb_seq_by_name(rd, "c_id_seq")->last == 33 && lg_of(rd, "s") == 321);
+        CHECK(verify_db(rd) == 0);
+        imdb_close(rd);
+    }
+    done(db); /* the exact state logged: c at 4, s at 1 */
+    CHECK(audit_dir(p) == 0 && audit_dir(r1) == 0);
+    OK(ship_to_file(p, 0, st, E));
+    rd = NULL;
+    OK(imdb_open(r2, &o, &rd, E));
+    if (rd) {
+        uint64_t applied = 0;
+        OK(apply_file(rd, st, &applied, E));
+        const imdb_sequence *rc = imdb_seq_by_name(rd, "c_id_seq"), *rs = imdb_seq_by_name(rd, "s");
+        CHECK(rc && rc->last == 4 && rc->called && rc->lg_last == 4 && rs && rs->last == 1 && rs->called);
+        CHECK(verify_db(rd) == 0);
+        imdb_close(rd);
+    }
+    CHECK(audit_dir(r2) == 0);
+    rm_lake(p);
+    db = open_at(p, true); /* a full replay: the exact state */
+    CHECK(db);
+    if (db) {
+        CHECK(!strcmp(one("INSERT INTO c (k) VALUES (1) RETURNING id"), "5"));
+        CHECK(!strcmp(one("SELECT nextval('s')"), "11"));
+        CHECK(verify_db(db) == 0);
+        imdb_session_close(&g_s);
+        imdb_close(db); /* stopped: r1 is promoted in its place */
+    }
+    imdb_promote_opts po = {.old_writer_stopped = true};
+    imdb_promote_result pr;
+    OK(imdb_promote(r1, seed, &po, &pr, E));
+    db = open_at(r1, false);
+    CHECK(db && !db->replica);
+    if (db) {
+        CHECK(!strcmp(one("INSERT INTO c (k) VALUES (1) RETURNING id"), "34"));  /* past 4, every value its primary drew */
+        CHECK(!strcmp(one("SELECT nextval('s')"), "331"));                         /* past 1 */
+        CHECK(verify_db(db) == 0);
+        done(db);
+    }
+    CHECK(audit_dir(r1) == 0);
+    imdb_signer_wipe(&root);
+}
+
+/* group commit: a commit of marks alone defers its sync as any commit of row ops does (the group's age the window); the
+ * close's SEQ_SETs sync, and with them the group */
+static void t_seq_reserve_group(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_open_opts so = {.sync = 1};
+    imdb_db *db = NULL;
+    OK(imdb_open(dir, &so, &db, E));
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    OK(run("CREATE TABLE c (id SERIAL PRIMARY KEY, k INT64 CHECK (k > 0))"));
+    OK(imdb_set_group_commit(db, true, E));
+    uint64_t s0 = db->seq;
+    CHECK(run("INSERT INTO c (k) VALUES (0)") != 0);
+    CHECK(db->seq == s0 + 1 && imdb_group_pending(db) == db->seq && db->dur.seq < db->seq); /* deferred */
+    OK(imdb_group_sync(db, E));
+    CHECK(imdb_group_pending(db) == 0 && db->dur.seq == db->seq);
+    CHECK(run("INSERT INTO c (k) VALUES (0)") != 0); /* 2: within 33 */
+    CHECK(!strcmp(one("INSERT INTO c (k) VALUES (1) RETURNING id"), "3"));
+    CHECK(imdb_group_pending(db) == db->seq); /* the INSERT's commit, deferred */
+    uint64_t before = db->seq;
+    done(db); /* the close's SEQ_SET: synced, the group with it */
+    db = open_at(dir, false);
+    CHECK(db);
+    if (!db) return;
+    CHECK(db->seq == before + 1 && db->dur.seq == db->seq);
+    CHECK(!strcmp(one("INSERT INTO c (k) VALUES (1) RETURNING id"), "4"));
+    done(db);
+}
+
+/* a mark's commit that fails: the statement's own error stays its own (the CHECK's), the failure a warning, a failed
+ * fdatasync stopping the handle (fail-stop); the close's SEQ_SET failing at its sync is a warning, never the close's rc */
+static int g_fail_sync; /* the fdatasyncs to let through before the one that fails; -1: none fails */
+
+static long fail_sync_before(imdb_io_call *c, void *ctx)
+{
+    (void)ctx;
+    if (c->op != IMDB_IO_FDATASYNC || g_fail_sync < 0) return 0;
+    if (g_fail_sync-- > 0) return 0;
+    errno = EIO;
+    return -1;
+}
+
+static const imdb_io_hooks g_fail_sync_hooks = {fail_sync_before, NULL, NULL};
+
+static void t_seq_reserve_failed(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_err e = {0};
+    CHECK(imdb_init(dir, false, NULL, &e) == 0);
+    imdb_open_opts so = {.sync = 1};
+    imdb_db *db = NULL;
+    OK(imdb_open(dir, &so, &db, E));
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    OK(run("CREATE TABLE c (id SERIAL PRIMARY KEY, k INT64 CHECK (k > 0))"));
+    db->warning[0] = 0;
+    g_fail_sync = 0;
+    imdb_io_set_hooks(&g_fail_sync_hooks);
+    int rc = run("INSERT INTO c (k) VALUES (0)"); /* the CHECK refuses 1; the mark's commit fails at its fdatasync */
+    imdb_io_set_hooks(NULL);
+    g_fail_sync = -1;
+    CHECK(rc != 0 && strstr(g_e.msg, "check constraint") && db->failed && strstr(db->warning, "new reserve could not be logged"));
+    done(db);
+    db = NULL;
+    /* the tagged log put the mark's frame back (a failed fdatasync's rule: never a frame the disk may not hold) and the
+     * handle stopped: no reserve reached the log, so the refused statement's 1 is handed out again, THE WINDOW of a
+     * mark whose own commit fails (as any value whose mark never reached the log), asserted as the window */
+    OK(imdb_open(dir, &so, &db, E));
+    if (!db) return;
+    imdb_session_init(&g_s, db);
+    SOFT(!strcmp(one("INSERT INTO c (k) VALUES (1) RETURNING id"), "1")); /* its own commit logs exactly 1 */
+    SOFT(run("INSERT INTO c (k) VALUES (0)") != 0); /* 2 drawn and refused: its reserve 34, by a commit of it alone */
+    imdb_session_close(&g_s);
+    g_fail_sync = 0; /* the close's SEQ_SET (2, below its reserve 34) fails at its fdatasync: put back, a warning */
+    imdb_io_set_hooks(&g_fail_sync_hooks);
+    int crc = imdb_close(db);
+    imdb_io_set_hooks(NULL);
+    g_fail_sync = -1;
+    CHECK(crc == IMDB_OK); /* the 11-18 rule: the close's rc is its own syncs', made before this commit */
+    db = open_at(dir, false); /* the reserve stays: past every value handed out, a gap */
+    CHECK(db);
+    if (!db) return;
+    SOFT(!strcmp(one("INSERT INTO c (k) VALUES (1) RETURNING id"), "35"));
+    SOFT(verify_db(db) == 0);
+    done(db);
+    CHECK(audit_dir(dir) == 0);
+}
+
+/* the three changes together (the coordinator, the merged tree p2s145): a SERIALIZABLE block's SERIAL draw whose INSERT
+ * is refused as a UNIQUE duplicate (D44: the refusal is a read of d), another session writing d and committing (point 5:
+ * its commit carries every sequence past its reserve), the block's COMMIT refused (40001: d was written since it read it),
+ * and after a clean reopen the drawn value is never handed out again (s117 part B) */
+static void t_seq_cross_ser_refused(void)
+{
+    const char *dir = test_tmpdir();
+    imdb_db *db = open_fresh(dir);
+    CHECK(db);
+    if (!db) return;
+    OK(run("CREATE TABLE d (id SERIAL PRIMARY KEY, u INT64 UNIQUE)"));
+    OK(run("CREATE TABLE w (id INT64 PRIMARY KEY)"));
+    OK(run("INSERT INTO d (u) VALUES (7)")); /* id 1 */
+    imdb_session b;
+    imdb_session_init(&b, db);
+    OK(run("BEGIN ISOLATION LEVEL SERIALIZABLE"));
+    CHECK(run("INSERT INTO d (u) VALUES (7)") != 0); /* draws id 2, then refused: a duplicate of u (the block goes on) */
+    CHECK(!strcmp(one("SELECT currval('d_id_seq')"), "2"));
+    CHECK(srun(&b, "INSERT INTO d (u) VALUES (8)") == 0); /* B writes d (id 3) and commits */
+    OK(run("INSERT INTO w VALUES (1)"));
+    CHECK(run("COMMIT") == IMDB_ERR_CONFLICT); /* A read d by its refusal; d written since: no serial order */
+    imdb_session_close(&b);
+    CHECK(verify_db(db) == 0);
+    done(db);
+    db = open_at(dir, false); /* a clean reopen */
+    CHECK(db);
+    if (!db) return;
+    const char *nv = one("SELECT nextval('d_id_seq')");
+    CHECK(strtoll(nv, NULL, 10) > 3); /* past A's 2 and B's 3: no value handed out twice */
+    CHECK(!strcmp(one("SELECT COUNT(*) FROM d"), "2"));
+    CHECK(!strcmp(one("SELECT COUNT(*) FROM w"), "0"));
+    CHECK(verify_db(db) == 0);
+    done(db);
+    CHECK(audit_dir(dir) == 0);
+}
+
 const test_case seq_tests[] = {
     {"seq_unlogged", t_seq_unlogged},
     {"seq_basic", t_seq_basic}, {"seq_txn", t_seq_txn},   {"seq_identity", t_seq_identity},
     {"seq_copies", t_seq_copies}, {"seq_codec", t_seq_codec}, {"seq_states", t_seq_states},
+    /* s117 part B: reserving ahead */
+    {"seq_reserve_restart", t_seq_reserve_restart}, {"seq_reserve_crash", t_seq_reserve_crash},
+    {"seq_reserve_block", t_seq_reserve_block}, {"seq_reserve_kinds", t_seq_reserve_kinds},
+    {"seq_reserve_serializable", t_seq_reserve_serializable}, {"seq_reserve_copies", t_seq_reserve_copies},
+    {"seq_cross_ser_refused", t_seq_cross_ser_refused}, /* the three changes together (p2s145) */
+    {"seq_reserve_group", t_seq_reserve_group}, {"seq_reserve_failed", t_seq_reserve_failed},
 };
 const size_t seq_ntests = sizeof seq_tests / sizeof *seq_tests;

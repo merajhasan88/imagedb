@@ -606,6 +606,281 @@ static void t_dml_upsert_concurrent(void)
     done(db);
 }
 
+/* ---- D42 9b (decided 12-01, the DELETE half): a key another session's committed DELETE freed after this transaction's
+ * snapshot. A keyed table at REPEATABLE READ (a bare BEGIN's level) and SERIALIZABLE answers 40001 for every write that
+ * places that key, never a skip and never "duplicate primary key" for a free key: imdb_lookup_pk_at returns one version at
+ * a read point, so the two rows of the key PostgreSQL's insert there shows inside its transaction (fe/engines/
+ * pg-inside.out) cannot be read here. A key the other left live (its UPDATE, its DELETE then INSERT) keeps the answers it
+ * had (the UPDATE half held for D42 #7); READ COMMITTED and autocommit read the newest commit and never meet it. ---- */
+#define FREED_ "ERR could not serialize access: a concurrent commit deleted the row of this primary key in table kv"
+#define CHG_ "ERR could not serialize access: a concurrent commit changed the row"
+#define DUP_ "ERR duplicate primary key in table kv"
+static char g_out3[1 << 16];
+
+static const char *csv_on(imdb_session *s, const char *sql)
+{
+    imdb_result r;
+    imdb_err_clear(&g_e);
+    if (imdb_exec_one(s, sql, strlen(sql), NULL, 0, &r, &g_e)) {
+        snprintf(g_out3, sizeof g_out3, "ERR %s", g_e.msg);
+        return g_out3;
+    }
+    imdb_buf b;
+    imdb_buf_init(&b);
+    if (r.has_rows) imdb_result_render(&r, true, &b);
+    else imdb_buf_put_str(&b, r.status);
+    if (imdb_buf_check(&b, &g_e)) snprintf(g_out3, sizeof g_out3, "ERR render");
+    else snprintf(g_out3, sizeof g_out3, "%.*s", (int)b.len, (const char *)b.p);
+    imdb_buf_free(&b);
+    imdb_result_free(&r);
+    return g_out3;
+}
+
+/* EXPECT, on session s (the transaction's; g_s is the other session's, autocommit); a want ending in '*' a prefix */
+#define EXPECT_ON(s, sql, want)                                                                                    \
+    do {                                                                                                           \
+        const char *got_ = csv_on((s), (sql));                                                                     \
+        size_t wl_ = strlen(want);                                                                                 \
+        bool ok_ = !strncmp((want), "ERR ", 4) ? !strncmp(got_, "ERR ", 4) && strstr(got_ + 4, (want) + 4) != NULL \
+                   : wl_ && (want)[wl_ - 1] == '*' ? !strncmp(got_, (want), wl_ - 1)                              \
+                                                   : !strcmp(body(got_), body(want));                              \
+        if (!ok_) {                                                                                                \
+            char m_[1600];                                                                                         \
+            snprintf(m_, sizeof m_, "%s\n      want: %s\n      got:  %s", (sql), (want), got_);                    \
+            test_fail(__FILE__, __LINE__, m_);                                                                     \
+        }                                                                                                          \
+    } while (0)
+
+typedef struct fin { /* COPY FROM STDIN's bytes */
+    const char *p;
+    size_t n, at;
+} fin;
+static fin g_fin;
+
+static long fin_read(void *arg, char *buf, size_t cap)
+{
+    fin *f = arg;
+    size_t k = f->n - f->at < cap ? f->n - f->at : cap;
+    if (k) memcpy(buf, f->p + f->at, k);
+    f->at += k;
+    return (long)k;
+}
+
+static int fin_write(void *arg, const char *buf, size_t len)
+{
+    (void)arg, (void)buf, (void)len;
+    return 0;
+}
+
+/* kv (40, 1), (41, 2), the transaction (session t) begun and its snapshot taken by a read */
+static void freed_reset(imdb_session *t, const char *begin)
+{
+    CHECK(run("DELETE FROM kv") == 0 && run("INSERT INTO kv VALUES (40, 1), (41, 2)") == 0);
+    EXPECT_ON(t, begin, "BEGIN");
+    EXPECT_ON(t, "SELECT COUNT(*) FROM kv", "count\n2\n");
+}
+
+/* every write that places the freed key, at each level a client names that reads one snapshot: 40001 at the statement,
+ * the block doomed (its COMMIT the same words), nothing written */
+static void t_dml_freed_key(void)
+{
+    imdb_db *db = open_fresh();
+    CHECK(db);
+    if (!db) return;
+    CHECK(run("CREATE TABLE kv (k INT64 PRIMARY KEY, v INT64)") == 0);
+    CHECK(run("CREATE TABLE src (k INT64 PRIMARY KEY, v INT64)") == 0 && run("INSERT INTO src VALUES (40, 9)") == 0);
+    imdb_session t;
+    imdb_session_init(&t, db);
+    imdb_session_copy_io(&t, fin_read, fin_write, &g_fin);
+    static const char *const begins[] = {"BEGIN", "BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN ISOLATION LEVEL SERIALIZABLE"};
+    static const char *const writes[] = {
+        "INSERT INTO kv VALUES (40, 9) ON CONFLICT (k) DO NOTHING",
+        "INSERT INTO kv VALUES (40, 9) ON CONFLICT DO NOTHING",
+        "INSERT INTO kv VALUES (40, 9) ON CONFLICT (k) DO UPDATE SET v = 7",
+        "INSERT INTO kv VALUES (40, 9) ON CONFLICT (k) DO UPDATE SET v = 7 WHERE kv.v < 0", /* would keep the row: no skip */
+        "INSERT INTO kv VALUES (40, 9) ON CONFLICT (k) DO UPDATE SET v = 7 RETURNING k, v",
+        "INSERT INTO kv VALUES (40, 9)",
+        "INSERT INTO kv VALUES (39, 9), (40, 9)", /* the first row taken, then the freed key: the statement undone */
+        "INSERT INTO kv SELECT k, v FROM src",
+        "INSERT INTO kv SELECT k, v FROM src ON CONFLICT (k) DO NOTHING",
+        "COPY kv FROM STDIN",
+    };
+    for (size_t bi = 0; bi < sizeof begins / sizeof *begins; bi++)
+        for (size_t wi = 0; wi < sizeof writes / sizeof *writes; wi++) {
+            freed_reset(&t, begins[bi]);
+            CHECK(run("DELETE FROM kv WHERE k = 40") == 0); /* the other session's, committed after the snapshot */
+            g_fin = (fin){"40,9\n", 5, 0};
+            EXPECT_ON(&t, writes[wi], FREED_);
+            EXPECT_ON(&t, "INSERT INTO kv VALUES (42, 9)", FREED_); /* doomed: every statement but its end */
+            EXPECT_ON(&t, "COMMIT", FREED_);
+            EXPECT("SELECT k, v FROM kv ORDER BY k", "k,v\n41,2\n");
+        }
+    /* ROLLBACK ends it as well; the key then free to a new snapshot */
+    freed_reset(&t, "BEGIN");
+    CHECK(run("DELETE FROM kv WHERE k = 40") == 0);
+    EXPECT_ON(&t, "INSERT INTO kv VALUES (40, 9)", FREED_);
+    EXPECT_ON(&t, "ROLLBACK", "ROLLBACK");
+    EXPECT_ON(&t, "INSERT INTO kv VALUES (40, 9) ON CONFLICT (k) DO NOTHING", "INSERT 1");
+    EXPECT("SELECT k, v FROM kv ORDER BY k", "k,v\n40,9\n41,2\n");
+    imdb_session_copy_io(&t, NULL, NULL, NULL);
+    imdb_session_close(&t);
+    CHECK(run("VERIFY") == 0);
+    done(db);
+}
+
+/* what must not move: READ COMMITTED and autocommit insert (their snapshot the newest commit); the UPDATE half (a key the
+ * other left live: DO NOTHING skips, a plain INSERT is a duplicate, DO UPDATE 40001 as before); a DELETE then an INSERT of
+ * the key by the other (live again: the same); a key not in the snapshot, inserted and deleted since (free in both:
+ * taken); the transaction's own DELETE then INSERT; and a parked block's INSERT replayed by swap_in after commits on its
+ * key (taken: the rule never fires on a replay), its own DELETE replayed after the other's (40001 as before) */
+static void t_dml_freed_kept(void)
+{
+    imdb_db *db = open_fresh();
+    CHECK(db);
+    if (!db) return;
+    CHECK(run("CREATE TABLE kv (k INT64 PRIMARY KEY, v INT64)") == 0);
+    imdb_session t;
+    imdb_session_init(&t, db);
+    static const char *const ins[] = {"INSERT INTO kv VALUES (40, 9) ON CONFLICT (k) DO NOTHING",
+                                      "INSERT INTO kv VALUES (40, 9) ON CONFLICT (k) DO UPDATE SET v = 7",
+                                      "INSERT INTO kv VALUES (40, 9)"};
+    for (size_t i = 0; i < sizeof ins / sizeof *ins; i++) {
+        freed_reset(&t, "BEGIN ISOLATION LEVEL READ COMMITTED");
+        CHECK(run("DELETE FROM kv WHERE k = 40") == 0);
+        EXPECT_ON(&t, ins[i], "INSERT 1");
+        EXPECT_ON(&t, "COMMIT", "COMMIT (commit *");
+        EXPECT("SELECT k, v FROM kv ORDER BY k", "k,v\n40,9\n41,2\n");
+        CHECK(run("DELETE FROM kv WHERE k = 40") == 0); /* autocommit */
+        EXPECT_ON(&t, ins[i], "INSERT 1");
+        EXPECT("SELECT k, v FROM kv ORDER BY k", "k,v\n40,9\n41,2\n");
+    }
+    /* the UPDATE half, held (D42 9b: waits for #7) */
+    freed_reset(&t, "BEGIN");
+    CHECK(run("UPDATE kv SET v = 5 WHERE k = 41") == 0);
+    EXPECT_ON(&t, "INSERT INTO kv VALUES (41, 9) ON CONFLICT (k) DO NOTHING", "INSERT 0");
+    EXPECT_ON(&t, "INSERT INTO kv VALUES (41, 9)", DUP_);
+    EXPECT_ON(&t, "INSERT INTO kv VALUES (41, 9) ON CONFLICT (k) DO UPDATE SET v = 7", CHG_);
+    EXPECT_ON(&t, "ROLLBACK", "ROLLBACK");
+    EXPECT("SELECT k, v FROM kv ORDER BY k", "k,v\n40,1\n41,5\n");
+    /* the other's DELETE then INSERT of the key: live again, today's answers */
+    freed_reset(&t, "BEGIN");
+    CHECK(run("DELETE FROM kv WHERE k = 40") == 0 && run("INSERT INTO kv VALUES (40, 8)") == 0);
+    EXPECT_ON(&t, "INSERT INTO kv VALUES (40, 9) ON CONFLICT (k) DO NOTHING", "INSERT 0");
+    EXPECT_ON(&t, "INSERT INTO kv VALUES (40, 9)", DUP_);
+    EXPECT_ON(&t, "INSERT INTO kv VALUES (40, 9) ON CONFLICT (k) DO UPDATE SET v = 7", CHG_);
+    EXPECT_ON(&t, "ROLLBACK", "ROLLBACK");
+    EXPECT("SELECT k, v FROM kv ORDER BY k", "k,v\n40,8\n41,2\n");
+    /* a key the snapshot never held, inserted and deleted since: taken */
+    freed_reset(&t, "BEGIN");
+    CHECK(run("INSERT INTO kv VALUES (50, 1)") == 0 && run("DELETE FROM kv WHERE k = 50") == 0);
+    EXPECT_ON(&t, "INSERT INTO kv VALUES (50, 9) ON CONFLICT (k) DO NOTHING", "INSERT 1");
+    EXPECT_ON(&t, "COMMIT", "COMMIT (commit *");
+    EXPECT("SELECT k, v FROM kv ORDER BY k", "k,v\n40,1\n41,2\n50,9\n");
+    /* the transaction's own DELETE, then its INSERT */
+    freed_reset(&t, "BEGIN");
+    EXPECT_ON(&t, "DELETE FROM kv WHERE k = 40", "DELETE 1");
+    EXPECT_ON(&t, "INSERT INTO kv VALUES (40, 9)", "INSERT 1");
+    EXPECT_ON(&t, "INSERT INTO kv VALUES (40, 7) ON CONFLICT (k) DO NOTHING", "INSERT 0");
+    EXPECT_ON(&t, "COMMIT", "COMMIT (commit *");
+    EXPECT("SELECT k, v FROM kv ORDER BY k", "k,v\n40,9\n41,2\n");
+    /* swap_in: the block's INSERT of 50, parked, replayed after the other inserted and deleted 50 (both after its
+     * snapshot): taken again, as before */
+    freed_reset(&t, "BEGIN");
+    EXPECT_ON(&t, "INSERT INTO kv VALUES (50, 9)", "INSERT 1");
+    CHECK(run("INSERT INTO kv VALUES (50, 1)") == 0 && run("DELETE FROM kv WHERE k = 50") == 0); /* t parked meanwhile */
+    CHECK(run("DELETE FROM kv WHERE k = 41") == 0); /* a key its snapshot holds, freed: t never writes it */
+    EXPECT_ON(&t, "SELECT k FROM kv ORDER BY k", "k\n40\n41\n50\n"); /* swapped in: its own 50, its snapshot's 41 */
+    EXPECT_ON(&t, "COMMIT", "COMMIT (commit *");
+    EXPECT("SELECT k, v FROM kv ORDER BY k", "k,v\n40,1\n50,9\n");
+    /* swap_in: its own DELETE then INSERT of 40, the other's DELETE of 40 meanwhile: its DELETE's replay conflicts, as
+     * before (the INSERT is never reached) */
+    freed_reset(&t, "BEGIN");
+    EXPECT_ON(&t, "DELETE FROM kv WHERE k = 40", "DELETE 1");
+    EXPECT_ON(&t, "INSERT INTO kv VALUES (40, 9)", "INSERT 1");
+    CHECK(run("DELETE FROM kv WHERE k = 40") == 0); /* t parked: its DELETE undone, so 40 is live to the other */
+    EXPECT_ON(&t, "SELECT k FROM kv ORDER BY k", "ERR could not serialize access: a row this transaction writes was changed "
+                                                 "by a commit after its snapshot (a concurrent commit changed the row)");
+    EXPECT_ON(&t, "ROLLBACK", "ROLLBACK");
+    EXPECT("SELECT k, v FROM kv ORDER BY k", "k,v\n41,2\n");
+    imdb_session_close(&t);
+    CHECK(run("VERIFY") == 0);
+    done(db);
+}
+
+/* below the memory floor: the snapshot's version of the key the lake's alone (CHECKPOINT, then an eviction), the newest
+ * state from the key map and the held versions: a key deleted since (its map entry gone) answers 40001, one updated since
+ * (live, held) a duplicate (DO NOTHING skips), whichever write */
+static void t_dml_freed_floor(void)
+{
+    imdb_db *db = open_fresh();
+    CHECK(db);
+    if (!db) return;
+    CHECK(run("CREATE TABLE kv (k INT64 PRIMARY KEY, v INT64)") == 0);
+    CHECK(run("CREATE TABLE ck (a INT64, b TEXT, v INT64, PRIMARY KEY (a, b))") == 0);
+    imdb_session t;
+    imdb_session_init(&t, db);
+    for (int round = 0; round < 4; round++) {
+        CHECK(run("DELETE FROM kv") == 0 && run("INSERT INTO kv VALUES (40, 1), (41, 2), (42, 3)") == 0);
+        CHECK(run("DELETE FROM ck") == 0 && run("INSERT INTO ck VALUES (1, 'x', 1), (1, 'y', 2)") == 0);
+        CHECK(run("CHECKPOINT") == 0);
+        EXPECT_ON(&t, "BEGIN", "BEGIN");
+        EXPECT_ON(&t, "SELECT COUNT(*) FROM kv", "count\n3\n");
+        CHECK(run("DELETE FROM kv WHERE k = 40") == 0 && run("UPDATE kv SET v = 5 WHERE k = 41") == 0);
+        CHECK(run("DELETE FROM ck WHERE a = 1 AND b = 'y'") == 0 && run("UPDATE ck SET v = 5 WHERE a = 1 AND b = 'x'") == 0);
+        CHECK(run("CHECKPOINT") == 0);
+        imdb_err e = {0};
+        CHECK(imdb_evict(db, db->lake_seq, &e) == 0 && t.txn.snap < db->mem_floor);
+        EXPECT_ON(&t, "INSERT INTO kv VALUES (41, 9)", DUP_);                                   /* the lake's, live: kept */
+        EXPECT_ON(&t, "INSERT INTO kv VALUES (41, 9) ON CONFLICT (k) DO NOTHING", "INSERT 0");
+        EXPECT_ON(&t, "INSERT INTO ck VALUES (1, 'x', 9)", "ERR duplicate primary key in table ck");
+        EXPECT_ON(&t, "INSERT INTO ck VALUES (1, 'z', 9)", "INSERT 1");                         /* never held: taken */
+        if (round == 0) EXPECT_ON(&t, "INSERT INTO kv VALUES (40, 9)", FREED_);
+        else if (round == 1) EXPECT_ON(&t, "INSERT INTO kv VALUES (40, 9) ON CONFLICT (k) DO NOTHING", FREED_);
+        else EXPECT_ON(&t, round == 2 ? "INSERT INTO ck VALUES (1, 'y', 9) ON CONFLICT (a, b) DO NOTHING"
+                                      : "INSERT INTO ck VALUES (1, 'y', 9)",
+                       "ERR could not serialize access: a concurrent commit deleted the row of this primary key in table ck");
+        EXPECT_ON(&t, "COMMIT", "ERR could not serialize access: a concurrent commit deleted the row of this primary key");
+        EXPECT("SELECT k, v FROM kv ORDER BY k", "k,v\n41,5\n42,3\n");
+        EXPECT("SELECT a, b, v FROM ck ORDER BY a, b", "a,b,v\n1,\"x\",5\n");
+    }
+    imdb_session_close(&t);
+    CHECK(run("VERIFY") == 0);
+    done(db);
+}
+
+/* the C API: a session transaction (imdb_txn_begin, imdb_txn_enter) inserting the freed key gets IMDB_ERR_CONFLICT from
+ * imdb_insert (the engine does not doom the transaction: its caller rolls back), the live one a duplicate */
+static void t_dml_freed_api(void)
+{
+    imdb_db *db = open_fresh();
+    CHECK(db);
+    if (!db) return;
+    CHECK(run("CREATE TABLE kv (k INT64 PRIMARY KEY, v INT64)") == 0 && run("INSERT INTO kv VALUES (40, 1), (41, 2)") == 0);
+    imdb_table *tb = imdb_table_by_name(db, "kv");
+    CHECK(tb);
+    if (!tb) {
+        done(db);
+        return;
+    }
+    imdb_txn x;
+    imdb_txn_begin(db, &x, IMDB_ISO_SNAPSHOT);
+    imdb_err e = {0};
+    CHECK(imdb_txn_enter(db, &x, IMDB_TXN_READ, &e) == 0); /* its snapshot */
+    CHECK(run("DELETE FROM kv WHERE k = 40") == 0);
+    CHECK(imdb_txn_enter(db, &x, IMDB_TXN_WRITE, &e) == 0);
+    imdb_value v[2] = {{.type = IMDB_T_INT64, .i = 40}, {.type = IMDB_T_INT64, .i = 9}};
+    CHECK(imdb_insert(db, tb, v, &e) == IMDB_ERR_CONFLICT && strstr(e.msg, "deleted the row of this primary key") != NULL);
+    imdb_err_clear(&e);
+    v[0].i = 41;
+    CHECK(imdb_insert(db, tb, v, &e) == IMDB_ERR_CONSTRAINT && strstr(e.msg, "duplicate primary key") != NULL);
+    imdb_txn_rollback(db, &x);
+    EXPECT("SELECT k, v FROM kv ORDER BY k", "k,v\n41,2\n");
+    done(db);
+}
+#undef FREED_
+#undef CHG_
+#undef DUP_
+
 /* UPDATE ... FROM and DELETE ... USING against a model: t's 30 rows and u rebuilt before each statement (10 rows,
  * their tid over 34 values: a t row matched by none, one or two), SET from the pair, a filter on either side; after each
  * statement the table, and its RETURNING rows in t's key order, are the model's (a t row two pairs name refuses the
@@ -782,6 +1057,10 @@ const test_case dml_tests[] = {
     {"dml_insert_room", t_dml_insert_room},
     {"dml_upsert", t_dml_upsert},
     {"dml_upsert_concurrent", t_dml_upsert_concurrent},
+    {"dml_freed_key", t_dml_freed_key}, /* D42 9b */
+    {"dml_freed_kept", t_dml_freed_kept},
+    {"dml_freed_floor", t_dml_freed_floor},
+    {"dml_freed_api", t_dml_freed_api},
     {"dml_update_from", t_dml_update_from},
     {"dml_from_many", t_dml_from_many},
 };

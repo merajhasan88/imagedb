@@ -1244,7 +1244,10 @@ static void t_dec38_old_txn(void)
     OK(run("DELETE FROM k WHERE g = 1 AND w = -18446744073709551616"));
     OK(run("CHECKPOINT"));
     CHECK(imdb_evict(db, db->lake_seq, &e) == 0 && s2.txn.snap < db->mem_floor);
-    CHECK(exs(&s2, "INSERT INTO k VALUES (1, -18446744073709551616, 77)") == IMDB_ERR_CONSTRAINT); /* in its view, the lake's alone */
+    CHECK(exs(&s2, "INSERT INTO k VALUES (1, 18446744073709551616, 77)") == IMDB_ERR_CONSTRAINT); /* in its view, the lake's
+                                                                                                   * alone (updated since:
+                                                                                                   * live; D42 9b) */
+    CHECK(exs(&s2, "INSERT INTO k VALUES (1, 18446744073709551616, 77) ON CONFLICT (g, w) DO NOTHING") == 0); /* a skip */
     CHECK(exs(&s2, "INSERT INTO k VALUES (1, 0, 78)") == 0);                     /* the low half of a held key's */
     CHECK(exs(&s2, "INSERT INTO k VALUES (1, 36893488147419103232, 79)") == 0); /* 2^65: that low half too */
     CHECK(exs(&s2, "INSERT INTO k VALUES (2, -18446744073709551616, 80)") == 0); /* the deleted key's w, another g */

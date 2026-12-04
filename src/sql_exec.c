@@ -42,10 +42,18 @@ static void prep_all_free(imdb_session *ss); /* P2 S9 */
 static void guc_end(imdb_session *s, bool commit); /* s102 */
 static void gset_take(const imdb_session *s, imdb_settings *g); /* s107 */
 static int pas_find(const char *name); /* s109 */
+static void seq_reserve_end(imdb_db *db); /* s117 part B: below, beside imdb_execute */
 
 void imdb_session_close(imdb_session *s)
 {
-    if (s->txn.open) imdb_txn_rollback(s->db, &s->txn);
+    if (s->txn.open) {
+        imdb_txn_rollback(s->db, &s->txn);
+        if (s->db->seq_past) { /* s117 part B: its block (a client gone) drew past a reserve: a commit of the marks alone */
+            imdb_op_enter(s->db);
+            seq_reserve_end(s->db);
+            imdb_op_leave(s->db);
+        }
+    }
     guc_end(s, false); /* s102: its block's settings levels, and the offset zones only they held */
     struct imdb_tz *cur_own = s->zone_own, *start_own = s->start.zone_own; /* s107: the start's may be another */
     s->start.zone_own = NULL;
@@ -13155,6 +13163,7 @@ static int write_row(xctx *x, const sql_stmt *st, imdb_table *t, imdb_value *val
      * (PostgreSQL's ExecConstraints before the speculative insertion; SQLite's alike) */
     if (st->upsert && !u->plain && imdb_check_row(x->db, t, vals, e)) return e->code;
     if (st->upsert && !u->plain && t->s.npk && imdb_lookup_pk_at(x->db, t, kv, u->snap, u->pend, &vid, e)) return e->code;
+    if (t->s.npk && vid != IMDB_NONE && imdb_pk_freed_check(x->db, t, kv, vid, u->pend, e)) return e->code; /* D42 9b */
     for (uint8_t a = 0; st->upsert && !t->s.npk && vid == IMDB_NONE && a < u->narb; a++) /* f2keys K3: the first arbiter met */
         if (imdb_unique_lookup(x->db, t, u->arb[a], vals, u->snap, u->pend, &vid, e)) return e->code;
     uint8_t salt[16];
@@ -13163,6 +13172,8 @@ static int write_row(xctx *x, const sql_stmt *st, imdb_table *t, imdb_value *val
         if (st->returning && ret_row(x, st, t, NULL, vals, r, e)) return e->code;
         rc = imdb_salt_next(&x->salts, salt, e) || imdb_insert_salt(x->db, t, vals, salt, e) ? e->code : IMDB_OK;
         imdb_wipe(salt, sizeof salt);
+        if (rc == IMDB_ERR_CONSTRAINT && e->cond == IMDB_COND_UNIQUE_VIOLATION) /* E3: the key met, a read no op keeps */
+            imdb_txn_ser_note(&x->ss->txn, t->s.id);
         u->written += !rc;
         imdb_xarena_reset(&x->arena, gm);
         return rc;
@@ -13756,6 +13767,8 @@ static int exec_copy_from(xctx *x, const sql_stmt *st, imdb_result *r, imdb_err 
                              * F2c: then the generated columns */
         imdb_xarena_reset(&x->arena, gm);
         imdb_wipe(salt, sizeof salt);
+        if (rc == IMDB_ERR_CONSTRAINT && e2.cond == IMDB_COND_UNIQUE_VIOLATION) /* E3: as write_row's */
+            imdb_txn_ser_note(&x->ss->txn, t->s.id);
         if (rc) {
             rc = imdb_fail_from(e, &e2, "COPY line %llu: %s", line, e2.msg);
             break;
@@ -16809,8 +16822,10 @@ static int exec_stmt_core(imdb_session *ss, sql_stmt *st, bool owned, const char
     if (!rc) rc = res_arrays(st, r, e); /* D42 #6: no catalog array leaves in a result (SELECT * leaves them out) */
     if (!rc) rc = res_labels(r, db, e); /* F3g: its ENUM columns' labels, before any commit: a failure rolls a write back */
     if (wr) {
+        bool fkran = !rc && db->in_txn; /* E3: the check below reads its rows' FOREIGN KEYs' other sides */
         if (!rc && db->in_txn) rc = imdb_fk_check(db, sp.ntx, e); /* F2b-2: its writes' FOREIGN KEYs, at the statement's end */
         if (rc) {
+            if (db->active == &ss->txn) imdb_txn_ser_dropped(db, &ss->txn, sp.ntx, fkran); /* E3: what its rows read, checked no more */
             imdb_savepoint_restore(db, sp);
             if (autocommit) imdb_rollback(db);
             else if (rc == IMDB_ERR_CONFLICT) imdb_txn_doom(&ss->txn, e->msg); /* first committer won */
@@ -17127,6 +17142,23 @@ int imdb_prepare_ex(imdb_session *s, const char *name, const char *sql, size_t l
 static void cwide_check(const imdb_result *r); /* N1b: below, beside imdb_exec_one */
 static void stmt_commit(const imdb_db *db, uint64_t before, imdb_result *r); /* N1b: below, beside imdb_exec_one */
 
+/* s117 part B: at a statement's end (its own commit, if it made one, reported first: stmt_commit), once no engine
+ * transaction is open, a value drawn past its sequence's logged reserve gets a new one by a commit of marks alone (db.c
+ * imdb_seq_log_reserve), so no copy, a restart's or a promoted replica's, hands it out again: after a refused
+ * autocommit statement (its engine transaction rolled back), a block's ROLLBACK, a COMMIT whose block wrote nothing, a
+ * doomed or expired block's end. A block's own draws are never logged inside it (no park: a park costs the block's ops,
+ * quadratic in a long block, the cost step's record): its COMMIT carries them, as does any commit of another session
+ * meanwhile (commit_body); a block still open when the process dies, with no commit after its draw, is the window
+ * (db.h, imdb_sequence). A failure is a warning, never the statement's */
+static void seq_reserve_end(imdb_db *db)
+{
+    if (db->in_txn || db->failed || !imdb_seq_any_past(db)) return;
+    imdb_err e2 = {0};
+    if (imdb_seq_log_reserve(db, &e2))
+        imdb_warn(db, "a sequence's new reserve could not be logged (%s): the next commit, a later statement's end or the "
+                      "close logs it", e2.msg);
+}
+
 int imdb_execute(imdb_session *s, const char *name, const imdb_value *params, uint32_t nparams, imdb_result *res, imdb_err *e)
 {
     prep_entry *p = prep_find(s, name);
@@ -17141,6 +17173,7 @@ int imdb_execute(imdb_session *s, const char *name, const imdb_value *params, ui
     int rc = exec_stmt_body(s, p->st, false, p->sql, p->len, params, nparams, p->name, res, e);
     if (!rc) stmt_commit(s->db, before, res);
     if (!rc) p->uses++, cwide_check(res); /* runs that ran to their end */
+    seq_reserve_end(s->db); /* s117 part B */
     imdb_op_leave(s->db);
     return rc;
 }
@@ -17279,6 +17312,7 @@ int imdb_exec_one(imdb_session *ss, const char *sql, size_t len, const imdb_valu
     int rc = exec_one_body(ss, sql, len, params, nparams, r, e);
     if (!rc) stmt_commit(db, before, r);
     if (!rc) cwide_check(r);
+    seq_reserve_end(db); /* s117 part B */
     imdb_op_leave(db);
     return rc;
 }

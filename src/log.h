@@ -142,11 +142,17 @@ enum {
     IMDB_OP_CREATE_SEQUENCE = 24, /* F2a-2: its definition (imdb_seqdef_encode: id, name, width, increment, bounds,
                                      start); in a commit that may create its table too, before that table's CREATE */
     IMDB_OP_DROP_SEQUENCE = 25,   /* F2a-2: u32 sequence (live, no live DEFAULT naming it); alone in its commit */
-    IMDB_OP_SEQ_ADVANCE = 26,     /* F2a-2: u32 sequence, i64 mark: the last value its transaction's nextval left the
-                                     sequence at; last in the commit, by sequence, one each; marks only advance (in the
-                                     increment's direction, from the last SEQ_SET or the start), within the bounds */
+    IMDB_OP_SEQ_ADVANCE = 26,     /* F2a-2: u32 sequence, i64 mark: at or past every value nextval has handed out from
+                                     the sequence (s117 part B: the exact last value in a commit of the transaction that
+                                     drew it; a reserve, last plus IMDB_SEQ_RESERVE increments capped at the bound, for
+                                     draws that lost their commit or wait in a block still open, in the next commit of
+                                     row ops, marks or setvals, any session's, or a commit of marks alone; db.h
+                                     imdb_sequence); last in the commit, by sequence, one each; marks only advance (in
+                                     the increment's direction, from the last SEQ_SET or the start), within the bounds
+                                     and aligned */
     IMDB_OP_SEQ_SET = 27,         /* F2a-2: setval: u32 sequence, i64 value, u8 called (0 or 1); in a commit of
-                                     SEQ_SETs and SEQ_ADVANCEs alone */
+                                     SEQ_SETs and SEQ_ADVANCEs alone. s117 part B: a clean close's commit of SEQ_SETs
+                                     alone puts each sequence's exact state back below its reserve */
     IMDB_OP_TABLE_CHECKS = 28,    /* F2b-1: a CREATE's CHECK constraints, right after its CREATE_TABLE, SET_RETENTION and
                                      COLUMN_DEFAULTS (when it has one), in their commit: u32 table, then imdb_checks_put's
                                      list (1 to IMDB_MAX_CHECKS, by name). Catalog state, as a DEFAULT: no schema hash

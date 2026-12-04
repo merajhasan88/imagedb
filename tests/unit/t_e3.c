@@ -576,10 +576,162 @@ static void t_ser_rset(void)
     ser_close(db, &a, &b);
 }
 
+/* E3: a write's probe is a read its commit checks only through the op it leaves (first committer wins on a key it
+ * inserts, the FOREIGN KEYs against the state then): a refusal leaves none (a duplicate key, the primary key's or a
+ * unique index's, by VALUES, a query's row or COPY; a FOREIGN KEY's, the parent's absence or a child's presence), and an
+ * op that goes before the commit (ROLLBACK TO, the transaction active or parked; a statement failing after its first
+ * row) takes its check with it. Each counts as a read of the table its probe read (the conc_ser model's 30 seeds found
+ * the first: a SERIALIZABLE writer whose INSERT was refused as a duplicate committed after the key's row was deleted).
+ * Each case: a's form, b's write of that table, a's write of w, a's COMMIT refused by the validation (its count by one).
+ * The controls: a blind INSERT that stays (no read of t), a read-only transaction whose INSERT was refused, a SNAPSHOT
+ * one: each commits. The cycle: a's INSERT refused, then a SERIALIZABLE b reading w and deleting the key a's INSERT met
+ * commits; a, writing w, is refused (both committing has no serial order: a first makes b's read of w stale, b first
+ * makes a's INSERT succeed) */
+static const char *g_copy_in;
+static size_t g_copy_at;
+
+static long ref_read(void *arg, char *buf, size_t cap)
+{
+    (void)arg;
+    size_t n = strlen(g_copy_in) - g_copy_at;
+    if (n > cap) n = cap;
+    memcpy(buf, g_copy_in + g_copy_at, n);
+    g_copy_at += n;
+    return (long)n;
+}
+
+enum { BW_T, BW_UQ, BW_PAR, BW_CH }; /* b's write: a fresh row of t, uq, par or ch (a child of 9) */
+
+static int ref_bwrite(imdb_session *b, int which, int k)
+{
+    char q[96];
+    switch (which) {
+    case BW_UQ: snprintf(q, sizeof q, "INSERT INTO uq VALUES (%d, %d)", k, k); break;
+    case BW_PAR: snprintf(q, sizeof q, "INSERT INTO par VALUES (%d)", k); break;
+    case BW_CH: snprintf(q, sizeof q, "INSERT INTO ch VALUES (%d, 9)", k); break;
+    default: snprintf(q, sizeof q, "INSERT INTO t VALUES (%d, 9, 9)", k); break;
+    }
+    return srun(b, q);
+}
+
+#define BW(which)                                                                                                      \
+    do {                                                                                                               \
+        if (ref_bwrite(&b, which, k++)) {                                                                              \
+            test_fail(__FILE__, __LINE__, g_e.msg);                                                                    \
+            return;                                                                                                    \
+        }                                                                                                              \
+    } while (0)
+
+typedef struct refcase {
+    const char *pre, *form, *post; /* pre and post: NULL, or a statement that must succeed */
+    int want;                      /* the form's answer: 0, a code, or 1: any error but CONFLICT */
+    int bw;                        /* b's write of the table the form's probe read (BW_*) */
+    bool park;                     /* b writes uq before post (a parked at its ROLLBACK TO) */
+} refcase;
+
+static void t_ser_refused(void)
+{
+    imdb_session a, b;
+    imdb_db *db = ser_setup(&a, &b, 0); /* t is table 0 */
+    CHECK(db);
+    if (!db) return;
+    SRUN(&a, "CREATE TABLE uq (id INT64 PRIMARY KEY, k INT64)");
+    SRUN(&a, "CREATE UNIQUE INDEX uq_k ON uq (k)");
+    SRUN(&a, "INSERT INTO uq VALUES (1, 100)");
+    SRUN(&a, "CREATE TABLE par (id INT64 PRIMARY KEY)");
+    SRUN(&a, "CREATE TABLE ch (id INT64 PRIMARY KEY, pid INT64 REFERENCES par)");
+    SRUN(&a, "INSERT INTO par VALUES (9)");
+    SRUN(&a, "INSERT INTO ch VALUES (2, 9)");
+    imdb_session_copy_io(&a, ref_read, nul_write, NULL);
+    static const refcase cs[] = {
+        {NULL, "INSERT INTO t VALUES (1, 1, 5)", NULL, IMDB_ERR_CONSTRAINT, BW_T, false},               /* the primary key */
+        {NULL, "INSERT INTO t SELECT 1, 1, v FROM w", NULL, IMDB_ERR_CONSTRAINT, BW_T, false},          /* a query's row */
+        {NULL, "INSERT INTO t VALUES (3, 3, 30), (1, 1, 5)", NULL, IMDB_ERR_CONSTRAINT, BW_T, false},   /* the second row */
+        {NULL, "COPY t FROM STDIN (FORMAT csv)", NULL, IMDB_ERR_CONSTRAINT, BW_T, false},               /* COPY's record */
+        {NULL, "INSERT INTO uq VALUES (2, 100)", NULL, IMDB_ERR_CONSTRAINT, BW_UQ, false},              /* a unique index */
+        {NULL, "INSERT INTO ch VALUES (1, 5)", NULL, IMDB_ERR_CONSTRAINT, BW_PAR, false},               /* no parent 5 */
+        {NULL, "DELETE FROM par WHERE id = 9", NULL, IMDB_ERR_CONSTRAINT, BW_CH, false},                /* a child of 9 */
+        {"SAVEPOINT s", "INSERT INTO t VALUES (60, 6, 6)", "ROLLBACK TO s", 0, BW_T, false},            /* gone at ROLLBACK TO */
+        {"SAVEPOINT s", "INSERT INTO t VALUES (61, 6, 6)", "ROLLBACK TO s", 0, BW_T, true},             /* parked there */
+        {"SAVEPOINT s", "INSERT INTO ch VALUES (3, 9)", "ROLLBACK TO s", 0, BW_PAR, false},             /* its parent's read */
+        {NULL, "INSERT INTO t VALUES (62, 6, 6), (63, 'x', 6)", NULL, 1, BW_T, false},                  /* row 1 went with row 2 */
+    };
+    int k = 300;
+    for (size_t i = 0; i < sizeof cs / sizeof *cs; i++) {
+        const refcase *c = &cs[i];
+        g_copy_in = "1,1,5\n";
+        g_copy_at = 0;
+        SRUN(&a, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        if (c->pre) SRUN(&a, c->pre);
+        int rc = srun(&a, c->form);
+        bool ok = c->want == 1 ? rc != 0 && rc != IMDB_ERR_CONFLICT : rc == c->want;
+        if (!ok) {
+            char m_[300];
+            snprintf(m_, sizeof m_, "%s: got %d (%s)", c->form, rc, g_e.msg);
+            test_fail(__FILE__, __LINE__, m_);
+        }
+        if (c->park) {
+            BW(BW_UQ);
+            CHECK(db->active != &a.txn); /* a's ops are saved: its ROLLBACK TO cuts the saved list */
+        }
+        if (c->post) SRUN(&a, c->post);
+        BW(c->bw);
+        SRUN(&a, "UPDATE w SET v = v + 1 WHERE id = 1");
+        uint64_t c0 = db->stats.ser_conflicts;
+        rc = srun(&a, "COMMIT");
+        if (rc != IMDB_ERR_CONFLICT || a.txn.open || db->stats.ser_conflicts != c0 + 1) {
+            char m_[300];
+            snprintf(m_, sizeof m_, "%s: the commit gave %d (%s)", c->form, rc, g_e.msg);
+            test_fail(__FILE__, __LINE__, m_);
+        }
+        if (a.txn.open) SRUN(&a, "ROLLBACK");
+    }
+    /* the controls: a blind INSERT that stays reads nothing its commit does not check (t not noted); a read-only
+     * transaction is not validated (its refusal was its snapshot's answer); a SNAPSHOT one notes nothing */
+    uint64_t c0 = db->stats.ser_conflicts;
+    SRUN(&a, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    SRUN(&a, "INSERT INTO t VALUES (70, 7, 7)");
+    CHECK(!(a.txn.rd[0] & 1u));
+    BW(BW_T);
+    SRUN(&a, "UPDATE w SET v = v + 1 WHERE id = 1");
+    SRUN(&a, "COMMIT");
+    SRUN(&a, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    CHECK(srun(&a, "INSERT INTO t VALUES (1, 1, 5)") == IMDB_ERR_CONSTRAINT && (a.txn.rd[0] & 1u));
+    BW(BW_T);
+    SRUN(&a, "COMMIT");
+    SRUN(&a, "BEGIN");
+    CHECK(srun(&a, "INSERT INTO t VALUES (1, 1, 5)") == IMDB_ERR_CONSTRAINT && !(a.txn.rd[0] & 1u));
+    BW(BW_T);
+    SRUN(&a, "UPDATE w SET v = v + 1 WHERE id = 1");
+    SRUN(&a, "COMMIT");
+    CHECK(db->stats.ser_conflicts == c0);
+    /* a refusal that read nothing notes nothing: a type error at the first row; and a statement failing before its
+     * FOREIGN KEYs' check notes its rows' table alone (each row's key was probed), never their parents' */
+    uint32_t tpar = imdb_table_by_name(db, "par")->s.id, tch = imdb_table_by_name(db, "ch")->s.id;
+    SRUN(&a, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    CHECK(srun(&a, "INSERT INTO t VALUES (80, 'x', 8)") != 0 && !(a.txn.rd[0] & 1u));
+    CHECK(srun(&a, "INSERT INTO ch VALUES (4, 9), (5, 'x')") != 0 && (a.txn.rd[tch / 32] >> (tch % 32) & 1u) &&
+          !(a.txn.rd[tpar / 32] >> (tpar % 32) & 1u));
+    SRUN(&a, "ROLLBACK");
+    /* the cycle */
+    SRUN(&a, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    CHECK(srun(&a, "INSERT INTO t VALUES (1, 1, 5)") == IMDB_ERR_CONSTRAINT);
+    SRUN(&b, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    int64_t wv = sval(&b, "SELECT v FROM w WHERE id = 1");
+    SRUN(&b, "DELETE FROM t WHERE id = 1");
+    SRUN(&b, "COMMIT");
+    SRUN(&a, "UPDATE w SET v = v + 1 WHERE id = 1");
+    CONFLICTS(&a, "COMMIT");
+    CHECK(sval(&a, "SELECT v FROM w WHERE id = 1") == wv && sval(&a, "SELECT COUNT(*) FROM t WHERE id = 1") == 0);
+    ser_close(db, &a, &b);
+}
+#undef BW
+
 const test_case e3_tests[] = {
     {"e3_write_skew", t_ser_write_skew}, {"e3_phantom", t_ser_phantom}, {"e3_read_only", t_ser_read_only},
     {"e3_paths", t_ser_paths},           {"e3_lake", t_ser_lake},       {"e3_rules", t_ser_rules},
     {"e3_level", t_ser_level},         {"e3_replica", t_ser_replica}, {"e3_erase_order", t_ser_erase_order},
     {"e3_catalog", t_ser_catalog},     {"e3_alter", t_ser_alter},       {"e3_rset", t_ser_rset},
+    {"e3_refused", t_ser_refused},
 };
 const size_t e3_ntests = sizeof e3_tests / sizeof *e3_tests;

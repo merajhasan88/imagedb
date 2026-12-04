@@ -2091,6 +2091,36 @@ int imdb_lookup_pk_at(imdb_db *db, imdb_table *t, const imdb_value *kv, uint64_t
     return snap < db->mem_floor ? lake_lookup_pk(t, k.kv, snap, pend, vid, e) : IMDB_OK; /* F3e: the column-form key */
 }
 
+/* D42 9b (decided 12-01, the DELETE half): a write placing a key whose version its snapshot holds, when no version of the
+ * key is live now, met a commit after its snapshot that freed the key (another session's committed DELETE): 40001 at
+ * REPEATABLE READ and SERIALIZABLE (only their snapshot can be older than the newest commit), never a skip and never
+ * "duplicate" for a free key. imdb_lookup_pk_at returns one version at a read point, so the two rows of the key
+ * PostgreSQL's insert there shows inside its transaction cannot be read. A key left live (an UPDATE, a DELETE then an
+ * INSERT) keeps its answers: the UPDATE half waits for D42 #7. */
+static int pk_freed(const imdb_table *t, imdb_err *e)
+{
+    return imdb_fail(e, IMDB_ERR_CONFLICT, "could not serialize access: a concurrent commit deleted the row of this primary "
+                     "key in table %s; retry the transaction", t->s.name);
+}
+
+/* ON CONFLICT's (sql_exec.c write_row), after imdb_lookup_pk_at found vid at the writer's (snap, pend): a live held version
+ * answers at once; else the newest state as the writer sees it, at db->seq, from the key map and the held versions alone:
+ * a live version is never evicted or retired, and the floor never passes db->seq, so this lookup never reads the lake */
+int imdb_pk_freed_check(imdb_db *db, imdb_table *t, const imdb_value *kv, uint64_t vid, uint64_t pend, imdb_err *e)
+{
+    if (imdb_v_held(t, vid) && imdb_vh(t, vid)->end == IMDB_LIVE) return IMDB_OK;
+#ifdef IMDB_STORE_CHECKS
+    if (db->seq < db->mem_floor) {
+        fprintf(stderr, "imagedb: the newest commit %llu below the memory floor %llu\n", (unsigned long long)db->seq,
+                (unsigned long long)db->mem_floor);
+        abort();
+    }
+#endif
+    uint64_t now;
+    if (imdb_lookup_pk_at(db, t, kv, db->seq, pend, &now, e)) return e->code;
+    return now == IMDB_NONE ? pk_freed(t, e) : IMDB_OK;
+}
+
 
 uint64_t imdb_lookup_pk(imdb_db *db, imdb_table *t, const imdb_value *key, uint64_t snap)
 {
@@ -2321,6 +2351,8 @@ void imdb_rollback(imdb_db *db)
     imdb_savepoint sp = {0, 0};
     imdb_savepoint_restore(db, sp);
     db->in_txn = false;
+    for (uint32_t k = 0; k < db->ntxseq && !db->seq_past; k++) /* s117 part B: its draws lost their commit (a parked */
+        db->seq_past = db->txseq[k] < db->nseqs && imdb_seq_past(&db->seqs[db->txseq[k]]); /* block keeps them) */
     db->ntxseq = 0; /* F2a-2: what nextval handed out stays handed out (gaps) */
     db->tx_time = 0;
 }
@@ -3751,6 +3783,8 @@ int imdb_seq_next(imdb_db *db, imdb_sequence *s, int64_t *out, imdb_err *e)
     if (txseq_add(db, s->d.id, e)) return e->code;
     s->last = v;
     s->called = true;
+    if (db->active && imdb_seq_past(s)) /* s117 part B: a session's block holds it past the log: another's commit carries */
+        db->seq_past = true;            /* it; an autocommit statement's own commit logs it, its rollback flags it */
     *out = v;
     return IMDB_OK;
 }
@@ -3790,6 +3824,93 @@ bool imdb_seq_mark_ok(const imdb_sequence *s, int64_t mark)
 {
     __int128 d = (__int128)mark - s->base;
     return mark >= s->d.min && mark <= s->d.max && (s->d.inc > 0 ? mark >= s->last : mark <= s->last) && d % s->d.inc == 0;
+}
+
+bool imdb_seq_past(const imdb_sequence *s)
+{
+    if (s->dropped_at || !s->called) return false;
+    if (!s->lg_called) return true; /* the log's next value is its start (or a setval's), handed out now */
+    return s->d.inc > 0 ? s->last > s->lg_last : s->last < s->lg_last;
+}
+
+/* s117 part B: the reserve a mark logs for s: IMDB_SEQ_RESERVE increments past the last value handed out, capped at the
+ * last value within the bounds its base aligns (every reader takes a mark there: imdb_seq_mark_ok's alignment) */
+static int64_t seq_reserve_of(const imdb_sequence *s)
+{
+    __int128 inc = s->d.inc, r = (__int128)s->last + inc * IMDB_SEQ_RESERVE;
+    if (inc > 0) {
+        __int128 top = (__int128)s->base + ((__int128)s->d.max - s->base) / inc * inc;
+        return (int64_t)(r < top ? r : top);
+    }
+    __int128 bot = (__int128)s->base - ((__int128)s->base - s->d.min) / -inc * -inc;
+    return (int64_t)(r > bot ? r : bot);
+}
+
+/* s117 part B: whether this commit logs a mark for s (called): only when a value handed out lies past what the log holds
+ * once this commit's own SEQ_SET of s (when it has one) is applied. Its transaction's own draw (own) logs the exact last
+ * value, as before part B: the commit exists anyway, and a clean close then has nothing to put back. Another's draw (a
+ * block still open, a refused statement's, a rolled-back block's: own false, in a commit of marks alone too) logs the
+ * reserve, covering the next IMDB_SEQ_RESERVE draws as well (PostgreSQL's carried record: its busy case, 1 then 34) */
+static bool seq_mark_due(const imdb_db *db, const imdb_sequence *s, bool sets, bool own, int64_t *mark)
+{
+    int64_t lg = s->lg_last;
+    bool lgc = s->lg_called;
+    for (uint32_t i = 0; sets && i < db->ntx; i++)
+        if (db->tx[i].code == IMDB_OP_SEQ_SET && db->tx[i].seq == s->d.id) lg = db->tx[i].sval, lgc = db->tx[i].scalled;
+    if (lgc && (s->d.inc > 0 ? s->last <= lg : s->last >= lg)) return false;
+    *mark = own ? s->last : seq_reserve_of(s);
+    return true;
+}
+
+bool imdb_seq_any_past(imdb_db *db)
+{
+    if (!db->seq_past) return false;
+    for (uint32_t i = 0; i < db->nseqs; i++)
+        if (imdb_seq_past(&db->seqs[i])) return true;
+    db->seq_past = false;
+    return false;
+}
+
+int imdb_seq_log_reserve(imdb_db *db, imdb_err *e)
+{
+    if (db->in_txn || db->failed || db->replica || db->read_only || !db->can_sign || !imdb_seq_any_past(db)) return IMDB_OK;
+    if (imdb_begin(db, e)) return e->code;
+    return imdb_commit(db, e); /* commit_body marks every sequence past its reserve: a commit of marks alone */
+}
+
+/* s117 part B, the clean close: every live sequence whose state is not the log's (its reserve unspent, or a value handed
+ * out past it) gets its exact state back by one commit of SEQ_SETs, setval(last, called) (op 27 takes a value below the
+ * last mark; op 26 never does): a clean restart goes on at the next value, no gap (PostgreSQL's answer across its clean
+ * restart). The writer's own state is left as it is (the handle closes). Never on a handle that cannot write (failed,
+ * read-only, a replica, an open that failed: open_done); a fenced writer not yet told is refused by the commit's own
+ * fence check before anything is written */
+static bool seq_close_due(const imdb_db *db)
+{
+    if (!db->open_done || db->in_txn || db->failed || db->replica || db->read_only || !db->can_sign) return false;
+    for (uint32_t i = 0; i < db->nseqs; i++) {
+        const imdb_sequence *s = &db->seqs[i];
+        if (!s->dropped_at && (s->last != s->lg_last || s->called != s->lg_called || s->base != s->lg_base)) return true;
+    }
+    return false;
+}
+
+static int seq_close_exact(imdb_db *db, imdb_err *e)
+{
+    if (imdb_begin(db, e)) return e->code;
+    for (uint32_t i = 0; i < db->nseqs; i++) { /* by sequence, one each (log.h) */
+        const imdb_sequence *s = &db->seqs[i];
+        if (s->dropped_at || (s->last == s->lg_last && s->called == s->lg_called && s->base == s->lg_base)) continue;
+        imdb_op *op = tx_push(db, e);
+        if (!op) {
+            imdb_rollback(db);
+            return e->code;
+        }
+        op->code = IMDB_OP_SEQ_SET;
+        op->seq = s->d.id;
+        op->sval = s->last;
+        op->scalled = s->called;
+    }
+    return imdb_commit(db, e);
 }
 
 /* op 23's sequence kinds (replay and the statement): an IDENTITY's sequence made in this commit (created_at == seq; 0
@@ -4866,6 +4987,10 @@ static int insert_row_body(imdb_db *db, imdb_table *t, const uint8_t *row, size_
     uint64_t dup;
     if ((rc = imdb_lookup_pk_at(db, t, key.kv, snap, pend, &dup, e))) goto out;
     if (dup != IMDB_NONE) {
+        if (!head || imdb_vh(t, *head)->end != IMDB_LIVE) { /* D42 9b: no live version now: freed since (pk_freed) */
+            rc = pk_freed(t, e);
+            goto out;
+        }
         char kn[IMDB_MAX_KEY_COLS * (IMDB_MAX_IDENT + 2) + 1];
         imdb_key_names(&t->s, kn, sizeof kn);
         if (t->s.npk == 1) rc = imdb_fail_c(e, IMDB_ERR_CONSTRAINT, IMDB_COND_UNIQUE_VIOLATION, "duplicate primary key in table %s (column %s)", t->s.name, kn);
@@ -6102,34 +6227,72 @@ static bool group_deferrable(const imdb_db *db)
     return true;
 }
 
+/* commit_body's mark for sequence id (own: its transaction's nextval touched it), when one is due; on an error the
+ * transaction is rolled back (as commit_body's other refusals) */
+static int seq_mark_one(imdb_db *db, uint32_t id, bool own, bool sets, imdb_err *e)
+{
+    if (id >= db->nseqs) { /* never: the undo of a CREATE SEQUENCE takes its id out (an internal error) */
+        imdb_rollback(db);
+        db->failed = true;
+        return imdb_fail(e, IMDB_ERR_STATE, "commit: a transaction's sequence %u is not in the catalog; reopen", id);
+    }
+    const imdb_sequence *s = &db->seqs[id];
+    if (!own && (s->dropped_at || !s->created_at)) return IMDB_OK; /* another's: live, its CREATE in the log already */
+    if (s->dropped_at) {
+        int src = imdb_fail(e, IMDB_ERR_CONFLICT, "sequence %s was dropped at commit %llu; roll back and retry the "
+                            "transaction", s->d.name, (unsigned long long)s->dropped_at);
+        imdb_rollback(db);
+        return src;
+    }
+    if (!s->called) return IMDB_OK; /* a setval(..., false) since: its SEQ_SET states the whole state (the advisor) */
+    int64_t mark = 0;
+    if (!seq_mark_due(db, s, sets, own, &mark)) return IMDB_OK; /* s117 part B: within what the log holds */
+    imdb_op *op = tx_push(db, e);
+    if (!op) {
+        imdb_rollback(db);
+        return e->code;
+    }
+    op->code = IMDB_OP_SEQ_ADVANCE;
+    op->seq = id;
+    op->sval = mark;
+    return IMDB_OK;
+}
+
 static int commit_body(imdb_db *db, imdb_err *e)
 {
     if (!db->in_txn) return imdb_fail(e, IMDB_ERR_STATE, "no transaction");
     uint64_t tx_time = db->tx_time; /* this commit's alone */
     db->tx_time = 0;
     /* F2a-2: each sequence this transaction's nextval touched logs its mark, last and by sequence (log.h); one
-     * dropped since (a parked transaction resumed after the drop) takes nothing */
-    for (uint32_t k = 0; k < db->ntxseq; k++) {
-        if (db->txseq[k] >= db->nseqs) { /* never: the undo of a CREATE SEQUENCE takes its id out (an internal error) */
-            imdb_rollback(db);
-            db->failed = true;
-            return imdb_fail(e, IMDB_ERR_STATE, "commit: a transaction's sequence %u is not in the catalog; reopen", db->txseq[k]);
-        }
-        const imdb_sequence *s = &db->seqs[db->txseq[k]];
-        int src = IMDB_OK;
-        if (s->dropped_at)
-            src = imdb_fail(e, IMDB_ERR_CONFLICT, "sequence %s was dropped at commit %llu; roll back and retry the "
-                            "transaction", s->d.name, (unsigned long long)s->dropped_at);
-        if (!src && !s->called) continue; /* a setval(..., false) since: its SEQ_SET states the whole state (the advisor) */
-        imdb_op *op = src ? NULL : tx_push(db, e);
-        if (!op) {
-            imdb_rollback(db);
-            return src ? src : e->code;
-        }
-        op->code = IMDB_OP_SEQ_ADVANCE;
-        op->seq = s->d.id;
-        op->sval = s->last;
+     * dropped since (a parked transaction resumed after the drop) takes nothing. s117 part B: its own draws past what
+     * the log holds log the exact last value (as before part B), within an outstanding reserve nothing; and while any
+     * sequence is past the log outside this transaction (db->seq_past: a session's block still open, a refused
+     * statement's or a rolled-back block's draws), a commit that may carry marks (row ops, marks and setvals alone: log.h
+     * keeps every other kind alone, or its rows' kind) marks every live, committed one past the log too, with its reserve,
+     * so any such commit makes every value handed out before it durable (PostgreSQL's busy case: fe/engines/
+     * pg-openblock.out). The flag is raised only where draws can lose their commit (seq_next in a block, imdb_rollback),
+     * so a commit of autocommit draws walks no sequence */
+    bool entry_past = db->seq_past, sets = false, carry = entry_past; /* sets: a SEQ_SET here, seq_mark_due's to compare */
+    for (uint32_t i = 0; (db->ntxseq || carry) && i < db->ntx; i++) {
+        uint8_t c = db->tx[i].code;
+        sets |= c == IMDB_OP_SEQ_SET;
+        carry &= c == IMDB_OP_INSERT || c == IMDB_OP_DELETE || c == IMDB_OP_UPDATE || c == IMDB_OP_SEQ_SET;
     }
+    int mrc = IMDB_OK;
+    if (!carry) {
+        for (uint32_t k = 0; !mrc && k < db->ntxseq; k++) mrc = seq_mark_one(db, db->txseq[k], true, sets, e);
+    } else { /* every id in order, the transaction's own (sorted) merged in: the marks by sequence */
+        uint32_t k = 0;
+        for (uint32_t id = 0; !mrc && id < db->nseqs; id++) {
+            bool own = k < db->ntxseq && db->txseq[k] == id;
+            k += own;
+            mrc = seq_mark_one(db, id, own, sets, e);
+        }
+        if (!mrc && k < db->ntxseq) mrc = seq_mark_one(db, db->txseq[k], true, sets, e); /* past the catalog: its error */
+    }
+    if (mrc) return mrc;
+    for (uint32_t k = 0; k < db->ntxseq && !db->seq_past; k++) /* s117 part B: should this commit fail from here on, its */
+        db->seq_past = imdb_seq_past(&db->seqs[db->txseq[k]]); /* draws are flagged (the rollbacks below see none) */
     db->ntxseq = 0;
     if (db->ntx == 0) {
         db->in_txn = false;
@@ -6232,6 +6395,8 @@ static int commit_body(imdb_db *db, imdb_err *e)
             else ls->lg_called = true;
         }
     }
+    if (!entry_past || carry) db->seq_past = false; /* s117 part B: every sequence past the log has its mark in this commit
+                                                      * (none but its own was past when the flag was down) */
     for (uint32_t i = 0; i < db->ntx; i++) {
         uint8_t code = db->tx[i].code;
         if (code == IMDB_OP_INSERT || code == IMDB_OP_DELETE || code == IMDB_OP_UPDATE || code == IMDB_OP_CREATE_TABLE ||
@@ -6464,6 +6629,27 @@ int imdb_close(imdb_db *db)
         abort();
     }
 #endif
+    int rc = IMDB_OK;
+    bool synced = false; /* s117 part B: the close's log sync made before the sequences' commit: its verdict the close's */
+    while (db->txns) imdb_txn_rollback(db, db->txns); /* sessions should be closed first; their writes are discarded */
+    if (db->in_txn) imdb_rollback(db);
+    if (seq_close_due(db)) {
+        /* s117 part B: the sequences' exact state logged back, before the close's event and its stats' last word. The
+         * close's own sync first (the 11-18 rule: the close's rc is its syncs', the durability of what was committed, a
+         * deferred group's included), so this commit's failure, or its own sync's, is a warning and never the close's rc
+         * (the reserve stays: after the next open a gap, never a value twice) */
+        imdb_err e2 = {0};
+        if (db->durfd >= 0 && imdb_log_sync(db, &e2)) {
+            rc = IMDB_ERR_IO; /* as below: the committed work not shown durable; no commit after it */
+        } else {
+            synced = true;
+            int src = seq_close_exact(db, &e2);
+            if (!src && db->unsynced_from) src = imdb_log_sync(db, &e2); /* --nosync: its own sync, its verdict this one's */
+            if (src)
+                imdb_warn(db, "the sequences' exact state could not be logged at the close (%s): the next open goes on past "
+                              "each one's reserve", e2.msg);
+        }
+    }
     if (db->failed) imdb_event_failed(db, db->warning); /* P1 M2: a failure no statement logged */
     imdb_event_begin(db, "close"); /* P1 M2 */
     imdb_event_int(db, "commit", (int64_t)db->seq);
@@ -6473,9 +6659,6 @@ int imdb_close(imdb_db *db)
         close(db->stats_fd);
         db->stats_fd = -1;
     }
-    int rc = IMDB_OK;
-    while (db->txns) imdb_txn_rollback(db, db->txns); /* sessions should be closed first; their writes are discarded */
-    if (db->in_txn) imdb_rollback(db);
     imdb_lake_db_free(db);
     for (uint32_t i = 0; i < db->nt; i++) imdb_table_free(db->t[i]);
     views_free(db); /* P2 S7 */
@@ -6491,9 +6674,10 @@ int imdb_close(imdb_db *db)
     imdb_free(db->ci_old);
     imdb_signer_wipe(&db->signer);
     if (db->durfd >= 0) {
-        /* a clean close makes --nosync commits durable, and then the watermark says so */
+        /* a clean close makes --nosync commits durable, and then the watermark says so (s117 part B: done above when
+         * the sequences' commit followed it; this one then speaks for that commit alone, a warning there) */
         imdb_err e2 = {0};
-        if (imdb_log_sync(db, &e2)) rc = IMDB_ERR_IO;
+        if (imdb_log_sync(db, &e2) && !synced) rc = IMDB_ERR_IO;
         if (imdb_io_fsync(db->durfd) != 0) rc = IMDB_ERR_IO;
         close(db->durfd);
     }
@@ -6867,6 +7051,7 @@ int imdb_open(const char *path, const imdb_open_opts *o, imdb_db **out, imdb_err
         db->meta.format = db->format;
         if ((rc = imdb_meta_write(db, db->replica, e))) goto fail;
     }
+    db->open_done = true; /* s117 part B */
     *out = db;
     return IMDB_OK;
 fail:

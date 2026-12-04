@@ -2372,8 +2372,9 @@ static void t_keyless_format1_drops(void)
 /* the coordinator's handback check 3: ON CONFLICT's arbiter when another session COMMITS a DELETE, or an UPDATE, of the
  * arbiter's row after this transaction's snapshot. The keyless table hu (a UNIQUE index arbitrating: imdb_unique_lookup)
  * answers as PostgreSQL 14 at REPEATABLE READ does (fe/v123/pg/rr.out: the DELETE frees the key, the UPDATE is 40001); its
- * keyed twin wu takes format 1's path, which looks the key up at the snapshot: after the DELETE, DO NOTHING skips and DO
- * UPDATE conflicts; after the UPDATE, DO NOTHING skips (deferred.md D42 #9b: a format-1 behaviour of its own decision).
+ * keyed twin wu takes format 1's path, which looks the key up at the snapshot: after the DELETE, D42 9b's 40001 (decided
+ * 12-01: the key freed since; the block doomed, so DO UPDATE and COMMIT answer the same words); after the UPDATE, DO NOTHING
+ * skips (the UPDATE half, held for D42 #7).
  * Each table's answer is asserted at each step; neither ever holds two live rows of one key. An expected answer ending in
  * '*' is a prefix */
 static void t_keyless_arbiter_after_snapshot(void)
@@ -2389,15 +2390,16 @@ static void t_keyless_arbiter_after_snapshot(void)
     imdb_session s2;
 #define CHG_ "ERR -14 row 1: could not serialize access: a concurrent commit changed the row*"
 #define HUA_ "ERR -14 row 1: could not serialize access: a concurrent commit holds the key of unique index hua*"
+#define DEL_ "ERR -14 row 1: could not serialize access: a concurrent commit deleted the row of this primary key in table wu*"
     /* who, statement, hu's answer (PostgreSQL's), wu's answer (format 1's keyed path) */
     const char *const seq[][4] = {
         {"g", "INSERT INTO {T} VALUES (40, 'x', 0), (41, 'y', 0)", "INSERT 2", "INSERT 2"},
         {"s", "BEGIN", "BEGIN", "BEGIN"},
         {"s", "SELECT COUNT(*) FROM {T}", "count\n2\n", "count\n2\n"},
         {"g", "DELETE FROM {T} WHERE a = 40", "DELETE 1", "DELETE 1"},
-        {"s", "INSERT INTO {T} VALUES (40, 'k1', 0) ON CONFLICT (a) DO NOTHING", "INSERT 1", "INSERT 0"},
-        {"s", "INSERT INTO {T} VALUES (40, 'k2', 0) ON CONFLICT (a) DO UPDATE SET b = 'k2'", "INSERT 1", CHG_},
-        {"s", "COMMIT", "COMMIT (commit *", CHG_},
+        {"s", "INSERT INTO {T} VALUES (40, 'k1', 0) ON CONFLICT (a) DO NOTHING", "INSERT 1", DEL_},
+        {"s", "INSERT INTO {T} VALUES (40, 'k2', 0) ON CONFLICT (a) DO UPDATE SET b = 'k2'", "INSERT 1", DEL_},
+        {"s", "COMMIT", "COMMIT (commit *", DEL_},
         {"s", "SELECT a, b FROM {T} WHERE a = 40", "a,b\n40,\"k2\"\n", "a,b\n"},
         {"s", "BEGIN", "BEGIN", "BEGIN"},
         {"s", "SELECT COUNT(*) FROM {T}", "count\n2\n", "count\n1\n"},
@@ -2409,6 +2411,7 @@ static void t_keyless_arbiter_after_snapshot(void)
         {"s", "SELECT a, COUNT(*) FROM {T} GROUP BY a HAVING COUNT(*) > 1", "a,count\n", "a,count\n"}};
 #undef CHG_
 #undef HUA_
+#undef DEL_
     enum { NS = sizeof seq / sizeof *seq };
     for (int tw = 0; tw < 2; tw++) {
         imdb_session_init(&s2, db);

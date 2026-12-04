@@ -570,7 +570,7 @@ static const imdb_io_hooks g_hooks = {hook_before, hook_after, NULL};
 
 /* ---- the acknowledgement record ------------------------------------------------------ */
 
-enum { R_ACK = 1, R_CLOSED, R_COUNTS, R_NOTE, R_LAYER };
+enum { R_ACK = 1, R_CLOSED, R_COUNTS, R_NOTE, R_LAYER, R_SEQV };
 
 typedef struct frec {
     uint8_t kind;
@@ -699,7 +699,7 @@ static void layer_rec(const char *dir)
 enum {
     VIOL_FAILSTOP = 3, VIOL_OPEN = 4, VIOL_PINNED = 5, VIOL_INDEX = 7, VIOL_ORDERED = 8, VIOL_JOIN = 9,
     VIOL_LEAK = 10, VIOL_FILL = 11, VIOL_PUTBACK = 12, VIOL_EXPIRE = 13, VIOL_RETIRE = 14, VIOL_VIEW = 15, VIOL_ALTER = 16,
-    VIOL_GROUP = 17, VIOL_DDL = 18, VIOL_FORMAT = 19
+    VIOL_GROUP = 17, VIOL_DDL = 18, VIOL_FORMAT = 19, VIOL_SEQ = 20
 };
 
 typedef struct fscen {
@@ -1599,6 +1599,93 @@ static int run_seq(const char *run)
         v = VIOL_ALTER;
     imdb_session_close(&s);
     imdb_close(db);
+    return v;
+}
+
+/* s117 part B: a sequence's marks at every fault point: a commit of marks alone after a refused autocommit statement and
+ * after a block's ROLLBACK, a block's draw left to its end, the close's SEQ_SETs. After each statement the child reports
+ * the values drawn so far (R_SEQV; claimed when no block is open, the handle stands and no sequence is past its logged
+ * reserve): the check's reopen hands out none claimed again, and goes on past every one seen by IMDB_SEQ_RESERVE at most
+ * (plus the one a statement cut short may have drawn); a mark's failure never takes its statement's answer (VIOL_SEQ) */
+static void setup_seq_reserve(const char *base)
+{
+    char *p = dir_in(base, "p");
+    imdb_err e = {0};
+    if (imdb_init(p, false, NULL, &e)) return;
+    imdb_db *db = child_open(p, 1);
+    if (!db) return;
+    imdb_session s;
+    imdb_session_init(&s, db);
+    static const char *const q[] = {"CREATE TABLE rq (id SERIAL PRIMARY KEY, k INT64 CHECK (k > 0))", "CREATE SEQUENCE rs"};
+    for (size_t i = 0; i < sizeof q / sizeof *q; i++) {
+        imdb_result r;
+        if (!imdb_exec_one(&s, q[i], strlen(q[i]), NULL, 0, &r, &e)) imdb_result_free(&r);
+    }
+    imdb_session_close(&s);
+    imdb_close(db);
+}
+
+static void seqv_send(imdb_db *db, bool claim)
+{
+    frec r;
+    memset(&r, 0, sizeof r);
+    r.kind = R_SEQV;
+    r.seq = claim;
+    const imdb_sequence *a = imdb_seq_by_name(db, "rq_id_seq"), *b = imdb_seq_by_name(db, "rs");
+    r.counts[0] = a && a->called ? (uint64_t)a->last : 0;
+    r.counts[1] = b && b->called ? (uint64_t)b->last : 0;
+    rec_send(&r);
+}
+
+static int run_seq_reserve(const char *run)
+{
+    imdb_db *db = child_open(dir_in(run, "p"), 1);
+    if (!db) return 0;
+    imdb_session s;
+    imdb_session_init(&s, db);
+    static const struct {
+        const char *sql;
+        bool ok;
+    } q[] = {
+        {"INSERT INTO rq (k) VALUES (0)", false}, /* refused after drawing 1, past the start: a commit of its mark alone */
+        {"INSERT INTO rq (k) VALUES (1)", true},  /* 2: within 33 */
+        {"BEGIN", true},
+        {"SELECT nextval('rs')", true},           /* 1, past the start: left to the block's end */
+        {"ROLLBACK", true},                       /* then a commit of rs's mark alone */
+        {"BEGIN", true},
+        {"SELECT nextval('rs')", true},           /* 2: within 33 */
+        {"COMMIT", true},                         /* nothing written: no commit */
+    };
+    int v = 0;
+    size_t done = 0;
+    for (size_t i = 0; i < sizeof q / sizeof *q && !v; i++) {
+        imdb_result r;
+        imdb_err e = {0};
+        db->warning[0] = 0;
+        int rc = imdb_exec_one(&s, q[i].sql, strlen(q[i].sql), NULL, 0, &r, &e);
+        if (!rc) imdb_result_free(&r);
+        const imdb_sequence *a0 = imdb_seq_by_name(db, "rq_id_seq"), *b0 = imdb_seq_by_name(db, "rs");
+        bool past = (a0 && imdb_seq_past(a0)) || (b0 && imdb_seq_past(b0));
+        bool markfail = !s.txn.open && !db->failed && past; /* no block open, the handle standing: a mark due, not logged */
+        if (markfail && (q[i].ok ? rc != 0 : !strstr(e.msg, "violates check constraint")))
+            v = VIOL_SEQ; /* the mark failed after its statement's own work: the statement's answer stays its own */
+        if (!rc && !q[i].ok) v = VIOL_SEQ;
+        seqv_send(db, !s.txn.open && !db->failed && !past);
+        if (rc) {
+            int a = after_error(db);
+            if (a) v = v ? v : a;
+        }
+        if (v || db->failed || (rc && q[i].ok)) break;
+        ack(db); /* the statement's commit, or the commit of its marks alone, is durable */
+        done++;
+    }
+    /* not vacuous: a run nothing faulted logged both marks and handed out 2 of each */
+    const imdb_sequence *a = imdb_seq_by_name(db, "rq_id_seq"), *b = imdb_seq_by_name(db, "rs");
+    if (!v && !g_hit_op && done == sizeof q / sizeof *q &&
+        (!a || !b || a->last != 2 || b->last != 2 || a->lg_last != 1 + IMDB_SEQ_RESERVE || b->lg_last != 1 + IMDB_SEQ_RESERVE))
+        v = VIOL_SEQ;
+    imdb_session_close(&s);
+    imdb_close(db); /* the close's SEQ_SETs: 2 and 2, below the reserves */
     return v;
 }
 
@@ -2614,6 +2701,7 @@ static const char *check_promote_ledger(const char *run)
 
 static const char *check_rewind(const char *run); /* the rewind scenario's, with its setup below */
 static const char *check_erase_role(const char *run); /* L stage 2: the erase_role scenario's, with its setup below */
+static const char *check_seq_reserve(const char *run, const frun *r); /* s117 part B: the seq_reserve scenario's, below */
 static const char *check_format_step(const char *run); /* format 2: META and the log agree after the finishing open */
 static const char *check_backup_catalogue(const char *run, bool done); /* with its setup below */
 
@@ -2650,6 +2738,7 @@ static const char *check_run(const fscen *s, const char *run, const frun *r)
                  : code == VIOL_VIEW   ? "a view whose answer is not its inlined query's, or a clean run that did not end with its views"
                  : code == VIOL_ALTER  ? "a read of an altered table not its twin's, or a clean run that did not make every version"
                  : code == VIOL_GROUP  ? "group commit: a deferred commit left nothing pending, or a clean run whose group sync did not extend the fill"
+                 : code == VIOL_SEQ    ? "a statement whose answer its mark's failed commit changed, or a clean run that did not log its marks"
                                        : "a violation",
                  code);
         return g_why;
@@ -2735,6 +2824,7 @@ static const char *check_run(const fscen *s, const char *run, const frun *r)
     if (!why && strcmp(s->name, "rewind") == 0) why = check_rewind(run);
     if (!why && strcmp(s->name, "backup_catalogue") == 0) why = check_backup_catalogue(run, closed);
     if (!why && strcmp(s->name, "erase_role") == 0) why = check_erase_role(run);
+    if (!why && strcmp(s->name, "seq_reserve") == 0) why = check_seq_reserve(run, r);
     return why;
 }
 
@@ -3324,6 +3414,61 @@ static const char *check_format_step(const char *run)
     return NULL;
 }
 
+
+static int64_t one_int(imdb_session *s, const char *q, bool *ok)
+{
+    imdb_result r;
+    imdb_err e = {0};
+    *ok = false;
+    if (imdb_exec_one(s, q, strlen(q), NULL, 0, &r, &e)) return 0;
+    int64_t v = 0;
+    if (r.nrows == 1 && r.ncols >= 1 && r.cells[0].v.type == IMDB_T_INT64) v = r.cells[0].v.i, *ok = true;
+    imdb_result_free(&r);
+    return v;
+}
+
+/* s117 part B (the seq_reserve scenario's): no value claimed is handed out again; the gap past every value seen at most
+ * IMDB_SEQ_RESERVE (and one a statement cut short drew unreported) */
+static const char *check_seq_reserve(const char *run, const frun *r)
+{
+    int64_t claim[2] = {0, 0}, seen[2] = {0, 0};
+    for (size_t i = 0; i < r->nrecs; i++) {
+        if (r->recs[i].kind != R_SEQV) continue;
+        for (int j = 0; j < 2; j++) {
+            int64_t x = (int64_t)r->recs[i].counts[j];
+            if (x > seen[j]) seen[j] = x;
+            if (r->recs[i].seq && x > claim[j]) claim[j] = x;
+        }
+    }
+    imdb_open_opts o = {.sync = 0};
+    imdb_db *db = NULL;
+    imdb_err e = {0};
+    if (imdb_open(dir_in(run, "p"), &o, &db, &e)) db = NULL;
+    if (!db) return "the recovered directory does not open for the sequences' check";
+    imdb_session s;
+    imdb_session_init(&s, db);
+    bool ok0 = false, ok1 = false;
+    int64_t got[2];
+    got[0] = one_int(&s, "INSERT INTO rq (k) VALUES (1) RETURNING id", &ok0);
+    got[1] = one_int(&s, "SELECT nextval('rs')", &ok1);
+    imdb_session_close(&s);
+    imdb_close(db);
+    if (!ok0 || !ok1) return "the recovered copy refused a SERIAL INSERT or a nextval";
+    for (int j = 0; j < 2; j++) {
+        if (got[j] <= claim[j]) {
+            snprintf(g_why, sizeof g_why, "%s handed out %lld again after the reopen (claimed up to %lld)", j ? "rs" : "rq_id_seq",
+                     (long long)got[j], (long long)claim[j]);
+            return g_why;
+        }
+        if (got[j] > seen[j] + 2 + IMDB_SEQ_RESERVE) {
+            snprintf(g_why, sizeof g_why, "%s went on at %lld after the reopen: a gap past %lld larger than the reserve",
+                     j ? "rs" : "rq_id_seq", (long long)got[j], (long long)seen[j]);
+            return g_why;
+        }
+    }
+    return NULL;
+}
+
 static const fscen kScen[] = {
     {"commits", setup_txns, run_commits, false, NULL, NULL, false, false, false},
     {"nosync", setup_txns, run_nosync, true, NULL, NULL, false, false, false},
@@ -3368,6 +3513,7 @@ static const fscen kScen[] = {
     {"ddl_multi", setup_txns, run_ddl_multi, false, NULL, NULL, false, false, false}, /* s89 (M4, P1) */
     {"format_step", setup_txns, run_format_step, false, NULL, NULL, false, false, false}, /* format 2: the step at every call */
     {"add_pk", setup_keyless, run_add_pk, false, NULL, NULL, false, false, false}, /* format 2, slice 3: ADD PRIMARY KEY at every call */
+    {"seq_reserve", setup_seq_reserve, run_seq_reserve, false, NULL, NULL, false, false, false}, /* s117 part B: the marks and the close's SEQ_SETs at every call */
 };
 
 static void t_fault_commits(void) { fault_scenario(&kScen[0]); }
@@ -3412,6 +3558,7 @@ static void t_fault_group_anchored(void) { fault_scenario(&kScen[38]); }
 static void t_fault_ddl_multi(void) { fault_scenario(&kScen[39]); }
 static void t_fault_format_step(void) { fault_scenario(&kScen[40]); }
 static void t_fault_add_pk(void) { fault_scenario(&kScen[41]); }
+static void t_fault_seq_reserve(void) { fault_scenario(&kScen[42]); }
 
 const test_case fault_tests[] = {
     {"fault_commits", t_fault_commits},     {"fault_nosync", t_fault_nosync}, {"fault_checkpoint", t_fault_checkpoint},
@@ -3451,5 +3598,6 @@ const test_case fault_tests[] = {
     {"fault_ddl_multi", t_fault_ddl_multi},     /* s89 (M4, P1): statements that commit as they go */
     {"fault_format_step", t_fault_format_step}, /* format 2: the step at every call */
     {"fault_add_pk", t_fault_add_pk}, /* format 2, slice 3: ADD PRIMARY KEY at every call */
+    {"fault_seq_reserve", t_fault_seq_reserve}, /* s117 part B: a sequence's marks at every call */
 };
 const size_t fault_ntests = sizeof fault_tests / sizeof *fault_tests;

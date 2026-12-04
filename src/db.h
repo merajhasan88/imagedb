@@ -257,7 +257,18 @@ typedef struct imdb_table {
  * in one array, reserved before a commit (imdb_view_reserve), so the install allocates nothing and a pointer to one is
  * good until the next CREATE VIEW. */
 /* F2a-2: a sequence (design.md §5, Sequences): its definition and state. last is the value nextval handed out last,
- * or, while !called, the one it hands out next; a commit that called nextval logs it as the mark (op 26) */
+ * or, while !called, the one it hands out next. s117 part B: the mark (op 26) is at or past every value handed out. A
+ * commit whose own transaction drew past what the log holds (imdb_seq_past) logs the exact last value; draws that lose
+ * their commit (a refused autocommit statement's, a rolled-back block's) or wait in a block still open get a RESERVE,
+ * last + IMDB_SEQ_RESERVE increments, capped at the bound: in the next commit of row ops, marks or setvals, any
+ * session's (commit_body), or in a commit of marks alone once no engine transaction is open (a refused statement's
+ * end, a block's ROLLBACK, a session's close: imdb_seq_log_reserve). So no copy, a restart's or a promoted replica's,
+ * hands a value out twice. A clean close logs the exact state back (SEQ_SET) when the log is not at it (a reserve
+ * outstanding): no gap at a clean restart; after a crash a gap of IMDB_SEQ_RESERVE values at most per sequence. THE
+ * WINDOW: a value drawn inside a block still open when the process dies, past the log, with no commit after the draw,
+ * may be handed out again after recovery (PostgreSQL 14's record: fe/engines/pg-openblock.out, 5 of 5 when quiet, 0 of
+ * 5 with a commit after the draw); so may one whose mark's own commit failed (the tagged log puts its frame back) */
+#define IMDB_SEQ_RESERVE 32 /* PostgreSQL's SEQ_LOG_VALS */
 typedef struct imdb_sequence {
     imdb_seqdef d;
     int64_t last;
@@ -265,7 +276,8 @@ typedef struct imdb_sequence {
     int64_t base;                  /* the start, or the last setval's value: what a mark's alignment counts from */
     int64_t lg_last, lg_base;      /* s117: the state the log defines (what its commits' marks and setvals say): last, base and
                                     * called run ahead of it after a rollback (a nextval's value stays handed out), and while a
-                                    * transaction holds a nextval; the manifest and VERIFY read these alone */
+                                    * transaction holds a nextval; the manifest and VERIFY read these alone. Part B: lg_last
+                                    * the reserve, at or past last once every statement that drew has ended */
     bool lg_called;
     uint64_t created_at, dropped_at; /* dropped_at 0: live */
     uint32_t owner;                /* UINT32_MAX: none; else the table whose IDENTITY column (owner_pos) owns it */
@@ -532,6 +544,12 @@ typedef struct imdb_db {
     bool following;           /* R1.2: a follower (imagedb follow) runs on this handle: the export counts its silence
                                * (replication.last_heard_ms, from stats.repl_heard_ns; -1 while not following) */
     bool failed;              /* a write/apply failed: reopen to recover   */
+    bool seq_past;            /* s117 part B: a draw past the log outside the engine transaction committing next (a
+                               * session's block drew it, or a rollback took its commit away), since the last commit that
+                               * marked every such one: the next commit that may carry marks walks the sequences for them
+                               * (commit_body), as imdb_seq_log_reserve does (the flag may outlive the need) */
+    bool open_done;           /* s117 part B: the open finished: only then may imdb_close commit (the sequences' exact state;
+                               * an open that failed frees its handle through imdb_close) */
     uint8_t writer_pk[IMDB_PUBKEY_LEN]; /* the current writer key (writer.h): the last epoch's */
     imdb_identity meta;       /* META: the db id, the epoch-0 writer key, the root key if any */
     struct imdb_wep *wep;     /* the writer epochs so far, wep[0] from META (writer.h) */
@@ -686,8 +704,8 @@ int imdb_create_table_defs(imdb_db *db, imdb_schema *s, uint64_t retention_us, c
                            uint16_t ndefs, imdb_err *e);
 /* F2a-2: sequences (design.md §5, Sequences). CREATE SEQUENCE installs it at the statement (an undo removes it, op 24
  * at the commit); DROP SEQUENCE alone, refused while a column takes values from it; nextval hands out the next value
- * and puts the sequence in the transaction's set, whose marks its commit logs (op 26); setval in a commit of setvals,
- * in effect at once (an undo puts the state back) */
+ * and puts the sequence in the transaction's set, whose commit logs a new reserve for each one past its logged one (op
+ * 26, s117 part B); setval in a commit of setvals, in effect at once (an undo puts the state back) */
 imdb_sequence *imdb_seq_by_name(imdb_db *db, const char *name);
 int imdb_seq_install(imdb_db *db, const imdb_seqdef *d, uint64_t seq, imdb_err *e);
 int imdb_create_sequence(imdb_db *db, imdb_seqdef *d, imdb_err *e);
@@ -696,6 +714,15 @@ int imdb_seq_next(imdb_db *db, imdb_sequence *s, int64_t *out, imdb_err *e);
 int imdb_txseq_load(imdb_db *db, const uint32_t *ids, uint32_t n, imdb_err *e); /* a parked transaction's set, active again */
 int imdb_seq_set(imdb_db *db, imdb_sequence *s, int64_t v, bool called, imdb_err *e);
 bool imdb_seq_mark_ok(const imdb_sequence *s, int64_t mark);
+/* s117 part B: a value handed out past the logged reserve (no copy of the log would know it was handed out) */
+bool imdb_seq_past(const imdb_sequence *s);
+/* s117 part B: every live sequence past its reserve gets a new one, by a commit of its marks alone, once no engine
+ * transaction is open (a block's own marks wait for its end, or any commit: sql_exec.c seq_reserve_end); IMDB_OK and
+ * nothing done when none is past, a transaction is open or the handle cannot write; on a failure the flag stays (a later
+ * commit, statement's end or the close logs them) */
+int imdb_seq_log_reserve(imdb_db *db, imdb_err *e);
+/* whether the flag still names a sequence past its reserve (clears it when none is) */
+bool imdb_seq_any_past(imdb_db *db);
 int imdb_seq_own(imdb_db *db, uint32_t table, const struct imdb_coldef *defs, uint16_t n, uint64_t seq, imdb_err *e);
 void imdb_seq_drop_owned(imdb_db *db, uint32_t table, uint16_t pos, uint64_t seq);
 int imdb_seq_apply(imdb_db *db, const imdb_op *o, uint64_t seq, imdb_err *e);
@@ -1046,6 +1073,13 @@ void imdb_txn_doom_dropped(imdb_db *db, uint32_t table, uint64_t seq);
 void imdb_txn_doom_altered(imdb_db *db, uint32_t table, uint64_t seq); /* F1: those that wrote or locked it */
 /* After a statement of x lost a write-write race: it can only roll back. */
 void imdb_txn_doom(imdb_txn *x, const char *why);
+/* E3 (docs/e3-design.md): a SERIALIZABLE x read table through a write whose answer its commit never checks, noted as
+ * check_view notes a read: a refusal (a duplicate key: no op left; sql_exec.c write_row and COPY), or x's ops from
+ * position from on about to go (ROLLBACK TO, or their statement failed: imdb_txn_ser_dropped), each op's table and, when
+ * the FOREIGN KEYs' check ran (fk), the other side it read. Nothing a statement did not read: one refused before its
+ * first row notes nothing. Neither allocates; any other level notes nothing */
+void imdb_txn_ser_note(imdb_txn *x, uint32_t table);
+void imdb_txn_ser_dropped(const imdb_db *db, imdb_txn *x, uint32_t from, bool fk);
 /* A doomed transaction drops its writes at once (pending versions undone and wiped, saved
  * row copies released): they can never commit, and no copy of a row should outlive its
  * purpose. It stays open, and doomed, until ROLLBACK or COMMIT. */

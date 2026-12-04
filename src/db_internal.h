@@ -72,6 +72,8 @@ const char *imdb_key_stored(const imdb_table *t, uint64_t snap); /* f2keys K5: a
 /* f2keys K3: ON CONFLICT's arbiter on a keyless table: unique index ix's live version holding row's key, the view's or a CONFLICT */
 int imdb_unique_lookup(imdb_db *db, imdb_table *t, uint32_t ix, const imdb_value *row, uint64_t snap, uint64_t pend, uint64_t *vid,
                        imdb_err *e);
+/* D42 9b: IMDB_ERR_CONFLICT when the key whose version vid a keyed write found at its snapshot has no live version now */
+int imdb_pk_freed_check(imdb_db *db, imdb_table *t, const imdb_value *kv, uint64_t vid, uint64_t pend, imdb_err *e);
 bool imdb_relation_named(const imdb_db *db, const char *name);
 void imdb_key_choose_name(const imdb_db *db, const char *tname, const char (*taken)[IMDB_MAX_IDENT + 1], uint16_t ntaken,
                           char out[IMDB_MAX_IDENT + 1]);

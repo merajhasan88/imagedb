@@ -422,7 +422,8 @@ static void t_evict_policy(void)
 
 /* An old transaction across an eviction: its snapshot S, then a commit updates row 5, deletes row 6 and changes
  * row 7, and the floor moves past them. Its reads still see S (row 5's old value, row 6, the count), from the lake;
- * its INSERT of 6 is a duplicate in its view (CONSTRAINT, found in the lake); its UPDATE of 5 conflicts (the
+ * its INSERT of 5 is a duplicate in its view (CONSTRAINT, found in the lake: 5 is live; 6, deleted since, would be D42
+ * 9b's 40001, t_dml's freed tests); its UPDATE of 5 conflicts (the
  * version it saw was ended by a later commit, and the store holds it no longer); a FOR UPDATE lock on 7 is lost
  * when 7 changes and is evicted: its COMMIT conflicts. */
 static void t_evict_old_txn(void)
@@ -455,7 +456,7 @@ static void t_evict_old_txn(void)
     CHECK(sval_of(&s2, "SELECT v FROM t WHERE id = 5") == 5);
     CHECK(sval_of(&s2, "SELECT v FROM t WHERE id = 6") == 6);
     CHECK(sval_of(&s2, "SELECT COUNT(*) FROM t") == 100);
-    CHECK(ex(&s2, "INSERT INTO t VALUES (6, 1)") == IMDB_ERR_CONSTRAINT);
+    CHECK(ex(&s2, "INSERT INTO t VALUES (5, 1)") == IMDB_ERR_CONSTRAINT);
     CHECK(ex(&s2, "UPDATE t SET v = 1 WHERE id = 5") == IMDB_ERR_CONFLICT);
     OK(ex(&s2, "ROLLBACK"));
     OK(ex(&s2, "BEGIN"));

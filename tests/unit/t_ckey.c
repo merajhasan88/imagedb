@@ -447,8 +447,8 @@ static int exs(imdb_session *s, const char *sql)
 }
 
 /* the key below the memory floor (imdb_lookup_pk_at's lake search, every key column compared): a transaction older
- * than an eviction inserts a key its view holds only in the lake (refused) and keys it never held whose first column
- * older rows share (taken) */
+ * than an eviction inserts a key its view holds only in the lake (refused: the key updated since, live; one deleted since
+ * is D42 9b's 40001, t_dml's freed tests) and keys it never held whose first column older rows share (taken) */
 static void t_ckey_old_txn(void)
 {
     const char *dir = test_tmpdir();
@@ -466,7 +466,8 @@ static void t_ckey_old_txn(void)
     CHECK(run("CHECKPOINT") == 0);
     imdb_err e = {0};
     CHECK(imdb_evict(db, db->lake_seq, &e) == 0 && s2.txn.snap < db->mem_floor);
-    CHECK(exs(&s2, "INSERT INTO p VALUES (1, 'y', 77)") == IMDB_ERR_CONSTRAINT); /* in its view, the lake's alone */
+    CHECK(exs(&s2, "INSERT INTO p VALUES (1, 'x', 77)") == IMDB_ERR_CONSTRAINT); /* in its view, the lake's alone */
+    CHECK(exs(&s2, "INSERT INTO p VALUES (1, 'x', 77) ON CONFLICT (a, b) DO NOTHING") == 0); /* D42 9b: live, a skip */
     CHECK(exs(&s2, "INSERT INTO p VALUES (2, 'y', 78)") == 0);
     CHECK(exs(&s2, "INSERT INTO p VALUES (1, 'z', 79)") == 0);
     CHECK(exs(&s2, "COMMIT") == 0);

@@ -467,6 +467,51 @@ void imdb_txn_doom(imdb_txn *x, const char *why)
     snprintf(x->doom, sizeof x->doom, "%s", why);
 }
 
+/* E3: a write's probe (an INSERT's key, a unique index's, a FOREIGN KEY's other side) is checked again at the commit
+ * only through the op it leaves (first committer wins on what the op inserts or ends, a key no live version holds, the
+ * FOREIGN KEYs against the state then: imdb_fk_check(db, 0)). A refusal leaves no op, and an op that goes before the
+ * commit takes that check with it, yet the transaction saw the answer (found by conc_ser at 30 seeds: a SERIALIZABLE
+ * writer whose INSERT was refused as a duplicate committed after the key's row was deleted, so it ran as if alone at no
+ * point). Such a probe is a read of its table, noted as check_view notes one */
+void imdb_txn_ser_note(imdb_txn *x, uint32_t table)
+{
+    if (!x->open || x->iso != IMDB_ISO_SERIALIZABLE || table >= IMDB_MAX_TABLES) return;
+    x->rd[table / 32] |= 1u << (table % 32);
+    x->rd_any = true;
+}
+
+/* x's ops from position from on, about to go (ROLLBACK TO; a failed statement's own): each op's table (its row's probe:
+ * the key, the unique indexes, or the statement's check_view), and when their FOREIGN KEYs' check ran (fk: every
+ * statement's end, so at ROLLBACK TO; a failed statement's only when its rows were all written and the check refused it)
+ * the other side it read (an INSERT's or an UPDATE's parent tables, a DELETE's child tables). Nothing but what was read:
+ * a statement refused before its first row notes nothing. Once a table (the op list is long only in a long
+ * transaction, and this runs only where its ops go) */
+void imdb_txn_ser_dropped(const imdb_db *db, imdb_txn *x, uint32_t from, bool fk)
+{
+    if (!x->open || x->iso != IMDB_ISO_SERIALIZABLE) return;
+    uint32_t wr[IMDB_MAX_TABLES / 32] = {0}, del[IMDB_MAX_TABLES / 32] = {0};
+    bool act = db->active == x;
+    for (uint32_t i = from, n = act ? db->ntx : x->nops; i < n; i++) {
+        uint32_t tb = act ? db->tx[i].table : x->ops[i].table;
+        int code = act ? db->tx[i].code : x->ops[i].code;
+        if (tb >= IMDB_MAX_TABLES || (code != IMDB_OP_INSERT && code != IMDB_OP_UPDATE && code != IMDB_OP_DELETE)) continue;
+        if (code == IMDB_OP_DELETE) del[tb / 32] |= 1u << (tb % 32);
+        else wr[tb / 32] |= 1u << (tb % 32);
+    }
+    for (uint32_t tb = 0; tb < db->nt; tb++) {
+        bool w = wr[tb / 32] >> (tb % 32) & 1u, d = del[tb / 32] >> (tb % 32) & 1u;
+        if (!w && !d) continue;
+        imdb_txn_ser_note(x, tb);
+        const imdb_table *t = db->t[tb];
+        for (uint16_t i = 0; fk && w && t && i < t->hist.nfk; i++) imdb_txn_ser_note(x, t->hist.fk[i].parent);
+        for (uint32_t c = 0; fk && d && c < db->nt; c++) {
+            const imdb_table *ct = db->t[c];
+            for (uint16_t i = 0; ct && i < ct->hist.nfk; i++)
+                if (ct->hist.fk[i].parent == tb) imdb_txn_ser_note(x, c);
+        }
+    }
+}
+
 static uint32_t op_count(const imdb_db *db, const imdb_txn *x) { return db->active == x ? db->ntx : x->nops; }
 
 static int live_txn(const imdb_txn *x, imdb_err *e)
@@ -517,6 +562,7 @@ int imdb_txn_rollback_to(imdb_db *db, imdb_txn *x, const char *name, imdb_err *e
     int k = find_sp(x, name, e);
     if (k < 0) return e->code;
     uint32_t pos = x->sps[k].pos;
+    imdb_txn_ser_dropped(db, x, pos, true); /* E3: what the writes going now read, their commit's check gone with them */
     if (db->active == x) {
         /* the undo log of the op prefix: one entry per INSERT or DELETE, two per UPDATE */
         imdb_savepoint sp = {pos, 0};

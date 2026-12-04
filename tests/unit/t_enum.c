@@ -978,7 +978,14 @@ static void t_enum_ckey(void)
     OK(run("DELETE FROM ck WHERE m = 'sad' AND id = 1"));
     OK(run("CHECKPOINT"));
     CHECK(imdb_evict(db, db->lake_seq, &e) == 0 && s2.txn.snap < db->mem_floor);
-    CHECK(imdb_exec_one(&s2, XQ("INSERT INTO ck VALUES ('sad', 1, 77, 'a')"), NULL, 0, &r, &g_e) == IMDB_ERR_CONSTRAINT);
+    /* the key updated since (live): a duplicate; one deleted since is D42 9b's 40001 (t_dml's freed tests) */
+    CHECK(imdb_exec_one(&s2, XQ("INSERT INTO ck VALUES ('happy', 1, 77, 'a')"), NULL, 0, &r, &g_e) == IMDB_ERR_CONSTRAINT);
+    imdb_err_clear(&g_e);
+    int skip = imdb_exec_one(&s2, XQ("INSERT INTO ck VALUES ('happy', 1, 77, 'a') ON CONFLICT (m, id) DO NOTHING"), NULL, 0, &r,
+                             &g_e);
+    CHECK(skip == 0); /* D42 9b: live, a skip */
+    if (!skip) imdb_result_free(&r);
+    imdb_err_clear(&g_e);
     CHECK(imdb_exec_one(&s2, XQ("INSERT INTO ck VALUES ('sad', 2, 78, 'a')"), NULL, 0, &r, &g_e) == 0);
     if (!g_e.code) imdb_result_free(&r);
     CHECK(imdb_exec_one(&s2, XQ("COMMIT"), NULL, 0, &r, &g_e) == 0);
